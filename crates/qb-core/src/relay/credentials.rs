@@ -118,6 +118,7 @@ struct RefreshLifecycle {
 #[derive(Default)]
 struct RefreshActivityState {
     stopped: bool,
+    pauses: usize,
     active: usize,
 }
 
@@ -133,7 +134,7 @@ impl Drop for RefreshActivity {
 impl RefreshLifecycle {
     fn admit(self: &Arc<Self>) -> Option<RefreshActivity> {
         let mut state = self.state.lock().expect("refresh lifecycle");
-        if state.stopped {
+        if state.stopped || state.pauses != 0 {
             return None;
         }
         state.active += 1;
@@ -505,25 +506,44 @@ impl TokenGates {
             .expect("refresh lifecycle")
             .stopped = true;
         self.lifecycle.changed.notify_waiters();
+        self.join_refreshes().await
+    }
+
+    async fn join_refreshes(&self) -> Result<(), ()> {
         tokio::time::timeout(Duration::from_secs(30), self.lifecycle.wait(true))
             .await
             .map_err(|_| ())?;
         let gates: Vec<_> = self.gates.lock().await.values().cloned().collect();
         let mut failed = false;
         for gate in gates {
-            let mut clock = gate.lock().await;
-            if let Some(rotation) = &clock.pending {
-                match persist_async(self.runtime.store.clone(), rotation).await {
-                    Ok(Some((account, _))) => {
-                        self.runtime.clear_memory_health(&account);
-                        clock.pending = None;
-                    }
-                    Ok(None) => {
-                        tracing::info!(account = %rotation.account.id, "Deleted account rotation superseded");
-                        clock.pending = None;
-                    }
-                    Err(()) => failed = true,
+            let mut clock = gate.lock_owned().await;
+            if clock.pending.is_none() {
+                continue;
+            }
+            let runtime = self.runtime.clone();
+            let activity = self.lifecycle.track_write();
+            // A cancelled preparation must not release the gate or stop tracking
+            // a blocking credential write that is still in flight.
+            let result = crate::boxes::spawn(async move {
+            let _activity = activity;
+            let rotation = clock.pending.as_ref().expect("pending rotation");
+            match persist_async(runtime.store.clone(), rotation).await {
+                Ok(Some((account, _))) => {
+                    runtime.clear_memory_health(&account);
+                    clock.pending = None;
+                    Ok(())
                 }
+                Ok(None) => {
+                    tracing::info!(account = %rotation.account.id, "Deleted account rotation superseded");
+                    clock.pending = None;
+                    Ok(())
+                }
+                Err(()) => Err(()),
+            }
+        })
+        .await;
+            if !matches!(result, Ok(Ok(()))) {
+                failed = true;
             }
         }
         if failed { Err(()) } else { Ok(()) }
@@ -1639,6 +1659,69 @@ fn reload(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    mod takeover_pause {
+        use super::super::takeover_preparation::TakeoverRefreshGuard;
+        use super::*;
+        #[tokio::test]
+        async fn takeover_pauses_overlap_without_stopping_scheduler() {
+            let lifecycle = Arc::new(RefreshLifecycle::default());
+            let first = TakeoverRefreshGuard::new(lifecycle.clone());
+            let second = TakeoverRefreshGuard::new(lifecycle.clone());
+            assert!(lifecycle.admit().is_none());
+            tokio::select! {
+                biased;
+                _ = lifecycle.wait(false) => panic!("pause stopped scheduler"),
+                _ = async {} => {},
+            }
+            drop(first);
+            assert!(lifecycle.admit().is_none());
+            drop(second);
+            assert!(lifecycle.admit().is_some());
+        }
+
+        #[tokio::test]
+        async fn takeover_commit_survives_another_pause_drop_and_wakes_scheduler() {
+            let lifecycle = Arc::new(RefreshLifecycle::default());
+            let first = TakeoverRefreshGuard::new(lifecycle.clone());
+            let second = TakeoverRefreshGuard::new(lifecycle.clone());
+            let mut stopped = Box::pin(lifecycle.wait(false));
+            tokio::select! {
+                biased;
+                _ = &mut stopped => panic!("pause stopped scheduler"),
+                _ = async {} => {},
+            }
+            first.commit();
+            drop(second);
+            tokio::time::timeout(Duration::from_secs(1), stopped)
+                .await
+                .unwrap();
+            assert!(lifecycle.admit().is_none());
+        }
+
+        #[tokio::test]
+        async fn cancelled_takeover_pause_restores_admission_but_retains_active_work() {
+            let lifecycle = Arc::new(RefreshLifecycle::default());
+            let active = lifecycle.admit().unwrap();
+            let mut preparation = Box::pin(async {
+                let guard = TakeoverRefreshGuard::new(lifecycle.clone());
+                lifecycle.wait(true).await;
+                guard
+            });
+            tokio::select! {
+                biased;
+                _ = &mut preparation => panic!("preparation did not join active work"),
+                _ = async {} => {},
+            }
+            assert!(lifecycle.admit().is_none());
+            drop(preparation);
+            assert!(lifecycle.admit().is_some());
+            assert_eq!(lifecycle.state.lock().unwrap().active, 1);
+            drop(active);
+            lifecycle.wait(true).await;
+        }
+    }
+
     #[test]
     fn late_linked_failure_cannot_cool_same_token_after_ownership_change() {
         use crate::accounts::{Identity, ImportMode, SourceMatch};
@@ -1861,3 +1944,40 @@ mod tests {
 #[cfg(all(test, any(windows, feature = "testkit")))]
 #[path = "takeover_engine_tests.rs"]
 mod takeover_engine_tests;
+
+#[cfg(windows)]
+mod takeover_preparation {
+    use super::*;
+    /// Reversible admission pause; existing refreshes and the scheduler stay alive.
+    #[must_use]
+    pub(crate) struct TakeoverRefreshGuard(Arc<RefreshLifecycle>);
+
+    impl TakeoverRefreshGuard {
+        pub(super) fn new(lifecycle: Arc<RefreshLifecycle>) -> Self {
+            lifecycle.state.lock().expect("refresh lifecycle").pauses += 1;
+            Self(lifecycle)
+        }
+
+        pub(crate) fn commit(self) {
+            self.0.state.lock().expect("refresh lifecycle").stopped = true;
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    impl Drop for TakeoverRefreshGuard {
+        fn drop(&mut self) {
+            self.0.state.lock().expect("refresh lifecycle").pauses -= 1;
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    impl TokenGates {
+        /// Cancellation or failure releases only this caller's pause. Commit after
+        /// the takeover can no longer return ownership to this process.
+        pub(crate) async fn prepare_takeover_refreshes(&self) -> Result<TakeoverRefreshGuard, ()> {
+            let guard = TakeoverRefreshGuard::new(self.lifecycle.clone());
+            self.join_refreshes().await?;
+            Ok(guard)
+        }
+    }
+}

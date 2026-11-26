@@ -1,13 +1,13 @@
 //! Windows foreground lifecycle with process-private listener transfer.
 //! Routes MUST be merged inside http.rs's existing admin Safety middleware.
-use crate::{config::Config, relay::RelayState};
+use crate::{config::Config, relay::RelayState, service::IncumbentWorker};
 use anyhow::{Result, anyhow, bail, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
     http::{StatusCode, header},
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
 };
 use std::{
     future::Future,
@@ -23,9 +23,10 @@ use std::{
 use zeroize::Zeroizing;
 
 #[path = "listener_bank.rs"]
-pub(super) mod listener_bank;
+pub(crate) mod listener_bank;
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
+const PREFLIGHT_PATH: &str = "/admin/v1/lifecycle/preflight";
 const EXPORT_PATH: &str = "/admin/v1/lifecycle/listeners/export";
 const READY_PATH: &str = "/admin/v1/lifecycle/listeners/ready";
 static READY_TARGET: Mutex<Option<ReadyTarget>> = Mutex::new(None);
@@ -73,28 +74,37 @@ pub(crate) async fn handle_takeover(home: &Path, config: &Config, takeover: bool
     if !takeover || config.server.admin_port == 0 {
         return Ok(false);
     }
-    let home = home.to_owned();
-    let ports = [config.server.data_port, config.server.admin_port];
-    // Native bounded TCP has no proxy, redirects or automatic POST retries.
-    // Run the export off the async executor; only an explicit 404 is legacy.
-    let target = tokio::task::spawn_blocking(move || -> Result<Option<ReadyTarget>> {
-        // A configured port is not evidence of a credential owner. After a
-        // completed drain there may be no incumbent from which to import.
-        // The common startup loop still acquires the authoritative store lease
-        // and handles another process racing this temporary observation.
-        let accounts = crate::platform::prepare_account_directory(&home)?;
+    // A configured listener is not proof of an incumbent credential owner.
+    let account_home = home.to_owned();
+    let busy = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let accounts = crate::platform::prepare_account_directory(&account_home)?;
         match crate::platform::Lease::acquire(&accounts) {
             Ok(lease) => {
                 drop(lease);
-                return Ok(None);
+                Ok(false)
             }
-            Err(crate::accounts::StoreError::LeaseBusy) => {}
-            Err(error) => return Err(error.into()),
+            Err(crate::accounts::StoreError::LeaseBusy) => Ok(true),
+            Err(error) => Err(error.into()),
         }
+    })
+    .await??;
+    if !busy {
+        return Ok(false);
+    }
+    ensure!(
+        inspect_worker(home, config).await? == IncumbentWorker::Ready,
+        "Incumbent observability is unhealthy or unsupported"
+    );
+    let home = home.to_owned();
+    let ports = [config.server.data_port, config.server.admin_port];
+    // Bounded native export uses the verified incumbent without a proxy.
+    let target = tokio::task::spawn_blocking(move || -> Result<Option<ReadyTarget>> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
         let stream = match TcpStream::connect_timeout(&address, REQUEST_LIMIT) {
             Ok(stream) => stream,
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                bail!("Incumbent listener disappeared before export")
+            }
             Err(_) => bail!("listener export connection failed"),
         };
         stream.set_nodelay(true)?;
@@ -143,6 +153,113 @@ pub(crate) async fn handle_takeover(home: &Path, config: &Config, takeover: bool
     // Common CLI still drains/imports bindings and acquires the credential lease.
     Ok(false)
 }
+#[derive(serde::Serialize)]
+struct Preflight {
+    worker: crate::observability::WorkerStatus,
+    ready: bool,
+}
+
+async fn preflight(State(relay): State<Arc<RelayState>>) -> Json<Preflight> {
+    let obs = relay.observability_for_test_or_service();
+    Json(Preflight {
+        worker: obs.worker_status(),
+        ready: obs.worker_healthy() && !relay.is_draining() && health_ready(),
+    })
+}
+
+pub(crate) async fn inspect_worker(home: &Path, config: &Config) -> Result<IncumbentWorker> {
+    let port = config.server.admin_port;
+    if port == 0 {
+        return Ok(IncumbentWorker::Offline);
+    }
+    match tokio::time::timeout(
+        REQUEST_LIMIT,
+        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            return Ok(IncumbentWorker::Offline);
+        }
+        _ => bail!("Incumbent health connection failed"),
+    }
+    let token = Zeroizing::new(
+        crate::platform::load_existing_secret_file(&home.join("admin.token"))
+            .map_err(|_| anyhow!("listener export authentication unavailable"))?,
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(REQUEST_LIMIT)
+        .build()?;
+    let mut response = client
+        .get(format!("http://127.0.0.1:{port}{PREFLIGHT_PATH}"))
+        .bearer_auth(token.as_str())
+        .send()
+        .await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(IncumbentWorker::Unsupported);
+    }
+    ensure!(
+        response.status() == StatusCode::OK,
+        "Incumbent status was refused"
+    );
+    let mut bytes = Vec::with_capacity(4096);
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= 4096 - bytes.len(),
+            "Incumbent status too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    #[derive(serde::Deserialize)]
+    struct Worker {
+        state: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        worker: Worker,
+        ready: bool,
+    }
+    let reply: Reply =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("Incumbent status invalid"))?;
+    Ok(if reply.ready && reply.worker.state == "running" {
+        IncumbentWorker::Ready
+    } else {
+        IncumbentWorker::Unhealthy
+    })
+}
+
+pub(crate) async fn inspect_incumbent(
+    home: &Path,
+    config: &Config,
+) -> Result<Option<IncumbentWorker>> {
+    inspect_worker(home, config).await.map(Some)
+}
+
+pub(crate) async fn start_admin_drain(
+    relay: &Arc<RelayState>,
+    recipient: Option<u32>,
+    timeout: u64,
+    managed: bool,
+) -> Result<axum::response::Response, crate::service::DrainError> {
+    let response = relay
+        .begin_windows_drain(recipient, timeout, managed)
+        .await
+        .map_err(|_| crate::service::DrainError::Refused)?;
+    crate::service::wait_for_drain_lease(relay).await?;
+    Ok(response)
+}
+
+pub(crate) fn drain_recipient() -> Option<u32> {
+    READY_TARGET
+        .lock()
+        .ok()?
+        .as_ref()
+        .map(|target| target.ready.recipientpid)
+}
+
 pub(crate) fn initialize_listeners(config: &Config) -> Result<()> {
     listener_bank::initialize([config.server.data_port, config.server.admin_port])?;
     READINESS.initialize();
@@ -150,15 +267,19 @@ pub(crate) fn initialize_listeners(config: &Config) -> Result<()> {
 }
 pub(crate) fn routes(relay: Arc<RelayState>) -> Router {
     Router::new()
+        .route(PREFLIGHT_PATH, get(preflight))
         .route(EXPORT_PATH, post(export_listeners))
         .route(READY_PATH, post(listeners_ready))
         .layer(DefaultBodyLimit::max(listener_bank::WIRE_LIMIT))
         .with_state(relay)
 }
 async fn export_listeners(
-    State(_relay): State<Arc<RelayState>>,
+    State(relay): State<Arc<RelayState>>,
     Json(request): Json<listener_bank::ExportRequest>,
 ) -> axum::response::Response {
+    if !relay.observability_for_test_or_service().worker_healthy() || relay.is_draining() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "incumbent not ready").into_response();
+    }
     // Failed drain preparation keeps the incumbent and its listeners alive.
     // The bank alone fences shutdown and any previous recipient capability;
     // the relay's draining flag does not mean preparation succeeded.
@@ -200,37 +321,9 @@ pub(crate) fn notify_ready() -> Result<()> {
 pub(crate) async fn wait_for_shutdown(relay: Arc<RelayState>) -> Result<()> {
     tokio::select! {
         result = tokio::signal::ctrl_c() => { result?; }
-        _ = async {
-            relay.wait_for_drain_start().await;
-            finish_drain_preparation(&relay).await;
-        } => {}
+        _ = relay.wait_for_drain() => {}
     }
     Ok(())
-}
-
-async fn finish_drain_preparation(relay: &RelayState) {
-    let mut backoff = Duration::from_millis(100);
-    loop {
-        // The HTTP caller may still own drain_gate. Prefer its completion over
-        // another export; cancellation or failure leaves preparation to us.
-        tokio::select! {
-            biased;
-            _ = relay.wait_for_drain() => return,
-            prepared = relay.begin_drain() => {
-                if prepared.is_ok() {
-                    return;
-                }
-            }
-        }
-        // No listener closure or lease release is safe until preparation wins.
-        tracing::warn!("Drain preparation incomplete; retaining lease and retrying");
-        tokio::select! {
-            biased;
-            _ = relay.wait_for_drain() => return,
-            _ = tokio::time::sleep(backoff) => {}
-        }
-        backoff = (backoff * 2).min(Duration::from_secs(1));
-    }
 }
 
 /// Main calls after box admission and schedulers stop, immediately before

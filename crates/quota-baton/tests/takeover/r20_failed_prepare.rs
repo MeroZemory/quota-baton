@@ -89,38 +89,31 @@ async fn r20_failed_quota_prepare_allows_fresh_successor_retry() {
         assert_eq!(state.status(), StatusCode::OK);
         assert_eq!(
             state.json::<serde_json::Value>().await.unwrap()["draining"],
-            true
+            false
         );
-        // No successor is running here. The incumbent still accepts data
-        // connections and returns its explicit retryable drain response.
-        let response = client
-            .get(format!("http://127.0.0.1:{}/r20-listener-probe", home.data))
-            .bearer_auth(home.key())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()["retry-after"], "1");
-        response.bytes().await.unwrap();
+        upstream.state.push(ScriptedResponse::json(
+            StatusCode::OK,
+            r#"{"recovered":true}"#,
+        ));
+        assert_eq!(
+            data_account(&client, &home, "r20-incumbent-serves-after-refusal").await,
+            account
+        );
         assert!(!phase(&home, owner.pid, "lease_released"));
         assert!(!phase(&home, first.pid, "lease_acquired"));
-
-        // The first process has actually exited. Repair only the exact empty
-        // obstruction. The incumbent must finish draining without another HTTP
-        // request; its original listener-transfer readiness deadline still bounds
-        // shutdown when the intended recipient has already exited.
         fs::remove_dir(&quota).unwrap();
-        assert!(owner.wait(Duration::from_secs(45)).await.success());
-        until(|| phase(&home, owner.pid, "lease_released")).await;
+        until(|| quota.is_file()).await;
+        assert!(owner.status().is_none());
+        lease_busy(&home);
         let mut command = home.command();
         command.args(["serve", "--takeover"]).env("QB_LOG", "info");
         let second = Core::from_command(command, home.path.join("failed-prepare-second.stderr"));
         assert_ne!(first.pid, second.pid);
         ready(&client, &home, &token, second.pid).await;
         assert!(second.status().is_none());
+        assert!(owner.wait(Duration::from_secs(5)).await.success());
         lease_busy(&home);
-        // The old owner already exited and released its lease; persisted state
-        // replaces the memory-only import on this independent fresh startup.
+        // A fresh successor must still take over the recovered incumbent.
         until(|| phase(&home, second.pid, "listening")).await;
         until(|| {
             fs::read(&quota)
@@ -139,4 +132,166 @@ async fn r20_failed_quota_prepare_allows_fresh_successor_retry() {
     })
     .await
     .expect("failed-preparation takeover retry exceeded hard timeout");
+}
+#[cfg(all(feature = "testkit", debug_assertions))]
+mod incident_faults {
+    use super::*;
+
+    fn fault_command(home: &Home, fault: &str) -> Command {
+        let mut command = home.command();
+        command
+            .arg("serve")
+            .env("QB_TEST_TAKEOVER_HOME", &home.path)
+            .env(
+                "QB_TEST_TAKEOVER_PROFILE",
+                format!("{}/profile", home.usage.url),
+            )
+            .env("QB_TEST_TAKEOVER_FAULT", fault);
+        if fault != "worker_panic" {
+            command.arg("--takeover");
+        }
+        command
+    }
+
+    async fn lifecycle_preflight(client: &Client, home: &Home, token: &str) -> serde_json::Value {
+        let response = client
+            .get(home.admin_url("/admin/v1/lifecycle/preflight"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json().await.unwrap()
+    }
+
+    async fn post_drain(client: &Client, home: &Home, token: &str, pid: u32) -> StatusCode {
+        client
+            .post(home.admin_url("/admin/v1/lifecycle/drain"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"recipient_pid": pid}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    e2e!(
+        r20_worker_panic_refuses_check_and_successor_without_draining,
+        {
+            let upstream = CatalogUpstream::start().await;
+            let home = Home::new(&upstream.url).await;
+            let account = accounts(&home, 1).remove(0);
+            let client = client();
+            let owner = Core::from_command(
+                fault_command(&home, "worker_panic"),
+                home.path.join("worker-panic.stderr"),
+            );
+            let token = token(&home).await;
+            ready(&client, &home, &token, owner.pid).await;
+            let diagnostic = home.path.join("state/observability-worker.json");
+            until(|| diagnostic.is_file()).await;
+            let bytes = fs::read(diagnostic).unwrap();
+            assert!(bytes.len() <= 1024);
+            assert!(!String::from_utf8_lossy(&bytes).contains("private-worker-panic-canary"));
+            let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(saved["state"], "panicked");
+            assert_eq!(saved["pid"].as_u64(), Some(owner.pid as u64));
+            assert!(saved["panic_line"].as_u64().is_some());
+
+            let preflight = lifecycle_preflight(&client, &home, &token).await;
+            assert_eq!(preflight["worker"], saved);
+            assert_eq!(preflight["ready"], false);
+            let check = Core::from_command(
+                {
+                    let mut command = home.command();
+                    command.args(["serve", "--check"]);
+                    command
+                },
+                home.path.join("worker-panic-check.stderr"),
+            );
+            assert_eq!(check.wait(Duration::from_secs(6)).await.code(), Some(1));
+            let successor = Core::spawn(&home, true);
+            assert_eq!(successor.wait(Duration::from_secs(8)).await.code(), Some(1));
+            assert_eq!(
+                post_drain(&client, &home, &token, successor.pid).await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(!phase(&home, owner.pid, "lease_released"));
+            assert!(!phase(&home, successor.pid, "lease_acquired"));
+            lease_busy(&home);
+            upstream
+                .state
+                .push(ScriptedResponse::json(StatusCode::OK, r#"{"ok":true}"#));
+            assert_eq!(
+                data_account(&client, &home, "worker-panic-keep-serving").await,
+                account
+            );
+            assert!(owner.status().is_none());
+        }
+    );
+
+    async fn abandoned_grant_keeps_incumbent(fault: &str) {
+        let upstream = CatalogUpstream::start().await;
+        let home = Home::new(&upstream.url).await;
+        let account = accounts(&home, 1).remove(0);
+        let client = client();
+        let (owner, token) = start(&home, &client).await;
+        let abandoned = Core::from_command(
+            fault_command(&home, fault),
+            home.path.join("abandoned-successor.stderr"),
+        );
+        until(|| {
+            abandoned
+                .stderr()
+                .contains("Synthetic listener grant received")
+        })
+        .await;
+        if fault == "expire" {
+            // The grant is valid for 40 s from the real incumbent's export. The
+            // child still owns its imported sockets while we test the expired grant.
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert!(abandoned.status().is_none());
+        } else {
+            assert_eq!(abandoned.wait(Duration::from_secs(6)).await.code(), Some(1));
+        }
+        assert_eq!(
+            post_drain(&client, &home, &token, abandoned.pid).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            lifecycle_preflight(&client, &home, &token).await["ready"],
+            true
+        );
+        lease_busy(&home);
+        upstream
+            .state
+            .push(ScriptedResponse::json(StatusCode::OK, r#"{"ok":true}"#));
+        assert_eq!(
+            data_account(&client, &home, "abandoned-grant-keep-serving").await,
+            account
+        );
+        assert!(!phase(&home, owner.pid, "lease_released"));
+        assert!(!phase(&home, abandoned.pid, "lease_acquired"));
+        assert_eq!(abandoned.wait(Duration::from_secs(7)).await.code(), Some(1));
+
+        let successor = Core::spawn(&home, true);
+        ready(&client, &home, &token, successor.pid).await;
+        assert!(owner.wait(Duration::from_secs(5)).await.success());
+        lease_busy(&home);
+        upstream
+            .state
+            .push(ScriptedResponse::json(StatusCode::OK, r#"{"ok":true}"#));
+        assert_eq!(
+            data_account(&client, &home, "after-abandoned-grant-takeover").await,
+            account
+        );
+    }
+
+    e2e!(r20_abandoned_listener_recipient_leaves_incumbent_usable, {
+        abandoned_grant_keeps_incumbent("abandon").await;
+    });
+
+    e2e!(r20_expired_listener_recipient_leaves_incumbent_usable, {
+        abandoned_grant_keeps_incumbent("expire").await;
+    });
 }

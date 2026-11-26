@@ -376,6 +376,7 @@ async fn routing_update(
 struct DrainRequest {
     #[serde(default = "default_drain_timeout")]
     drain_timeout_secs: u64,
+    recipient_pid: Option<u32>,
 }
 
 fn default_drain_timeout() -> u64 {
@@ -387,27 +388,28 @@ async fn lifecycle_drain(
     headers: axum::http::HeaderMap,
     request: Result<Json<DrainRequest>, JsonRejection>,
 ) -> Response {
-    let timeout = request.ok().map(|Json(value)| value.drain_timeout_secs);
+    let request = request.ok().map(|Json(value)| value);
+    let timeout = request.as_ref().map(|value| value.drain_timeout_secs);
     let timeout = timeout
         .unwrap_or_else(default_drain_timeout)
         .clamp(1, 30 * 60);
-    state.relay.set_drain_timeout(timeout);
-    match state.relay.begin_drain().await {
-        Ok(bindings) => match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            state.relay.wait_for_lease_release(),
-        )
-        .await
-        {
-            Ok(()) => {
-                let mut capability = headers.get_all("x-qb-launch-handover").iter();
-                let managed = capability.next().is_some_and(|value| value == "1")
-                    && capability.next().is_none();
-                state.relay.takeover_reply(bindings, managed)
-            }
-            Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "Lease handover timed out"),
-        },
-        Err(()) => error(
+    let mut capability = headers.get_all("x-qb-launch-handover").iter();
+    let managed =
+        capability.next().is_some_and(|value| value == "1") && capability.next().is_none();
+    use crate::service::DrainError;
+    match crate::service::start_admin_drain(
+        &state.relay,
+        request.and_then(|value| value.recipient_pid),
+        timeout,
+        managed,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(DrainError::LeaseTimeout) => {
+            error(StatusCode::SERVICE_UNAVAILABLE, "Lease handover timed out")
+        }
+        Err(DrainError::Refused) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Drain is still in progress",
         ),

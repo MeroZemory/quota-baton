@@ -12,6 +12,7 @@ pub(super) async fn request(
     port: u16,
     token: &str,
     drain_timeout_secs: u64,
+    recipient_pid: Option<u32>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     tokio::time::timeout(std::time::Duration::from_secs(35), async {
         ensure!(
@@ -21,7 +22,8 @@ pub(super) async fn request(
             "Invalid local handover credential"
         );
         let body = serde_json::to_vec(&serde_json::json!({
-            "drain_timeout_secs": drain_timeout_secs
+            "drain_timeout_secs": drain_timeout_secs,
+            "recipient_pid": recipient_pid
         }))?;
         // Fixed capacity: extending these bounded fields never reallocates a
         // credential-bearing request buffer. No formatted token String exists.

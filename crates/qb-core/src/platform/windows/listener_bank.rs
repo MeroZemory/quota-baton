@@ -489,14 +489,53 @@ pub(super) fn ready(request: &ReadyRequest) -> Result<()> {
     Ok(())
 }
 
-fn transfer_state() -> Option<(Instant, bool)> {
+/// Receiver identity is checked against the retained process object under
+/// the listener-bank lock. Commit also fences any later export.
+pub(crate) fn check_drain_recipient(pid: Option<u32>, commit: bool) -> Result<Option<Instant>> {
+    let mut guard = lock()?;
+    let Some(bank) = guard.as_mut() else {
+        ensure!(pid.is_none(), "listener recipient unavailable");
+        return Ok(None);
+    };
+    ensure!(
+        !bank.stopping && bank.closed == [false; 2],
+        "incumbent listeners unavailable"
+    );
+    let deadline = if let Some(pid) = pid {
+        let transfer = bank
+            .transfer
+            .as_ref()
+            .ok_or_else(|| anyhow!("listener recipient unavailable"))?;
+        ensure!(
+            transfer.pid == pid
+                && transfer.exported
+                && !transfer.ready
+                && Instant::now() < transfer.deadline
+                && recipient_life(&transfer.recipient) == RecipientLife::Alive,
+            "listener recipient no longer available"
+        );
+        Some(transfer.deadline)
+    } else {
+        ensure!(
+            bank.transfer.is_none(),
+            "listener recipient identity required"
+        );
+        None
+    };
+    if commit {
+        bank.stopping = true;
+    }
+    Ok(deadline)
+}
+
+fn transfer_state() -> Option<(bool, RecipientLife)> {
     lock()
         .ok()?
         .as_ref()?
         .transfer
         .as_ref()
         .filter(|transfer| transfer.exported)
-        .map(|t| (t.deadline, t.ready))
+        .map(|t| (t.ready, recipient_life(&t.recipient)))
 }
 
 pub(super) fn prepare_shutdown() -> Option<Instant> {
@@ -516,15 +555,22 @@ pub(super) async fn wait_ready(deadline: Instant) -> bool {
         let notified = CHANGED.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if transfer_state().is_some_and(|(_, ready)| ready) {
-            return true;
+        match transfer_state() {
+            Some((true, _)) => return true,
+            Some((false, RecipientLife::Alive)) => {}
+            _ => return false,
         }
-        if tokio::time::timeout_at(deadline.into(), notified)
-            .await
-            .is_err()
-        {
+        let now = Instant::now();
+        if now >= deadline {
             return false;
         }
+        // A process exit does not signal the listener notification. Poll only
+        // the retained handle and keep the original deadline.
+        let _ = tokio::time::timeout_at(
+            deadline.min(now + Duration::from_millis(100)).into(),
+            notified,
+        )
+        .await;
     }
 }
 

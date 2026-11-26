@@ -894,3 +894,29 @@ pub(crate) async fn wait_handover_ready() -> bool {
 pub(crate) fn listener_closed(_: &'static str) {}
 
 pub(crate) async fn prepare_listener_shutdown(_: Arc<RelayState>) {}
+
+pub(crate) async fn inspect_incumbent(
+    _: &Path,
+    _: &Config,
+) -> anyhow::Result<Option<crate::service::IncumbentWorker>> {
+    Ok(None)
+}
+
+pub(crate) fn drain_recipient() -> Option<u32> {
+    None
+}
+
+pub(crate) async fn start_admin_drain(
+    relay: &Arc<RelayState>,
+    _: Option<u32>,
+    timeout: u64,
+    managed: bool,
+) -> std::result::Result<axum::response::Response, crate::service::DrainError> {
+    relay.set_drain_timeout(timeout);
+    let bindings = relay
+        .begin_drain()
+        .await
+        .map_err(|_| crate::service::DrainError::Refused)?;
+    crate::service::wait_for_drain_lease(relay).await?;
+    Ok(relay.takeover_reply(bindings, managed))
+}

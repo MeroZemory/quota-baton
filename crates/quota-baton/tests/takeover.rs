@@ -1,9 +1,6 @@
 //! Two real cores per scenario; only disposable homes and numeric loopback fakes.
 #[path = "../src/fixture_support.rs"]
 mod fixture_support;
-#[cfg(windows)]
-#[path = "takeover/r20_failed_prepare.rs"]
-mod r20_failed_prepare;
 #[path = "takeover/r20_stress.rs"]
 mod r20_stress;
 use futures_util::{SinkExt, StreamExt};
@@ -53,6 +50,10 @@ macro_rules! e2e {
         }
     };
 }
+
+#[cfg(windows)]
+#[path = "takeover/r20_failed_prepare.rs"]
+mod r20_failed_prepare;
 
 // 실패 원인(타임아웃, 연결 거부, 끊김)을 구분할 수 있도록 오류 원인 사슬을 남긴다.
 fn error_chain(error: &reqwest::Error) -> String {

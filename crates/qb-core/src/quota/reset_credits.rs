@@ -910,3 +910,15 @@ fn reset_endpoint_allowed(url: &reqwest::Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
 }
+
+#[cfg(windows)]
+mod takeover_methods {
+    use super::*;
+    impl UsagePoller {
+        pub(crate) async fn prepare_takeover_reset_credits(
+            &self,
+        ) -> reset::takeover::TakeoverResetCreditsGuard<'_> {
+            self.reset_credits.prepare_takeover().await
+        }
+    }
+}

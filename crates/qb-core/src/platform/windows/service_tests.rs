@@ -88,7 +88,7 @@ fn drain_relay(fixture: &Fixture) -> (Arc<RelayState>, Arc<crate::observability:
 }
 
 #[tokio::test]
-async fn drain_watcher_retries_failed_preparation_without_releasing_lease() {
+async fn windows_takeover_failed_quota_prepare_restores_admission() {
     let fixture = Fixture::new();
     let (relay, obs) = drain_relay(&fixture);
     let quota = fixture.home.join("state/quota.json");
@@ -100,45 +100,44 @@ async fn drain_watcher_retries_failed_preparation_without_releasing_lease() {
         crate::accounts::Provider::Codex,
         &headers,
     );
-    assert!(relay.begin_drain().await.is_err());
-    assert!(relay.is_draining());
-    assert!(matches!(
-        crate::accounts::AccountStore::acquire(&fixture.home),
-        Err(crate::accounts::StoreError::LeaseBusy)
-    ));
-    // Start the watcher after the original notification and failure. It must
-    // observe the level-triggered drain start, then retry until storage repairs.
-    let watching = tokio::spawn(wait_for_shutdown(relay.clone()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), relay.wait_for_drain())
-            .await
-            .is_err()
-    );
-    assert!(!watching.is_finished());
+    assert!(relay.begin_windows_drain(None, 30, false).await.is_err());
+    assert!(!relay.is_draining());
     assert!(matches!(
         crate::accounts::AccountStore::acquire(&fixture.home),
         Err(crate::accounts::StoreError::LeaseBusy)
     ));
     std::fs::remove_dir(&quota).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), watching)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    assert!(relay.begin_windows_drain(None, 30, false).await.is_ok());
     assert!(quota.is_file());
+    relay.release_lease_after_drain();
+    let _successor = crate::accounts::AccountStore::acquire(&fixture.home).unwrap();
+}
+
+#[tokio::test]
+async fn windows_takeover_worker_loss_does_not_start_drain() {
+    let fixture = Fixture::new();
+    let (relay, obs) = drain_relay(&fixture);
+    obs.fail_worker_for_test(true);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while obs.worker_healthy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(relay.begin_windows_drain(None, 30, false).await.is_err());
+    assert!(!relay.is_draining());
     assert!(matches!(
         crate::accounts::AccountStore::acquire(&fixture.home),
         Err(crate::accounts::StoreError::LeaseBusy)
     ));
-    relay.release_lease_after_drain();
-    let _successor = crate::accounts::AccountStore::acquire(&fixture.home).unwrap();
 }
 
 #[tokio::test]
 async fn drain_watcher_accepts_completed_preparation_and_keeps_lease() {
     let fixture = Fixture::new();
     let (relay, _obs) = drain_relay(&fixture);
-    relay.begin_drain().await.unwrap();
+    relay.begin_windows_drain(None, 30, false).await.unwrap();
     tokio::time::timeout(Duration::from_secs(1), wait_for_shutdown(relay.clone()))
         .await
         .unwrap()
@@ -154,7 +153,8 @@ async fn drain_watcher_finishes_after_cancellation_or_concurrent_completion() {
     let fixture = Fixture::new();
     let (relay, _obs) = drain_relay(&fixture);
     let preparing_relay = relay.clone();
-    let preparing = tokio::spawn(async move { preparing_relay.begin_drain().await });
+    let preparing =
+        tokio::spawn(async move { preparing_relay.begin_windows_drain(None, 30, false).await });
     relay.wait_for_drain_start().await;
     preparing.abort();
     match preparing.await {
@@ -180,7 +180,10 @@ async fn drain_watcher_preserves_original_successful_preparation() {
     let fixture = Fixture::new();
     let (relay, _obs) = drain_relay(&fixture);
     let (prepared, watched) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(relay.begin_drain(), wait_for_shutdown(relay.clone()))
+        tokio::join!(
+            relay.begin_windows_drain(None, 30, false),
+            wait_for_shutdown(relay.clone())
+        )
     })
     .await
     .unwrap();

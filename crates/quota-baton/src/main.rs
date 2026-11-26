@@ -281,10 +281,12 @@ async fn request_takeover(
 ) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
     let secrets = qb_core::local_secrets::load_or_create(home)?;
     qb_core::service::trace_handover_phase("drain_requested");
+    let recipient_pid = qb_core::service::drain_recipient();
     let bytes = takeover_client::request(
         config.server.admin_port,
         &secrets.admin_token,
         config.server.drain_timeout_secs,
+        recipient_pid,
     )
     .await?;
     qb_core::service::trace_handover_phase("drain_acknowledged");
@@ -317,7 +319,14 @@ async fn run() -> anyhow::Result<()> {
         } => {
             if check {
                 qb_core::check_private_data_home(&home)?;
-                qb_core::config::Config::load(&home)?;
+                let config = qb_core::config::Config::load(&home)?;
+                if let Some(worker) = qb_core::service::inspect_incumbent(&home, &config).await? {
+                    use qb_core::service::IncumbentWorker;
+                    anyhow::ensure!(
+                        matches!(worker, IncumbentWorker::Ready | IncumbentWorker::Offline),
+                        "Incumbent observability is unhealthy or unsupported"
+                    );
+                }
                 println_utf8!("데이터 폴더 권한과 설정을 확인했습니다.");
                 return Ok(());
             }
@@ -336,9 +345,36 @@ async fn run() -> anyhow::Result<()> {
                 }
                 _ => anyhow::bail!("합성 인계 검사의 홈과 프로필 주소를 함께 지정하세요."),
             }
+            #[cfg(all(feature = "testkit", debug_assertions))]
+            let takeover_fault = match std::env::var("QB_TEST_TAKEOVER_FAULT") {
+                Err(std::env::VarError::NotPresent) => None,
+                fault => {
+                    let fault = fault?;
+                    anyhow::ensure!(
+                        matches!(fault.as_str(), "worker_panic" | "abandon" | "expire")
+                            && (takeover != (fault == "worker_panic"))
+                            && std::env::var_os("QB_TEST_TAKEOVER_HOME").is_some()
+                            && std::env::var_os("QB_TEST_TAKEOVER_PROFILE").is_some(),
+                        "Invalid synthetic takeover fault"
+                    );
+                    Some(fault)
+                }
+            };
             let config = qb_core::config::Config::load(&home)?;
             if qb_core::service::handle_takeover(&home, &config, takeover).await? {
                 return Ok(());
+            }
+            #[cfg(all(feature = "testkit", debug_assertions))]
+            if let Some(fault @ ("abandon" | "expire")) = takeover_fault.as_deref() {
+                anyhow::ensure!(
+                    qb_core::service::drain_recipient() == Some(std::process::id()),
+                    "Synthetic listener grant was not received"
+                );
+                eprintln!("Synthetic listener grant received");
+                if fault == "expire" {
+                    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                }
+                anyhow::bail!("Synthetic successor abandoned the listener grant");
             }
             qb_core::service::initialize_listeners(&config)?;
             let _logs = qb_core::logging::init(&home)?;
@@ -519,6 +555,10 @@ async fn run() -> anyhow::Result<()> {
                     })
                 }),
             )?;
+            #[cfg(all(feature = "testkit", debug_assertions))]
+            if takeover_fault.as_deref() == Some("worker_panic") {
+                observability.fail_worker_for_test(true);
+            }
             let polling = relay.quota.start();
             let refreshing = relay.start_refresh_scheduler();
             let catalogs = relay.start_catalog_scheduler();
@@ -628,6 +668,22 @@ async fn run() -> anyhow::Result<()> {
         Command::Status { options } => {
             let config = qb_core::config::Config::load(&home)?;
             accounts_cli::status(&home, &config).await?;
+            {
+                use qb_core::service::IncumbentWorker;
+                let status = match qb_core::service::inspect_incumbent(&home, &config).await {
+                    Ok(Some(IncumbentWorker::Ready)) => Some("정상"),
+                    Ok(Some(IncumbentWorker::Offline)) => Some("실행 중인 코어 없음"),
+                    Ok(Some(IncumbentWorker::Unsupported)) => {
+                        Some("구버전에서 상태를 제공하지 않음")
+                    }
+                    Ok(Some(IncumbentWorker::Unhealthy)) => Some("비정상 또는 인수 준비 중"),
+                    Ok(None) => None,
+                    Err(_) => Some("확인 실패"),
+                };
+                if let Some(status) = status {
+                    println_utf8!("관측 작업 스레드 · {status}");
+                }
+            }
             platform::status_extra(&home, options)?;
         }
         Command::Accounts { command } => {

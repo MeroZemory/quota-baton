@@ -1,4 +1,6 @@
 mod takeover_handover;
+#[cfg(windows)]
+mod takeover_recovery;
 pub use takeover_handover::MAX_REPLY_BYTES as MAX_TAKEOVER_REPLY_BYTES;
 mod box_scope;
 mod catalog_client_observation;

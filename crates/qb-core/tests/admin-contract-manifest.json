@@ -788,7 +788,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 604,
+        "line": 606,
         "rule": "admin-json",
         "snippet": "json!({\"changed\":[],\"removed\":[],\"resync\":true})",
         "field": "",
@@ -802,7 +802,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 691,
+        "line": 693,
         "rule": "serde-default",
         "snippet": "default",
         "field": "force",

@@ -20,6 +20,48 @@ pub fn prepare_process() -> anyhow::Result<()> {
 pub async fn handle_takeover(home: &Path, config: &Config, takeover: bool) -> anyhow::Result<bool> {
     crate::platform::service::handle_takeover(home, config, takeover).await
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncumbentWorker {
+    Offline,
+    Ready,
+    Unhealthy,
+    Unsupported,
+}
+
+pub async fn inspect_incumbent(
+    home: &Path,
+    config: &Config,
+) -> anyhow::Result<Option<IncumbentWorker>> {
+    crate::platform::service::inspect_incumbent(home, config).await
+}
+
+pub fn drain_recipient() -> Option<u32> {
+    crate::platform::service::drain_recipient()
+}
+
+pub(crate) enum DrainError {
+    Refused,
+    LeaseTimeout,
+}
+
+pub(crate) async fn wait_for_drain_lease(relay: &RelayState) -> Result<(), DrainError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        relay.wait_for_lease_release(),
+    )
+    .await
+    .map_err(|_| DrainError::LeaseTimeout)
+}
+
+pub(crate) async fn start_admin_drain(
+    relay: &Arc<RelayState>,
+    recipient: Option<u32>,
+    timeout: u64,
+    managed: bool,
+) -> Result<axum::response::Response, DrainError> {
+    crate::platform::service::start_admin_drain(relay, recipient, timeout, managed).await
+}
+
 pub fn initialize_listeners(config: &Config) -> anyhow::Result<()> {
     crate::platform::service::initialize_listeners(config)
 }
