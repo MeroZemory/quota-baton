@@ -2020,13 +2020,18 @@ impl Observability {
 }
 impl Drop for Observability {
     fn drop(&mut self) {
+        let running = self.worker_healthy();
         let Some(worker) = self.worker.take() else {
             return;
         };
-        self.worker_health.request_stop();
+        if running {
+            self.worker_health.request_stop();
+        }
         let tx = self.tx.clone();
         let cleanup = move || {
-            let _ = tx.send(Command::Stop);
+            if running {
+                let _ = tx.send(Command::Stop);
+            }
             let _ = worker.join();
         };
         // 마지막 Arc가 요청 처리 중 해제되어도 런타임 스레드는 종료 배출을 기다리지 않는다.
