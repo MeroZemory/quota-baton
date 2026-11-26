@@ -2918,7 +2918,7 @@ mod tests {
         assert!(text.contains("\"reread_tokens\":90"));
     }
 
-    fn directory() -> tempfile::TempDir {
+    pub(super) fn directory() -> tempfile::TempDir {
         let base = std::env::current_exe()
             .unwrap()
             .canonicalize()
@@ -2932,7 +2932,7 @@ mod tests {
         qb_testkit::fixture::tempdir_in(base).unwrap()
     }
 
-    fn record() -> RequestRecord {
+    pub(super) fn record() -> RequestRecord {
         RequestRecord {
             ts: Utc::now().to_rfc3339(),
             req: "request-1".into(),
@@ -3455,70 +3455,6 @@ mod tests {
         )
     }
 
-    #[cfg(windows)]
-    mod reversible_quota {
-        use super::*;
-        #[test]
-        fn quota_takeover_pause_preserves_latest_state_and_cancel_resumes() {
-            let dir = directory();
-            let obs = Observability::new(dir.path(), None).unwrap();
-            let mut headers = HeaderMap::new();
-            headers.insert("x-codex-limit-reached", "true".parse().unwrap());
-            obs.observe_headers("cx-before", Provider::Codex, &headers);
-            obs.prepare_quota_takeover().unwrap();
-            let path = dir.path().join("state/quota.json");
-            let before = fs::read(&path).unwrap();
-            obs.prepare_quota_takeover().unwrap();
-            obs.observe_headers("cx-during", Provider::Codex, &headers);
-            let revision = obs.dashboard.revisions().0;
-            obs.dashboard.account_event(
-                crate::dashboard::history::ActivityKind::Login,
-                Provider::Codex,
-                Some("cx-during"),
-                None,
-                None,
-            );
-            assert!(obs.dashboard.revisions().0 > revision);
-            obs.record_request(record());
-            obs.flush().unwrap();
-            assert_eq!(fs::read(&path).unwrap(), before);
-            // Preparation leaves ledger writes and the worker running.
-            assert!(obs.worker_healthy());
-            let ledger = dir
-                .path()
-                .join("ledger")
-                .join(format!("{}.jsonl", Utc::now().format("%Y-%m-%d")));
-            assert_eq!(fs::read_to_string(ledger).unwrap().lines().count(), 1);
-            obs.cancel_quota_takeover().unwrap();
-            obs.cancel_quota_takeover().unwrap();
-            obs.flush().unwrap();
-            let after: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert!(after["accounts"]["cx-before"].is_object());
-            assert!(after["accounts"]["cx-during"].is_object());
-            obs.freeze_quota().unwrap();
-            assert!(obs.cancel_quota_takeover().is_err());
-            assert!(obs.prepare_quota_takeover().is_err());
-        }
-
-        #[test]
-        fn quota_takeover_failed_prepare_does_not_pause_writer() {
-            let dir = directory();
-            let obs = Observability::new(dir.path(), None).unwrap();
-            let path = dir.path().join("state/quota.json");
-            fs::create_dir(&path).unwrap();
-            let mut headers = HeaderMap::new();
-            headers.insert("x-codex-limit-reached", "true".parse().unwrap());
-            obs.observe_headers("cx-synthetic", Provider::Codex, &headers);
-            assert!(obs.prepare_quota_takeover().is_err());
-            assert!(obs.worker_healthy());
-            fs::remove_dir(&path).unwrap();
-            obs.flush().unwrap();
-            let quota: serde_json::Value =
-                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-            assert!(quota["accounts"]["cx-synthetic"].is_object());
-        }
-    }
     #[test]
     fn worker_health_unexpected_return_and_disconnect_are_failures() {
         for disconnected in [false, true] {
@@ -4339,49 +4275,9 @@ mod tests {
 }
 
 #[cfg(windows)]
-mod takeover_quota {
-    use super::*;
-    impl Observability {
-        pub(crate) fn restart_tape_after_cancel(
-            &self,
-            home: &Path,
-            config: &crate::config::RoutingReplayConfig,
-        ) -> anyhow::Result<Option<Arc<replay_runtime::Runtime>>> {
-            let mut slot = self
-                .replay
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if slot.is_none() || !config.enabled {
-                return Ok(None);
-            }
-            let replay = Arc::new(replay_runtime::Runtime::start_tape(
-                &home.join("state/decision-tape-v9"),
-                config.disk_limit_mib,
-                config.hourly_encoded_byte_limit,
-            )?);
-            *slot = Some(replay.clone());
-            Ok(Some(replay))
-        }
+#[path = "observability/takeover_quota.rs"]
+mod takeover_quota;
 
-        /// Reversible Windows preparation; the caller freezes the dashboard at commit.
-        pub(crate) fn prepare_quota_takeover(&self) -> anyhow::Result<()> {
-            let (tx, rx) = mpsc::channel();
-            self.tx
-                .send(Command::PrepareQuotaTakeover(tx))
-                .map_err(|_| anyhow::anyhow!("observability worker unavailable"))?;
-            rx.recv()
-                .map_err(|_| anyhow::anyhow!("observability worker unavailable"))?
-                .map_err(anyhow::Error::msg)
-        }
-
-        pub(crate) fn cancel_quota_takeover(&self) -> anyhow::Result<()> {
-            let (tx, rx) = mpsc::channel();
-            self.tx
-                .send(Command::CancelQuotaTakeover(tx))
-                .map_err(|_| anyhow::anyhow!("observability worker unavailable"))?;
-            rx.recv()
-                .map_err(|_| anyhow::anyhow!("observability worker unavailable"))?
-                .map_err(anyhow::Error::msg)
-        }
-    }
-}
+#[cfg(all(test, windows))]
+#[path = "observability/reversible_quota.rs"]
+mod reversible_quota;

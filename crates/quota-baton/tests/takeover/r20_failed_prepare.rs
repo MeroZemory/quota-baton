@@ -314,7 +314,10 @@ mod incident_faults {
             let mut contents = fs::read_to_string(&config).unwrap();
             contents.push_str("\n[routing_replay]\nenabled=true\n");
             fixture_support::write_private(config, contents).unwrap();
-            let account = accounts(&home, 1).remove(0);
+            // A normal rotation cannot replace a credential with an earlier
+            // last-refresh timestamp. This case must start with an older one.
+            let initial_refresh = chrono::Utc::now() - chrono::Duration::days(1);
+            let account = accounts_with_last_refresh_at(&home, 1, initial_refresh).remove(0);
             let client = client();
             let owner = Core::from_command(
                 fault_command(&home, "pause_before_release"),
@@ -376,7 +379,29 @@ mod incident_faults {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(refreshed.status(), StatusCode::OK);
+            if refreshed.status() != StatusCode::OK {
+                let outcomes = tokio::time::timeout(Duration::from_millis(500), async {
+                    loop {
+                        let outcomes = ledger(&home)
+                            .into_iter()
+                            .filter(|row| row["event"] == "token_refresh")
+                            .filter_map(|row| row["outcome"].as_str().map(str::to_owned))
+                            .collect::<Vec<_>>();
+                        if !outcomes.is_empty() {
+                            break outcomes;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_default();
+                panic!(
+                    "native refresh after rollback: status {}, fake token posts {}, recorded outcomes {:?}",
+                    refreshed.status(),
+                    home.token.state.requests().len(),
+                    outcomes
+                );
+            }
             assert_eq!(
                 refreshed.json::<serde_json::Value>().await.unwrap()["outcome"],
                 "success"
@@ -386,6 +411,9 @@ mod incident_faults {
                 home.token.state.requests()[0].path_and_query,
                 "/oauth/token"
             );
+            let stored = AccountStore::list_metadata(&home.path).unwrap().remove(0);
+            assert!(stored.token_meta.last_refresh_at > Some(initial_refresh));
+            assert!(!stored.token_meta.refresh_uncertain);
 
             upstream
                 .state
@@ -394,6 +422,14 @@ mod incident_faults {
                 data_account(&client, &home, "after-recipient-dies-before-release").await,
                 account
             );
+
+            assert!(upstream.state.requests().iter().any(|request| {
+                request.path_and_query == "/responses"
+                    && request
+                        .headers
+                        .get("authorization")
+                        .is_some_and(|value| value == "Bearer synthetic-restored-access")
+            }));
 
             let successor = Core::spawn(&home, true);
             ready(&client, &home, &token, successor.pid).await;

@@ -339,6 +339,14 @@ async fn start(home: &Home, client: &Client) -> (Core, String) {
 
 // Save real encrypted synthetic OAuth credentials under the home lease, before A.
 fn accounts(home: &Home, count: usize) -> Vec<String> {
+    accounts_with_last_refresh_at(home, count, "2030-01-01T00:00:00Z".parse().unwrap())
+}
+
+fn accounts_with_last_refresh_at(
+    home: &Home,
+    count: usize,
+    last_refresh_at: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
     let store = AccountStore::acquire(&home.path).unwrap();
     (0..count)
         .map(|i| {
@@ -372,7 +380,7 @@ fn accounts(home: &Home, count: usize) -> Vec<String> {
                 generation: 0,
                 token_meta: TokenMeta {
                     expires_at: Some("2099-01-01T00:00:00Z".parse().unwrap()),
-                    last_refresh_at: Some("2030-01-01T00:00:00Z".parse().unwrap()),
+                    last_refresh_at: Some(last_refresh_at),
                     refresh_uncertain: false,
                 },
             };

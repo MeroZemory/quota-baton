@@ -1124,21 +1124,8 @@ impl Runtime {
     }
 }
 #[cfg(windows)]
-mod takeover {
-    use super::*;
-
-    impl Runtime {
-        pub(crate) fn pause_for_takeover(&self) -> bool {
-            let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            !self.frozen.swap(true, Ordering::AcqRel)
-        }
-
-        pub(crate) fn cancel_takeover_pause(&self) {
-            let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            self.frozen.store(false, Ordering::Release);
-        }
-    }
-}
+#[path = "runtime/takeover.rs"]
+mod takeover;
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
