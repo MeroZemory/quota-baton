@@ -78,7 +78,11 @@ async fn r20_takeover_does_not_fall_back_if_export_disappears_after_preflight() 
     let accounts = crate::platform::prepare_account_directory(&fixture.home).unwrap();
     let _owner = crate::platform::Lease::acquire(&accounts).unwrap();
     let _secrets = crate::local_secrets::load_or_create(&fixture.home).unwrap();
-    let listener = tokio::net::TcpListener::from_std(fixture.admin.try_clone().unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut config = fixture.config.clone();
+    config.server.admin_port = listener.local_addr().unwrap().port();
     let app = Router::new()
         .route(
             PREFLIGHT_PATH,
@@ -88,10 +92,17 @@ async fn r20_takeover_does_not_fall_back_if_export_disappears_after_preflight() 
         )
         .route(EXPORT_PATH, post(|| async { StatusCode::NOT_FOUND }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let result = handle_takeover(&fixture.home, &fixture.config, true).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        handle_takeover(&fixture.home, &config, true),
+    )
+    .await;
     server.abort();
     let _ = server.await;
-    assert_eq!(result.unwrap_err().to_string(), "listener export refused");
+    assert_eq!(
+        result.unwrap().unwrap_err().to_string(),
+        "listener export refused"
+    );
     assert!(matches!(
         crate::platform::Lease::acquire(&accounts),
         Err(crate::accounts::StoreError::LeaseBusy)
