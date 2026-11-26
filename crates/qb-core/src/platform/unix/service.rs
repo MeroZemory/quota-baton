@@ -895,6 +895,10 @@ pub(crate) fn listener_closed(_: &'static str) {}
 
 pub(crate) async fn prepare_listener_shutdown(_: Arc<RelayState>) {}
 
+pub(crate) fn observability_worker_header(_: &RelayState) -> Option<&'static str> {
+    None
+}
+
 pub(crate) async fn inspect_incumbent(
     _: &Path,
     _: &Config,

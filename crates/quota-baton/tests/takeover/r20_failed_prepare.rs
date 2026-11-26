@@ -211,6 +211,22 @@ mod incident_faults {
             let preflight = lifecycle_preflight(&client, &home, &token).await;
             assert_eq!(preflight["worker"], saved);
             assert_eq!(preflight["ready"], false);
+            let mut status = home.command();
+            status
+                .arg("status")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let output = tokio::task::spawn_blocking(move || status.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == "관측 작업 스레드: 비정상")
+            );
             let check = Core::from_command(
                 {
                     let mut command = home.command();

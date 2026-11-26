@@ -445,7 +445,7 @@ async fn runtime_state(State(state): State<RuntimeAdmin>) -> Response {
                     Some(state.relay.quota.reset_credit_cached(&account.id, provider));
             }
             let pools = crate::account_runtime::account_pools(&accounts);
-            Json(qb_proto::AdminState {
+            let mut response = Json(qb_proto::AdminState {
                 pools,
                 warnings: state.relay.recent_warnings(),
                 draining: Some(state.relay.is_draining()),
@@ -467,7 +467,14 @@ async fn runtime_state(State(state): State<RuntimeAdmin>) -> Response {
                 data_port: state.data_port,
                 version: env!("CARGO_PKG_VERSION").to_owned(),
             })
-            .into_response()
+            .into_response();
+            if let Some(worker) = crate::service::observability_worker_header(&state.relay) {
+                response.headers_mut().insert(
+                    crate::service::OBSERVABILITY_WORKER_HEADER,
+                    axum::http::HeaderValue::from_static(worker),
+                );
+            }
+            response
         }
         Err(()) => error(
             StatusCode::INTERNAL_SERVER_ERROR,

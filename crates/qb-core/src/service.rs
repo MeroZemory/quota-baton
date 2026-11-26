@@ -28,6 +28,12 @@ pub enum IncumbentWorker {
     Unsupported,
 }
 
+pub const OBSERVABILITY_WORKER_HEADER: &str = "x-qb-observability-worker";
+
+pub(crate) fn observability_worker_header(relay: &RelayState) -> Option<&'static str> {
+    crate::platform::service::observability_worker_header(relay)
+}
+
 pub async fn inspect_incumbent(
     home: &Path,
     config: &Config,

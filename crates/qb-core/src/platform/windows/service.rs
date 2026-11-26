@@ -226,6 +226,16 @@ pub(crate) async fn inspect_worker(home: &Path, config: &Config) -> Result<Incum
     })
 }
 
+pub(crate) fn observability_worker_header(relay: &RelayState) -> Option<&'static str> {
+    Some(
+        if relay.observability_for_test_or_service().worker_healthy() {
+            "running"
+        } else {
+            "degraded"
+        },
+    )
+}
+
 pub(crate) async fn inspect_incumbent(
     home: &Path,
     config: &Config,

@@ -687,8 +687,10 @@ pub(crate) fn status_heading(home: &Path, running: bool) -> anyhow::Result<Vec<S
 
 pub async fn status(home: &Path, config: &Config) -> anyhow::Result<()> {
     let english = config.ui.language == qb_core::config::UiLanguage::En;
-    let (running, accounts) = if let Some(accounts) = live_account_views(home, config).await? {
-        (true, accounts)
+    let (running, accounts, worker) = if let Some((state, worker)) =
+        live_status(home, config).await?
+    {
+        (true, cli_account_rows(&state.accounts)?, worker)
     } else {
         let home = home.to_owned();
         let accounts =
@@ -714,7 +716,7 @@ pub async fn status(home: &Path, config: &Config) -> anyhow::Result<()> {
             }).collect())
             })
             .await??;
-        (false, accounts)
+        (false, accounts, None)
     };
     for line in status_heading(home, running)? {
         println_utf8!("{line}");
@@ -781,6 +783,15 @@ pub async fn status(home: &Path, config: &Config) -> anyhow::Result<()> {
         for line in forecast_lines(Some(&account), running) {
             println_utf8!("  {line}");
         }
+    }
+    if let Some(healthy) = worker {
+        let line = match (english, healthy) {
+            (true, true) => "Observability worker: running",
+            (true, false) => "Observability worker: degraded",
+            (false, true) => "관측 작업 스레드: 정상",
+            (false, false) => "관측 작업 스레드: 비정상",
+        };
+        println_utf8!("{line}");
     }
     Ok(())
 }
@@ -938,17 +949,6 @@ pub(crate) type CliAccountState<Account = qb_proto::AdminAccount> = qb_proto::Ad
     qb_proto::admin_warning::AdminWarning,
     Option<qb_proto::admin_pool::ReadPools>,
 >;
-
-pub(crate) async fn live_account_views(
-    home: &Path,
-    config: &Config,
-) -> anyhow::Result<Option<Vec<serde_json::Value>>> {
-    live_account_state(home, config)
-        .await?
-        .map(|state| cli_account_rows(&state.accounts))
-        .transpose()
-        .map_err(Into::into)
-}
 
 /// Presentation boundary only: live decoding has already checked the complete
 /// shared account. Preserve existing readers, object source and forecast facts.
@@ -1200,10 +1200,17 @@ pub(crate) async fn live_account_state(
     home: &Path,
     config: &Config,
 ) -> anyhow::Result<Option<CliAccountState>> {
+    Ok(live_status(home, config).await?.map(|(state, _)| state))
+}
+
+async fn live_status(
+    home: &Path,
+    config: &Config,
+) -> anyhow::Result<Option<(CliAccountState, Option<bool>)>> {
     let Some((client, base, token)) = running_admin(home, config).await? else {
         return Ok(None);
     };
-    let body = admin_route_response(
+    let response = admin_route_response(
         client
             .get(format!("{base}/state"))
             .bearer_auth(token.trim())
@@ -1214,10 +1221,18 @@ pub(crate) async fn live_account_state(
         &token,
     )
     .await?
-    .error_for_status()?
-    .bytes()
-    .await?;
-    Ok(Some(decode_cli_account_state(&body)?))
+    .error_for_status()?;
+    let worker = match response
+        .headers()
+        .get(qb_core::service::OBSERVABILITY_WORKER_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("running") => Some(true),
+        Some("degraded") => Some(false),
+        _ => None,
+    };
+    let body = response.bytes().await?;
+    Ok(Some((decode_cli_account_state(&body)?, worker)))
 }
 
 // Decode raw response bytes: Value-first parsing would discard duplicate keys.

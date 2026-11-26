@@ -672,22 +672,6 @@ async fn run() -> anyhow::Result<()> {
         Command::Status { options } => {
             let config = qb_core::config::Config::load(&home)?;
             accounts_cli::status(&home, &config).await?;
-            {
-                use qb_core::service::IncumbentWorker;
-                let status = match qb_core::service::inspect_incumbent(&home, &config).await {
-                    Ok(Some(IncumbentWorker::Ready)) => Some("정상"),
-                    Ok(Some(IncumbentWorker::Offline)) => Some("실행 중인 코어 없음"),
-                    Ok(Some(IncumbentWorker::Unsupported)) => {
-                        Some("구버전에서 상태를 제공하지 않음")
-                    }
-                    Ok(Some(IncumbentWorker::Unhealthy)) => Some("비정상 또는 인수 준비 중"),
-                    Ok(None) => None,
-                    Err(_) => Some("확인 실패"),
-                };
-                if let Some(status) = status {
-                    println_utf8!("관측 작업 스레드 · {status}");
-                }
-            }
             platform::status_extra(&home, options)?;
         }
         Command::Accounts { command } => {
