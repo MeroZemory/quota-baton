@@ -98,7 +98,7 @@ pub(crate) async fn handle_takeover(home: &Path, config: &Config, takeover: bool
     let home = home.to_owned();
     let ports = [config.server.data_port, config.server.admin_port];
     // Bounded native export uses the verified incumbent without a proxy.
-    let target = tokio::task::spawn_blocking(move || -> Result<Option<ReadyTarget>> {
+    let target = tokio::task::spawn_blocking(move || -> Result<ReadyTarget> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
         let stream = match TcpStream::connect_timeout(&address, REQUEST_LIMIT) {
             Ok(stream) => stream,
@@ -124,14 +124,11 @@ pub(crate) async fn handle_takeover(home: &Path, config: &Config, takeover: bool
             &request,
             false,
         )?;
-        if status == 404 {
-            return Ok(None);
-        }
         ensure!(status == 200, "listener export refused");
         let export: listener_bank::Export = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow!("listener export response invalid"))?;
         listener_bank::import(&export, ports)?;
-        Ok(Some(ReadyTarget {
+        Ok(ReadyTarget {
             connection,
             port: ports[1],
             token,
@@ -139,17 +136,15 @@ pub(crate) async fn handle_takeover(home: &Path, config: &Config, takeover: bool
                 recipientpid: export.recipientpid,
                 nonce: export.nonce.clone(),
             },
-        }))
+        })
     })
     .await
     .map_err(|_| anyhow!("listener export task failed"))??;
-    if let Some(target) = target {
-        let mut slot = READY_TARGET
-            .lock()
-            .map_err(|_| anyhow!("listener ready target unavailable"))?;
-        ensure!(slot.is_none(), "listener ready target already set");
-        *slot = Some(target);
-    }
+    let mut slot = READY_TARGET
+        .lock()
+        .map_err(|_| anyhow!("listener ready target unavailable"))?;
+    ensure!(slot.is_none(), "listener ready target already set");
+    *slot = Some(target);
     // Common CLI still drains/imports bindings and acquires the credential lease.
     Ok(false)
 }
