@@ -525,7 +525,10 @@ impl RelayState {
     }
 
     pub fn release_lease_after_drain(&self) {
-        if self.lease_released.load(Ordering::Acquire) {
+        // A temporary admission pause also reports draining. Ctrl-C cleanup
+        // may arrive during that pause, before any durable writer has stopped.
+        if !self.drain_ready.load(Ordering::Acquire) || self.lease_released.load(Ordering::Acquire)
+        {
             return;
         }
         self.store.release_lease();

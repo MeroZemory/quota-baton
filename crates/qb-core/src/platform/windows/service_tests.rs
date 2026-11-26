@@ -102,6 +102,9 @@ async fn windows_takeover_failed_quota_prepare_restores_admission() {
     );
     assert!(relay.begin_windows_drain(None, 30, false).await.is_err());
     assert!(!relay.is_draining());
+    // The HTTP listener shutdown path can attempt early lease release even
+    // after failed prep. The lease remains pinned to the original writer.
+    relay.release_lease_after_drain();
     assert!(matches!(
         crate::accounts::AccountStore::acquire(&fixture.home),
         Err(crate::accounts::StoreError::LeaseBusy)

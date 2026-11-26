@@ -101,6 +101,16 @@ async fn r20_failed_quota_prepare_allows_fresh_successor_retry() {
         );
         assert!(!phase(&home, owner.pid, "lease_released"));
         assert!(!phase(&home, first.pid, "lease_acquired"));
+        // Confirm the old account writer also reopened, rather than only
+        // serving from memory while its durable store remained frozen.
+        let changed = client
+            .patch(home.admin_url(&format!("/admin/v1/accounts/{account}")))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({"label": "Recovered fixture"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
         fs::remove_dir(&quota).unwrap();
         until(|| quota.is_file()).await;
         assert!(owner.status().is_none());
