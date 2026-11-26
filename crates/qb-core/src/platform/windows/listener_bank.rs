@@ -489,11 +489,9 @@ pub(super) fn ready(request: &ReadyRequest) -> Result<()> {
     Ok(())
 }
 
-/// Receiver identity is checked against the retained process object under
-/// the listener-bank lock. Commit also fences any later export.
-pub(crate) fn check_drain_recipient(pid: Option<u32>, commit: bool) -> Result<Option<Instant>> {
-    let mut guard = lock()?;
-    let Some(bank) = guard.as_mut() else {
+/// Validate the retained process object rather than reopening a reusable PID.
+fn verify_drain_recipient(bank: Option<&Bank>, pid: Option<u32>) -> Result<Option<Instant>> {
+    let Some(bank) = bank else {
         ensure!(pid.is_none(), "listener recipient unavailable");
         return Ok(None);
     };
@@ -522,10 +520,29 @@ pub(crate) fn check_drain_recipient(pid: Option<u32>, commit: bool) -> Result<Op
         );
         None
     };
-    if commit {
+    Ok(deadline)
+}
+
+pub(crate) fn check_drain_recipient(pid: Option<u32>) -> Result<Option<Instant>> {
+    let guard = lock()?;
+    verify_drain_recipient(guard.as_ref(), pid)
+}
+
+pub(crate) fn commit_drain_recipient(
+    pid: Option<u32>,
+    deadline: Instant,
+    release: impl FnOnce(),
+) -> Result<()> {
+    let mut guard = lock()?;
+    ensure!(Instant::now() < deadline, "handover preparation expired");
+    verify_drain_recipient(guard.as_ref(), pid)?;
+    if let Some(bank) = guard.as_mut() {
         bank.stopping = true;
     }
-    Ok(deadline)
+    // Keep the last recipient check and credential release in the same bank
+    // transaction. No fresh grant can replace the selected successor here.
+    release();
+    Ok(())
 }
 
 fn transfer_state() -> Option<(bool, RecipientLife)> {

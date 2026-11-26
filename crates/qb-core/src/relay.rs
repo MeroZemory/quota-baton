@@ -205,7 +205,7 @@ pub struct RelayState {
     drain_started: AtomicBool,
     drain_ready: AtomicBool,
     lease_released: AtomicBool,
-    drain_gate: tokio::sync::Mutex<()>,
+    drain_gate: tokio::sync::Mutex<crate::config::RoutingReplayConfig>,
     drain_timeout_secs: AtomicU64,
     drain_notify: Notify,
     drain_start_notify: Notify,
@@ -531,6 +531,10 @@ impl RelayState {
         {
             return;
         }
+        self.release_prepared_lease();
+    }
+
+    fn release_prepared_lease(&self) {
         self.store.release_lease();
         self.observability.record_takeover("lease_released");
         self.lease_released.store(true, Ordering::Release);
@@ -895,7 +899,7 @@ impl RelayState {
             drain_started: AtomicBool::new(false),
             drain_ready: AtomicBool::new(false),
             lease_released: AtomicBool::new(false),
-            drain_gate: tokio::sync::Mutex::new(()),
+            drain_gate: tokio::sync::Mutex::new(config.routing_replay.clone()),
             drain_timeout_secs: AtomicU64::new(30 * 60),
             drain_notify: Notify::new(),
             drain_start_notify: Notify::new(),

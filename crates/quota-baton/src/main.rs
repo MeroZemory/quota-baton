@@ -350,9 +350,13 @@ async fn run() -> anyhow::Result<()> {
                 Err(std::env::VarError::NotPresent) => None,
                 fault => {
                     let fault = fault?;
+                    let valid_mode = match fault.as_str() {
+                        "worker_panic" | "pause_before_release" => !takeover,
+                        "abandon" | "expire" => takeover,
+                        _ => false,
+                    };
                     anyhow::ensure!(
-                        matches!(fault.as_str(), "worker_panic" | "abandon" | "expire")
-                            && (takeover != (fault == "worker_panic"))
+                        valid_mode
                             && std::env::var_os("QB_TEST_TAKEOVER_HOME").is_some()
                             && std::env::var_os("QB_TEST_TAKEOVER_PROFILE").is_some(),
                         "Invalid synthetic takeover fault"

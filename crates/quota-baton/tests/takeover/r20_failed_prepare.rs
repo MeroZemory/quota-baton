@@ -157,7 +157,7 @@ mod incident_faults {
                 format!("{}/profile", home.usage.url),
             )
             .env("QB_TEST_TAKEOVER_FAULT", fault);
-        if fault != "worker_panic" {
+        if matches!(fault, "abandon" | "expire") {
             command.arg("--takeover");
         }
         command
@@ -304,4 +304,108 @@ mod incident_faults {
     e2e!(r20_expired_listener_recipient_leaves_incumbent_usable, {
         abandoned_grant_keeps_incumbent("expire").await;
     });
+
+    e2e!(
+        r20_recipient_dies_after_durable_preparation_before_lease_release,
+        {
+            let upstream = CatalogUpstream::start().await;
+            let home = Home::new(&upstream.url).await;
+            let config = home.path.join("config.toml");
+            let mut contents = fs::read_to_string(&config).unwrap();
+            contents.push_str("\n[routing_replay]\nenabled=true\n");
+            fixture_support::write_private(config, contents).unwrap();
+            let account = accounts(&home, 1).remove(0);
+            let client = client();
+            let owner = Core::from_command(
+                fault_command(&home, "pause_before_release"),
+                home.path.join("prepared-owner.stderr"),
+            );
+            let token = token(&home).await;
+            ready(&client, &home, &token, owner.pid).await;
+            let first_epoch = home.path.join("state/decision-tape-v9/e00/manifest.json");
+            let forecast = home.path.join("state/forecast-log/checkpoint.json");
+            let field = |path: &Path, name: &str| {
+                fs::read(path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .and_then(|v| v[name].as_bool())
+            };
+            until(|| field(&first_epoch, "sealed") == Some(false)).await;
+            until(|| field(&forecast, "clean") == Some(false)).await;
+
+            let abandoned = Core::spawn(&home, true);
+            until(|| home.path.join("state/test-takeover-prepared").is_file()).await;
+            assert_eq!(field(&first_epoch, "sealed"), Some(true));
+            assert_eq!(field(&forecast, "clean"), Some(true));
+            lease_busy(&home);
+            assert!(abandoned.status().is_none());
+            abandoned.child.lock().unwrap().kill().unwrap();
+            assert!(!abandoned.wait(Duration::from_secs(5)).await.success());
+            fs::File::create_new(home.path.join("state/test-takeover-proceed")).unwrap();
+
+            let second_epoch = home.path.join("state/decision-tape-v9/e01/manifest.json");
+            until(|| field(&second_epoch, "sealed") == Some(false)).await;
+            until(|| field(&forecast, "clean") == Some(false)).await;
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while lifecycle_preflight(&client, &home, &token).await["ready"] != true {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(owner.status().is_none());
+            assert!(!phase(&home, owner.pid, "lease_released"));
+            assert!(!phase(&home, abandoned.pid, "lease_acquired"));
+            lease_busy(&home);
+            let changed = client
+                .patch(home.admin_url(&format!("/admin/v1/accounts/{account}")))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({"label": "Prepared handover cancelled"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(changed.status(), StatusCode::OK);
+            home.token.state.push(ScriptedResponse::json(
+                StatusCode::OK,
+                r#"{"access_token":"synthetic-restored-access","refresh_token":"synthetic-restored-refresh","expires_in":3600,"token_type":"Bearer"}"#,
+            ));
+            let refreshed = client
+                .post(home.admin_url(&format!("/admin/v1/accounts/{account}/refresh")))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({"force": true}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refreshed.status(), StatusCode::OK);
+            assert_eq!(
+                refreshed.json::<serde_json::Value>().await.unwrap()["outcome"],
+                "success"
+            );
+            assert_eq!(home.token.state.requests().len(), 1);
+            assert_eq!(
+                home.token.state.requests()[0].path_and_query,
+                "/oauth/token"
+            );
+
+            upstream
+                .state
+                .push(ScriptedResponse::json(StatusCode::OK, r#"{"ok":true}"#));
+            assert_eq!(
+                data_account(&client, &home, "after-recipient-dies-before-release").await,
+                account
+            );
+
+            let successor = Core::spawn(&home, true);
+            ready(&client, &home, &token, successor.pid).await;
+            assert!(owner.wait(Duration::from_secs(5)).await.success());
+            lease_busy(&home);
+            upstream
+                .state
+                .push(ScriptedResponse::json(StatusCode::OK, r#"{"ok":true}"#));
+            assert_eq!(
+                data_account(&client, &home, "after-retrying-prepared-handover").await,
+                account
+            );
+        }
+    );
 }

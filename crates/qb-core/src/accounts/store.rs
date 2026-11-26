@@ -2431,7 +2431,7 @@ pub(crate) mod takeover {
     }
 
     impl TakeoverWrites<'_> {
-        pub(crate) fn commit(mut self) {
+        pub(crate) fn commit(&mut self) {
             self.store.stop_writes();
             self.committed = true;
         }

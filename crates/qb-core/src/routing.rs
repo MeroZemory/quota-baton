@@ -1305,15 +1305,21 @@ impl PolicyStore {
     }
     pub fn freeze(&self) {
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.publish_frozen(true, true);
+    }
+
+    fn publish_frozen(&self, frozen: bool, commit: bool) {
         let mut next = (*self.snapshot()).clone();
-        let newly_frozen = !next.frozen;
-        next.frozen = true;
+        let changed = next.frozen != frozen;
+        next.frozen = frozen;
         {
             let _publication = self.publication.write().unwrap_or_else(|e| e.into_inner());
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
-            self.refresh_deferred_fences();
+            if commit {
+                self.refresh_deferred_fences();
+            }
         }
-        if newly_frozen {
+        if changed {
             self.changed.notify_waiters();
         }
     }
@@ -6387,3 +6393,30 @@ mod issue_operation_writer_tests {
 }
 
 pub(crate) mod selection_inputs;
+
+#[cfg(windows)]
+mod takeover_pause {
+    use super::*;
+
+    impl PolicyStore {
+        pub(crate) fn pause_for_takeover(&self) -> bool {
+            let _writer = self
+                .writer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if self.snapshot().frozen {
+                return false;
+            }
+            self.publish_frozen(true, false);
+            true
+        }
+
+        pub(crate) fn cancel_takeover_pause(&self) {
+            let _writer = self
+                .writer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.publish_frozen(false, false);
+        }
+    }
+}
