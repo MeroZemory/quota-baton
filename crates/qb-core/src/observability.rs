@@ -6,6 +6,8 @@ pub mod permit_reader;
 mod replay_projection;
 pub mod replay_recorder;
 mod replay_runtime;
+mod worker_health;
+pub(crate) use worker_health::{WorkerFailure, WorkerOperation, WorkerState, WorkerStatus};
 pub mod selection_reader;
 pub(crate) use replay_runtime::Runtime as ReplayRuntime;
 pub mod reread_accounting;
@@ -406,6 +408,14 @@ enum Command {
     Capture(serde_json::Value),
     Flush(mpsc::Sender<Result<(), String>>),
     FreezeQuota(mpsc::Sender<Result<(), String>>),
+    #[allow(dead_code)]
+    PrepareQuotaTakeover(mpsc::Sender<Result<(), String>>),
+    #[allow(dead_code)]
+    CancelQuotaTakeover(mpsc::Sender<Result<(), String>>),
+    #[cfg(any(test, all(feature = "testkit", debug_assertions)))]
+    FailWorker,
+    #[cfg(any(test, all(feature = "testkit", debug_assertions)))]
+    PanicWorker,
     Stop,
 }
 
@@ -426,12 +436,37 @@ pub struct Observability {
     shadow: std::sync::Mutex<crate::routing::forecast::Shadow>,
     tx: mpsc::SyncSender<Command>,
     worker: Option<thread::JoinHandle<()>>,
+    worker_health: Arc<worker_health::Health>,
     dropped: Arc<AtomicU64>,
     #[cfg(all(feature = "shape-capture", debug_assertions))]
     capture: Option<crate::capture::Capture>,
 }
 
 impl Observability {
+    pub(crate) fn worker_status(&self) -> WorkerStatus {
+        self.worker_health.status()
+    }
+
+    pub(crate) fn worker_healthy(&self) -> bool {
+        self.worker_status().state == WorkerState::Running
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+    }
+
+    /// Isolated regression fixtures only; never available in production builds.
+    #[cfg(any(test, all(feature = "testkit", debug_assertions)))]
+    pub fn fail_worker_for_test(&self, panicked: bool) {
+        self.tx
+            .send(if panicked {
+                Command::PanicWorker
+            } else {
+                Command::FailWorker
+            })
+            .expect("synthetic worker command");
+    }
+
     pub(crate) fn replay(&self) -> Option<Arc<replay_runtime::Runtime>> {
         self.replay
             .lock()
@@ -975,9 +1010,22 @@ impl Observability {
             .iter()
             .filter_map(|(id, s)| serde_json::to_value(s).ok().map(|v| (id.clone(), v)))
             .collect();
+        let worker_health = Arc::new(worker_health::Health::new());
+        let health = worker_health.clone();
         let worker = thread::Builder::new()
             .name("qb-observability".into())
-            .spawn(move || run(home, state, rx, worker_dropped, worker_dashboard))?;
+            .spawn(move || {
+                health.supervise(&home, || {
+                    run(
+                        home.clone(),
+                        state,
+                        rx,
+                        worker_dropped,
+                        worker_dashboard,
+                        &health,
+                    )
+                });
+            })?;
         Ok(Self {
             placement_capacity: std::sync::Mutex::new(
                 crate::placement_capacity::Measurements::default(),
@@ -996,6 +1044,7 @@ impl Observability {
             reconciliation_pending: std::sync::atomic::AtomicBool::new(false),
             tx,
             worker: Some(worker),
+            worker_health,
             dropped,
             #[cfg(all(feature = "shape-capture", debug_assertions))]
             capture,
@@ -1974,6 +2023,7 @@ impl Drop for Observability {
         let Some(worker) = self.worker.take() else {
             return;
         };
+        self.worker_health.request_stop();
         let tx = self.tx.clone();
         let cleanup = move || {
             let _ = tx.send(Command::Stop);
@@ -2186,6 +2236,8 @@ struct Writer {
     state: QuotaState,
     quota_dirty: bool,
     quota_frozen: bool,
+    // Unlike permanent freeze, retain dirty quota state for cancellation.
+    quota_reversible: bool,
     dirty_files: BTreeSet<PathBuf>,
     last_sync: Instant,
     last_prune: Instant,
@@ -2205,6 +2257,7 @@ impl Writer {
             state,
             quota_dirty: false,
             quota_frozen: false,
+            quota_reversible: false,
             dirty_files: BTreeSet::new(),
             last_sync: now,
             last_prune: now,
@@ -2223,6 +2276,9 @@ impl Writer {
     }
     fn event(&mut self, command: Command) {
         let result = match command {
+            Command::PrepareQuotaTakeover(_) | Command::CancelQuotaTakeover(_) => unreachable!(),
+            #[cfg(any(test, all(feature = "testkit", debug_assertions)))]
+            Command::FailWorker | Command::PanicWorker => unreachable!(),
             Command::PollQuota(id, next) => {
                 // observe_poll already merged this snapshot and cleared stale
                 // limit signals; a second merge must not resurrect them.
@@ -2286,7 +2342,7 @@ impl Writer {
         }
     }
     fn persist(&mut self, now: Instant) {
-        if self.quota_frozen {
+        if self.quota_frozen && !self.quota_reversible {
             self.quota_dirty = false;
         }
         if now.duration_since(self.last_prune) >= WARN_INTERVAL {
@@ -2297,7 +2353,7 @@ impl Writer {
             return;
         }
         self.last_sync = now;
-        if !self.quota_frozen && self.dashboard_persist(false).is_err() {
+        if (!self.quota_frozen || self.quota_reversible) && self.dashboard_persist(false).is_err() {
             tracing::warn!("Dashboard persistence failed; next batch will retry");
         }
         if !self.quota_dirty && self.dirty_files.is_empty() {
@@ -2307,7 +2363,7 @@ impl Writer {
         {
             self.sync_batches += 1;
         }
-        if self.quota_dirty {
+        if self.quota_dirty && !self.quota_frozen {
             let result = serde_json::to_vec(&self.state)
                 .map_err(std::io::Error::other)
                 .and_then(|bytes| atomic_write(&self.home.join("state/quota.json"), &bytes));
@@ -2335,11 +2391,14 @@ impl Writer {
     fn flush(&mut self) -> Result<(), String> {
         self.dashboard_persist(true)?;
         // 명시적 flush도 이전 배치로부터 1초를 지키고, 수락한 이벤트의 저장을 완료한다.
-        if self.quota_dirty || !self.dirty_files.is_empty() {
+        if (self.quota_dirty && !self.quota_frozen) || !self.dirty_files.is_empty() {
             thread::sleep(SYNC_INTERVAL.saturating_sub(self.last_sync.elapsed()));
             self.persist(Instant::now());
         }
-        if std::mem::take(&mut self.error) || self.quota_dirty || !self.dirty_files.is_empty() {
+        if std::mem::take(&mut self.error)
+            || (self.quota_dirty && !self.quota_frozen)
+            || !self.dirty_files.is_empty()
+        {
             Err("observability persistence failed".into())
         } else {
             Ok(())
@@ -2352,15 +2411,46 @@ fn run(
     rx: mpsc::Receiver<Command>,
     dropped: Arc<AtomicU64>,
     dashboard: Arc<crate::dashboard::runtime::Runtime>,
-) {
+    health: &worker_health::Health,
+) -> Result<(), WorkerFailure> {
     let mut writer = Writer::new(home, state);
     writer.dashboard = Some(dashboard.clone());
     let mut warnings = DropWarnings {
         last: Instant::now() - WARN_INTERVAL,
     };
     loop {
+        health.operation(WorkerOperation::Waiting);
         match rx.recv_timeout(SYNC_INTERVAL.saturating_sub(writer.last_sync.elapsed())) {
+            Ok(Command::PrepareQuotaTakeover(reply)) => {
+                health.operation(WorkerOperation::Freeze);
+                let result = if writer.quota_frozen && !writer.quota_reversible {
+                    Err("observability quota is permanently frozen".into())
+                } else {
+                    writer.flush()
+                };
+                if result.is_ok() {
+                    writer.quota_frozen = true;
+                    writer.quota_reversible = true;
+                }
+                let _ = reply.send(result);
+            }
+            Ok(Command::CancelQuotaTakeover(reply)) => {
+                health.operation(WorkerOperation::Resume);
+                let result = if writer.quota_frozen && !writer.quota_reversible {
+                    Err("observability quota is permanently frozen".into())
+                } else {
+                    writer.quota_frozen = false;
+                    writer.quota_reversible = false;
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            #[cfg(any(test, all(feature = "testkit", debug_assertions)))]
+            Ok(Command::FailWorker) => return Err(WorkerFailure::UnexpectedExit),
+            #[cfg(any(test, all(feature = "testkit", debug_assertions)))]
+            Ok(Command::PanicWorker) => panic!("private-worker-panic-canary"),
             Ok(Command::ReconcileAccounts(known, reply)) => {
+                health.operation(WorkerOperation::Reconcile);
                 let result = if writer.quota_frozen {
                     Err("observability quota is frozen".into())
                 } else {
@@ -2372,26 +2462,35 @@ fn run(
                 let _ = reply.send(result);
             }
             Ok(Command::Flush(reply)) => {
+                health.operation(WorkerOperation::Flush);
                 let _ = reply.send(writer.flush());
             }
             Ok(Command::FreezeQuota(reply)) => {
+                health.operation(WorkerOperation::Freeze);
                 dashboard.freeze();
                 let result = writer.flush();
                 if result.is_ok() {
                     writer.quota_frozen = true;
+                    writer.quota_reversible = false;
                 }
                 let _ = reply.send(result);
             }
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                health.operation(WorkerOperation::Shutdown);
                 dashboard.freeze();
-                if writer.flush().is_err() {
-                    tracing::warn!("Observability shutdown flush failed");
+                let result = writer.flush();
+                if !health.stop_requested() {
+                    return Err(WorkerFailure::QueueDisconnected);
                 }
-                break;
+                return result.map_err(|_| WorkerFailure::ShutdownFlush);
             }
-            Ok(command) => writer.event(command),
+            Ok(command) => {
+                health.operation(WorkerOperation::Event);
+                writer.event(command);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        health.operation(WorkerOperation::Maintenance);
         dashboard.tick();
         writer.persist(Instant::now());
         warnings.report(&dropped, Instant::now());
@@ -3356,6 +3455,184 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
+    mod reversible_quota {
+        use super::*;
+        #[test]
+        fn quota_takeover_pause_preserves_latest_state_and_cancel_resumes() {
+            let dir = directory();
+            let obs = Observability::new(dir.path(), None).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-codex-limit-reached", "true".parse().unwrap());
+            obs.observe_headers("cx-before", Provider::Codex, &headers);
+            obs.prepare_quota_takeover().unwrap();
+            let path = dir.path().join("state/quota.json");
+            let before = fs::read(&path).unwrap();
+            obs.prepare_quota_takeover().unwrap();
+            obs.observe_headers("cx-during", Provider::Codex, &headers);
+            let revision = obs.dashboard.revisions().0;
+            obs.dashboard.account_event(
+                crate::dashboard::history::ActivityKind::Login,
+                Provider::Codex,
+                Some("cx-during"),
+                None,
+                None,
+            );
+            assert!(obs.dashboard.revisions().0 > revision);
+            obs.record_request(record());
+            obs.flush().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+            // Preparation leaves ledger writes and the worker running.
+            assert!(obs.worker_healthy());
+            let ledger = dir
+                .path()
+                .join("ledger")
+                .join(format!("{}.jsonl", Utc::now().format("%Y-%m-%d")));
+            assert_eq!(fs::read_to_string(ledger).unwrap().lines().count(), 1);
+            obs.cancel_quota_takeover().unwrap();
+            obs.cancel_quota_takeover().unwrap();
+            obs.flush().unwrap();
+            let after: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(after["accounts"]["cx-before"].is_object());
+            assert!(after["accounts"]["cx-during"].is_object());
+            obs.freeze_quota().unwrap();
+            assert!(obs.cancel_quota_takeover().is_err());
+            assert!(obs.prepare_quota_takeover().is_err());
+        }
+
+        #[test]
+        fn quota_takeover_failed_prepare_does_not_pause_writer() {
+            let dir = directory();
+            let obs = Observability::new(dir.path(), None).unwrap();
+            let path = dir.path().join("state/quota.json");
+            fs::create_dir(&path).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-codex-limit-reached", "true".parse().unwrap());
+            obs.observe_headers("cx-synthetic", Provider::Codex, &headers);
+            assert!(obs.prepare_quota_takeover().is_err());
+            assert!(obs.worker_healthy());
+            fs::remove_dir(&path).unwrap();
+            obs.flush().unwrap();
+            let quota: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert!(quota["accounts"]["cx-synthetic"].is_object());
+        }
+    }
+    #[test]
+    fn worker_health_unexpected_return_and_disconnect_are_failures() {
+        for disconnected in [false, true] {
+            let dir = directory();
+            crate::platform::prepare_observation_directory(&dir.path().join("state")).unwrap();
+            let health = worker_health::Health::new();
+            health.supervise(dir.path(), || {
+                if !disconnected {
+                    return Ok(());
+                }
+                let (tx, rx) = mpsc::sync_channel(1);
+                drop(tx);
+                run(
+                    dir.path().to_owned(),
+                    QuotaState::default(),
+                    rx,
+                    Arc::new(AtomicU64::new(0)),
+                    crate::dashboard::runtime::Runtime::new(),
+                    &health,
+                )
+            });
+            assert_eq!(health.status().state, WorkerState::Failed);
+            assert_eq!(
+                health.status().failure,
+                Some(if disconnected {
+                    WorkerFailure::QueueDisconnected
+                } else {
+                    WorkerFailure::UnexpectedExit
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn worker_health_shutdown_flush_failure_is_not_clean() {
+        let dir = directory();
+        let obs = Observability::new(dir.path(), None).unwrap();
+        let ledger = dir
+            .path()
+            .join("ledger")
+            .join(format!("{}.jsonl", Utc::now().format("%Y-%m-%d")));
+        fs::create_dir(ledger).unwrap();
+        obs.record_request(record());
+        let health = obs.worker_health.clone();
+        drop(obs);
+        assert_eq!(health.status().state, WorkerState::Failed);
+        assert_eq!(health.status().failure, Some(WorkerFailure::ShutdownFlush));
+    }
+
+    #[test]
+    fn worker_health_idle_is_healthy_and_drop_is_clean() {
+        let dir = directory();
+        let obs = Observability::new(dir.path(), None).unwrap();
+        obs.flush().unwrap();
+        // No requests or account activity are required for health.
+        assert!(obs.worker_healthy());
+        assert_eq!(obs.worker_status().state, WorkerState::Running);
+        let health = obs.worker_health.clone();
+        drop(obs);
+        let status = health.status();
+        assert_eq!(status.state, WorkerState::Stopped);
+        assert!(status.failure.is_none());
+        assert!(status.stopped_at.unwrap() >= status.started_at);
+        assert!(!dir.path().join("state/observability-worker.json").exists());
+    }
+
+    #[test]
+    fn worker_health_synthetic_failure_and_panic_are_direct_bounded_and_redacted() {
+        for panicked in [false, true] {
+            let dir = directory();
+            let mut obs = Observability::new(dir.path(), None).unwrap();
+            obs.fail_worker_for_test(panicked);
+            obs.worker.take().unwrap().join().unwrap();
+            let status = obs.worker_status();
+            assert_eq!(
+                status.state,
+                if panicked {
+                    WorkerState::Panicked
+                } else {
+                    WorkerState::Failed
+                }
+            );
+            assert!(!obs.worker_healthy());
+            assert!(obs.flush().is_err());
+            assert_eq!(status.panic_line.is_some(), panicked);
+            assert_eq!(status.panic_file.is_some(), panicked);
+            let bytes = fs::read(dir.path().join("state/observability-worker.json")).unwrap();
+            assert!(bytes.len() <= 1024);
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(!text.contains("private-worker-panic-canary"));
+            let diagnostic: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                diagnostic["state"],
+                if panicked { "panicked" } else { "failed" }
+            );
+            assert!(diagnostic["stopped_at"].is_string());
+        }
+    }
+
+    #[test]
+    fn worker_health_survives_failed_direct_diagnostic_write() {
+        let dir = directory();
+        let mut obs = Observability::new(dir.path(), None).unwrap();
+        fs::create_dir(dir.path().join("state/observability-worker.json")).unwrap();
+        obs.fail_worker_for_test(false);
+        obs.worker.take().unwrap().join().unwrap();
+        assert_eq!(obs.worker_status().state, WorkerState::Failed);
+        assert_eq!(
+            obs.worker_status().failure,
+            Some(WorkerFailure::UnexpectedExit)
+        );
+        assert!(!obs.worker_healthy());
+    }
+
     #[test]
     fn retained_burst_is_bounded_fresh_and_expires_without_persistence() {
         let (tx, rx) = mpsc::sync_channel(16);
@@ -3377,6 +3654,7 @@ mod tests {
             reconciliation_pending: std::sync::atomic::AtomicBool::new(false),
             tx,
             worker: None,
+            worker_health: Arc::new(worker_health::Health::new()),
             dropped: Arc::new(AtomicU64::new(0)),
             #[cfg(all(feature = "shape-capture", debug_assertions))]
             capture: None,
@@ -3429,6 +3707,7 @@ mod tests {
             reconciliation_pending: std::sync::atomic::AtomicBool::new(false),
             tx,
             worker: None,
+            worker_health: Arc::new(worker_health::Health::new()),
             dropped: Arc::new(AtomicU64::new(0)),
             #[cfg(all(feature = "shape-capture", debug_assertions))]
             capture: None,
@@ -3574,6 +3853,7 @@ mod tests {
             reconciliation_pending: std::sync::atomic::AtomicBool::new(false),
             tx,
             worker: Some(worker),
+            worker_health: Arc::new(worker_health::Health::new()),
             dropped: Arc::new(AtomicU64::new(0)),
             #[cfg(all(feature = "shape-capture", debug_assertions))]
             capture: None,
@@ -4056,4 +4336,31 @@ mod tests {
 
     #[cfg(windows)]
     mod windows_only;
+}
+
+#[cfg(windows)]
+mod takeover_quota {
+    use super::*;
+    impl Observability {
+        /// Reversible Windows preparation; the caller freezes the dashboard at commit.
+        pub(crate) fn prepare_quota_takeover(&self) -> anyhow::Result<()> {
+            let (tx, rx) = mpsc::channel();
+            self.tx
+                .send(Command::PrepareQuotaTakeover(tx))
+                .map_err(|_| anyhow::anyhow!("observability worker unavailable"))?;
+            rx.recv()
+                .map_err(|_| anyhow::anyhow!("observability worker unavailable"))?
+                .map_err(anyhow::Error::msg)
+        }
+
+        pub(crate) fn cancel_quota_takeover(&self) -> anyhow::Result<()> {
+            let (tx, rx) = mpsc::channel();
+            self.tx
+                .send(Command::CancelQuotaTakeover(tx))
+                .map_err(|_| anyhow::anyhow!("observability worker unavailable"))?;
+            rx.recv()
+                .map_err(|_| anyhow::anyhow!("observability worker unavailable"))?
+                .map_err(anyhow::Error::msg)
+        }
+    }
 }
