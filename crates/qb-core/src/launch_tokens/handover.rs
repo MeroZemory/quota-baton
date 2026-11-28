@@ -618,9 +618,6 @@ impl LaunchTokenRegistry {
             .signed_duration_since(snapshot.exported_at_utc)
             .to_std()
             .map_err(|_| HandoverError::Timestamp)?;
-        let idle_origin = now
-            .checked_sub(IDLE_TIMEOUT)
-            .ok_or(HandoverError::Timestamp)?;
         let mut grants = Vec::with_capacity(CAPACITY);
         for (index, row) in snapshot.rows.iter().enumerate() {
             let Some(remaining) =
@@ -631,6 +628,16 @@ impl LaunchTokenRegistry {
             if remaining.is_zero() {
                 continue;
             }
+            // Instant cannot go back before boot on Windows, so a shared
+            // `now - IDLE_TIMEOUT` origin fails within a day of boot. Subtract
+            // only this grant's real idle age; if even that is unrepresentable,
+            // drop the grant instead of extending its TTL.
+            let Some(last_activity) = IDLE_TIMEOUT
+                .checked_sub(remaining)
+                .and_then(|age| now.checked_sub(age))
+            else {
+                continue;
+            };
             let scope = match row.box_scope.as_ref() {
                 None => None,
                 Some(scope) => {
@@ -645,7 +652,7 @@ impl LaunchTokenRegistry {
             grants.push(GrantPlan {
                 row: index,
                 scope,
-                last_activity: idle_origin + remaining,
+                last_activity,
                 source_activity_millis: source_activity(
                     snapshot.exported_at_utc,
                     row.remaining_idle_nanos,
