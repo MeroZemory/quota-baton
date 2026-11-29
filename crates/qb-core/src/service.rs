@@ -17,8 +17,17 @@ pub async fn prepare_listener_shutdown(relay: Arc<RelayState>) {
 pub fn prepare_process() -> anyhow::Result<()> {
     crate::platform::service::prepare_process()
 }
-pub async fn handle_takeover(home: &Path, config: &Config, takeover: bool) -> anyhow::Result<bool> {
-    crate::platform::service::handle_takeover(home, config, takeover).await
+/// `legacy_incumbent_verified` lets Windows take over an incumbent that predates
+/// the authenticated preflight (404). The caller must have verified that
+/// incumbent's observability worker externally; Unhealthy is still refused.
+pub async fn handle_takeover(
+    home: &Path,
+    config: &Config,
+    takeover: bool,
+    legacy_incumbent_verified: bool,
+) -> anyhow::Result<bool> {
+    crate::platform::service::handle_takeover(home, config, takeover, legacy_incumbent_verified)
+        .await
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IncumbentWorker {

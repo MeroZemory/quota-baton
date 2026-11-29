@@ -93,6 +93,13 @@ enum Command {
         takeover: bool,
         #[arg(
             long,
+            requires = "takeover",
+            hide = true,
+            help = "외부에서 관측 스레드를 확인한 구버전 코어(사전 점검 미지원)를 넘겨받습니다"
+        )]
+        legacy_incumbent_verified: bool,
+        #[arg(
+            long,
             conflicts_with = "takeover",
             help = "데이터 폴더 권한과 설정을 변경 없이 확인합니다"
         )]
@@ -315,6 +322,7 @@ async fn run() -> anyhow::Result<()> {
             #[cfg(feature = "phase0")]
             phase0_close_after_response,
             takeover,
+            legacy_incumbent_verified,
             check,
         } => {
             if check {
@@ -365,7 +373,14 @@ async fn run() -> anyhow::Result<()> {
                 }
             };
             let config = qb_core::config::Config::load(&home)?;
-            if qb_core::service::handle_takeover(&home, &config, takeover).await? {
+            if qb_core::service::handle_takeover(
+                &home,
+                &config,
+                takeover,
+                legacy_incumbent_verified,
+            )
+            .await?
+            {
                 return Ok(());
             }
             #[cfg(all(feature = "testkit", debug_assertions))]

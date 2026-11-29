@@ -41,7 +41,7 @@ impl Fixture {
 async fn r20_takeover_free_lease_does_not_contact_an_unowned_admin_listener() {
     let fixture = Fixture::new();
     assert!(
-        !handle_takeover(&fixture.home, &fixture.config, true)
+        !handle_takeover(&fixture.home, &fixture.config, true, false)
             .await
             .unwrap()
     );
@@ -59,7 +59,7 @@ async fn r20_takeover_busy_lease_still_requires_authenticated_listener_export() 
     let fixture = Fixture::new();
     let accounts = crate::platform::prepare_account_directory(&fixture.home).unwrap();
     let _owner = crate::platform::Lease::acquire(&accounts).unwrap();
-    let error = handle_takeover(&fixture.home, &fixture.config, true)
+    let error = handle_takeover(&fixture.home, &fixture.config, true, false)
         .await
         .unwrap_err();
     assert_eq!(
@@ -94,7 +94,7 @@ async fn r20_takeover_does_not_fall_back_if_export_disappears_after_preflight() 
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let result = tokio::time::timeout(
         Duration::from_secs(8),
-        handle_takeover(&fixture.home, &config, true),
+        handle_takeover(&fixture.home, &config, true, false),
     )
     .await;
     server.abort();
@@ -107,6 +107,59 @@ async fn r20_takeover_does_not_fall_back_if_export_disappears_after_preflight() 
         crate::platform::Lease::acquire(&accounts),
         Err(crate::accounts::StoreError::LeaseBusy)
     ));
+}
+
+async fn legacy_case(preflight: Option<bool>, verified: bool) -> String {
+    let fixture = Fixture::new();
+    let accounts = crate::platform::prepare_account_directory(&fixture.home).unwrap();
+    let _owner = crate::platform::Lease::acquire(&accounts).unwrap();
+    let _secrets = crate::local_secrets::load_or_create(&fixture.home).unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut config = fixture.config.clone();
+    config.server.admin_port = listener.local_addr().unwrap().port();
+    // None: legacy incumbent without the preflight route (404).
+    let mut app = Router::new().route(EXPORT_PATH, post(|| async { StatusCode::NOT_FOUND }));
+    if let Some(ready) = preflight {
+        app = app.route(
+            PREFLIGHT_PATH,
+            get(move || async move {
+                Json(serde_json::json!({"ready": ready, "worker": {"state": "stopped"}}))
+            }),
+        );
+    }
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        handle_takeover(&fixture.home, &config, true, verified),
+    )
+    .await;
+    server.abort();
+    let _ = server.await;
+    assert!(matches!(
+        crate::platform::Lease::acquire(&accounts),
+        Err(crate::accounts::StoreError::LeaseBusy)
+    ));
+    result.unwrap().unwrap_err().to_string()
+}
+
+#[tokio::test]
+async fn legacy_incumbent_requires_explicit_verification() {
+    assert_eq!(
+        legacy_case(None, false).await,
+        "Incumbent observability is unhealthy or unsupported"
+    );
+    // With the opt-in the successor proceeds to the native export.
+    assert_eq!(legacy_case(None, true).await, "listener export refused");
+}
+
+#[tokio::test]
+async fn legacy_verification_never_overrides_an_unhealthy_preflight() {
+    assert_eq!(
+        legacy_case(Some(false), true).await,
+        "Incumbent observability is unhealthy or unsupported"
+    );
 }
 
 fn drain_relay(fixture: &Fixture) -> (Arc<RelayState>, Arc<crate::observability::Observability>) {

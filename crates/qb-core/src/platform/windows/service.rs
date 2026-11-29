@@ -70,7 +70,12 @@ struct ReadyTarget {
 pub(crate) fn prepare_process() -> anyhow::Result<()> {
     Ok(())
 }
-pub(crate) async fn handle_takeover(home: &Path, config: &Config, takeover: bool) -> Result<bool> {
+pub(crate) async fn handle_takeover(
+    home: &Path,
+    config: &Config,
+    takeover: bool,
+    legacy_incumbent_verified: bool,
+) -> Result<bool> {
     if !takeover || config.server.admin_port == 0 {
         return Ok(false);
     }
@@ -91,10 +96,15 @@ pub(crate) async fn handle_takeover(home: &Path, config: &Config, takeover: bool
     if !busy {
         return Ok(false);
     }
-    ensure!(
-        inspect_worker(home, config).await? == IncumbentWorker::Ready,
-        "Incumbent observability is unhealthy or unsupported"
-    );
+    match inspect_worker(home, config).await? {
+        IncumbentWorker::Ready => {}
+        // A pre-preflight incumbent cannot report its worker; only an explicit
+        // external verification may stand in for it. Unhealthy never passes.
+        IncumbentWorker::Unsupported if legacy_incumbent_verified => {
+            tracing::warn!("Taking over a legacy incumbent verified outside the preflight");
+        }
+        _ => bail!("Incumbent observability is unhealthy or unsupported"),
+    }
     let home = home.to_owned();
     let ports = [config.server.data_port, config.server.admin_port];
     // Bounded native export uses the verified incumbent without a proxy.

@@ -780,7 +780,13 @@ async fn request_reload(State(relay): State<Arc<RelayState>>) -> (StatusCode, &'
 /// Called before logging, home preparation, lease acquisition or server startup.
 /// Config must have been read without creating anything. Ok(true) means that
 /// managed takeover was handled; caller exits instead of proceeding to serve.
-pub(crate) async fn handle_takeover(home: &Path, config: &Config, takeover: bool) -> Result<bool> {
+pub(crate) async fn handle_takeover(
+    home: &Path,
+    config: &Config,
+    takeover: bool,
+    // Managed Unix reload does not use the Windows preflight.
+    _legacy_incumbent_verified: bool,
+) -> Result<bool> {
     if !takeover || !managed() {
         return Ok(false);
     }
