@@ -2298,18 +2298,22 @@ fn snapshot(provider: Provider, h: &HeaderMap, now: DateTime<Utc>) -> Option<Sna
 }
 
 // 누락 수는 작성자가 집계하며 최대 분당 한 번만 경고한다.
+// 부팅 직후에는 Instant가 WARN_INTERVAL만큼 과거로 갈 수 없으므로 None으로 '아직 경고 안 함'을 표시한다.
 struct DropWarnings {
-    last: Instant,
+    last: Option<Instant>,
 }
 impl DropWarnings {
     fn report(&mut self, dropped: &AtomicU64, now: Instant) -> u64 {
-        if now.duration_since(self.last) < WARN_INTERVAL {
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < WARN_INTERVAL)
+        {
             return 0;
         }
         let count = dropped.swap(0, Ordering::Relaxed);
         if count != 0 {
             tracing::warn!(dropped = count, "Observability queue dropped events");
-            self.last = now;
+            self.last = Some(now);
         }
         count
     }
@@ -2504,9 +2508,7 @@ fn run(
 ) -> Result<(), WorkerFailure> {
     let mut writer = Writer::new(home, state);
     writer.dashboard = Some(dashboard.clone());
-    let mut warnings = DropWarnings {
-        last: Instant::now() - WARN_INTERVAL,
-    };
+    let mut warnings = DropWarnings { last: None };
     loop {
         health.operation(WorkerOperation::Waiting);
         match rx.recv_timeout(SYNC_INTERVAL.saturating_sub(writer.last_sync.elapsed())) {
@@ -3749,9 +3751,7 @@ mod tests {
         obs.observe_headers("cx-synthetic", Provider::Codex, &h);
         assert!(start.elapsed() < StdDuration::from_secs(1));
         assert_eq!(obs.dropped.load(Ordering::Relaxed), 602);
-        let mut reporter = DropWarnings {
-            last: start - WARN_INTERVAL,
-        };
+        let mut reporter = DropWarnings { last: None };
         let log = warnings(|| {
             assert_eq!(reporter.report(&obs.dropped, start), 602);
             obs.record_request(record());

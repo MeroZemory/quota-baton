@@ -198,7 +198,12 @@ impl Runtime {
             bindings: Mutex::new(Weak::new()),
             events: Mutex::new(None),
             started: Instant::now(),
-            last_tick: Mutex::new(Instant::now() - std::time::Duration::from_secs(1)),
+            // 부팅 1초 안에는 뺄셈이 범위를 벗어나므로 그때는 지금을 쓴다(첫 tick만 최대 1초 늦어진다).
+            last_tick: Mutex::new(
+                Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+            ),
             next: AtomicU64::new(1),
             frozen: AtomicBool::new(false),
             lookup_root: Mutex::new(None),
