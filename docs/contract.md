@@ -5,11 +5,9 @@
 | Field | Value |
 |---|---|
 | Role | Executable design contract: externally observable behaviour and invariants |
-| Lifecycle | Draft. Awaiting user approval. Items marked **[V#]** are gated by a Phase 0 verification ([architecture §16.1](architecture.md#161-phase-0--protocol-facts-that-gate-the-body-invariance-rule)). |
-| Normativity | Normative for implementation once Accepted. Tests are derived from it. |
-| Scope | v0 (MVP) |
-| Last verified | 2026-10-13. Protocol constants are the official clients' public values; each section notes how they were verified. Revised after the P1 design pre-check. |
-| Supersedes | Nothing |
+| Lifecycle | Working behavioural reference. Individual verification gates and later decisions apply within their stated scope. |
+| Normativity | Tests derive from these rules. A specified rule does not establish that a build passed its acceptance gate. |
+| Scope | See [product intent](product-intent.md) and the [decision log](decisions.md). Phase 0 items marked **[V#]** refer to [architecture §16.1](architecture.md#161-phase-0-the-protocol-facts-that-gate-the-design). |
 
 The key words MUST, MUST NOT and SHOULD carry their RFC 2119 meaning.
 
@@ -599,6 +597,8 @@ Inspecting compressed responses:
 - Response headers are always readable.
 - To inspect a compressed SSE stream or error body, the relay decodes a bounded side copy as a stream. Relayed bytes are never changed.
 
+<a id="reset-credits"></a>
+
 ### C9.1 Reset credits (R26 and R28 Claude adapter accepted)
 
 Reset credits are single-use provider entitlements, separate from paid-credit balances, scheduled quota resets and subscription renewals. The initial integration is Codex, for which an earlier usage capture identified `rate_limit_reset_credits`; that observation alone does not establish its current schema or a redemption API. R28 adds Claude cedar_ember from verified installed-client evidence; other providers remain unsupported until equivalent evidence exists.
@@ -613,6 +613,14 @@ Reset credits are single-use provider entitlements, separate from paid-credit ba
 - **Binding and races.** Bind the confirmation to the account, chosen grant (or proven aggregate selection), inventory revision and a bounded validity period. Revalidate at commit. If the selection or affected windows change, or the preview expires, require a new confirmation; do not silently substitute a credit. Serialize consumption per account and reject duplicate/in-flight submissions. The core enforces these preconditions and existing admin authentication; hiding or disabling a UI button is insufficient.
 - **Uncertain outcomes.** Do not automatically retry a consumption request after a timeout, disconnect or ambiguous upstream result, including across takeover/restart. Mark the outcome unknown and reconcile read-only evidence before allowing a further consumption. Replayed confirmations cannot spend another credit. A definite failure must not be presented as success or locally decrement the count. On confirmed success refresh inventory and usage; do not invent zero utilization, clear unrelated health/user state, or move sessions merely because a credit was consumed.
 - **Verification boundary (user instruction, 2026-11-07).** All consumption tests, including real core/AdminClient/tray acceptance, use isolated accounts and a fake upstream that records requests. No real reset credit may be used during implementation, testing or this design handoff. A successful synthetic gate does not claim a real redemption was performed.
+
+<a id="pace"></a>
+
+### C9.2 Reference marks on remaining-quota bars
+
+For a known window starting at S and resetting at R, the white mark at time t shows the fraction remaining under even use, `(R − t) / (R − S)`. For each applicable credit expiry E with `S ≤ t < E < R`, show `(E − t) / (E − S)` on the same scale. Use the original window start independently for each deadline. A marker does not establish that the grant can be used now.
+
+Require fresh dated grant details for expiry marks. Omit unknown, expired, undated or stale evidence (age ≥ 300 seconds) and unrelated Claude windows. Hover reports the applicable expiry, time left, current usage and target usage (one minus the reference fraction). Neither mark changes the observed quota, forecast, assignment, effort or redemption state.
 
 ## C10. OAuth parameters
 
@@ -638,6 +646,8 @@ The callback servers MUST bind only the loopback addresses `127.0.0.1` and `::1`
 The tray asks for Web browser or Device code on every Codex account-add/re-login entry. The chooser itself creates no provider session and opens no browser. Claude retains its existing browser flow. No method is silently remembered or substituted. Both methods preserve the existing account identity/conflict checks and never set `replace_linked` without separate explicit replacement authority.
 
 Web selection starts ordinary OAuth and opens its validated authorization URL once. Shell-launch failure is recoverable through the same displayed link/reopen/copy actions; it is not provider login failure. Device selection sends `no_browser:true` and uses the core's existing device authorization/polling; it opens no browser automatically. Only the returned `device.verification_url`, exact `user_code` and `expires_in` authorize the pending display/countdown. No guessed authorization URL, invented code or fixed ten-minute device lifetime is allowed. Untrusted/missing/malformed device facts fail safely. The bounded client decode retains a unique safe top-level login ID even if nested device facts are malformed; the owner cancels and reconciles that exact session, including Completed, before releasing admission. An unknown ID or transport result remains unresolved and cannot authorize a new start. Code/URL actions are limited to the trusted current login and never issue another session. A definite pre-session callback-port conflict remains explicitly recoverable through method choice; it is not a permanently latched ambiguous start.
+
+In the Windows device flow, opening the sign-in page first attempts to copy the exact current code. Check the active login generation and lifetime before copying, again before browser launch and before applying the result. A clipboard failure alone does not block opening the page. Report copy and launch outcomes separately. Neither action extends the lifetime.
 
 Completion means the core reports `completed` after account persistence, never merely a code issued or a pending response. Expiry disables the old code and requires an explicit new-code request. Rate-limit/unavailable/ambiguous starts never automatically retry, reissue or fall back to Web; offer explicit Web choice and Security/workspace-administrator guidance where applicable. Device-code start throttling is returned as HTTP429 with no automatic retry. The core's generic HTTP400 does not by itself identify a particular provider restriction.
 
@@ -839,6 +849,15 @@ Codex usage `plan_type` and refreshed ID-token `chatgpt_plan_type` are descripti
 A destructive Codex inventory replacement currently requires a known plan, boolean `rate_limit.limit_reached`, and explicit `primary_window` and `secondary_window` keys. Each slot must be null or contain numeric usage, a positive duration and a valid reset. An omitted field or malformed window is partial evidence. A newer complete inventory removes absent windows on a plan change, or after two consecutive complete omissions; partial reports interrupt that omission run. Preserve the native causing-window evidence across a failed metadata write. Only the quota hold attributed to a removed window may clear with `window_gone_after_plan_change`; stronger holds and independent rejections survive. Descriptive metadata is held equal on both sides of the unchanged exact quota-proof classifier.
 
 Subscription dates are optional provider facts, never billing anchors or eligibility evidence. Claude displays only `organization.subscription_created_at`, without a monthly estimate, advance renewal note or manual setting. Codex stores the literal active-start, active-until and last-checked claims from a matching ID token; local refresh time must not replace provider last-checked. Display the end date, last-checked age when older than seven days, and an informational note only during the three days before the end. After an endpoint passes, obtain one successfully committed plan observation per exact endpoint using the existing poll/backoff path. A pre-end request held across the boundary does not discharge that check. The durable acknowledgement is not an admin/snapshot presentation field; old records without date facts remain valid.
+
+<a id="moves"></a>
+
+### C12.1 Codex conversation moves between Windows homes
+
+- A move transfers responsibility for the current conversation and goal. Use same-volume staging, verify file identity and contents, preserve a last name throughout, and journal changes for recovery. Returning transfers the current state. Sharing leaves hardlinks in both homes with independent databases.
+- A conversation that depends on ancestor history or has dependent descendants cannot move alone. Interactive resume offers only sharing for that dependency when safe. Preview and apply must agree on the required files. A refusal on unrelated safety grounds never authorizes sharing.
+- Interactive resume may wait for a closed source to reach 120 seconds of inactivity before taking the store lock. A live writer or intervening change invalidates the attempt. Manual import retains its recent-write refusal.
+- Independent staged moves may prepare concurrently. On store-lock contention, wait cancellably and retry acquisition. No FIFO order is guaranteed. Serialize mutations and revalidate the approved plan under lock, including source files, database state and relevant mappings. Never silently refresh consent onto a changed plan. Preserve live-session, conflicting-journal and recovery checks. This waiting rule does not extend to every share or recovery operation.
 
 ## C13. Acceptance
 

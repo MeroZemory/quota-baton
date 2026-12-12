@@ -1,5 +1,7 @@
 # Documentation map
 
+Start with [제품 의도와 설계 기준](product-intent.md) for the user outcomes, trade-offs, decision history and [remaining verification](product-intent.md#plan). The [Linux guide](linux.md) covers headless operation.
+
 | Document | Role | Read when |
 |---|---|---|
 | [decisions.md](decisions.md) | Records each decision and who made it | Before you change scope or direction |

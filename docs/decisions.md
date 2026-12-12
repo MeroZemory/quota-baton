@@ -7,9 +7,9 @@
 | Role | Decision record: completed and pending decisions, and who made them |
 | Lifecycle | Living document |
 | Normativity | A decision marked Accepted is authoritative within its stated scope |
-| Last verified | 2026-10-13 |
+| Record dates | See each decision and its amendments. |
 
-Status values: **Accepted** means the user decided or confirmed it. **Proposed** means it awaits the user.
+Each heading identifies the decision maker. **Accepted** applies within the recorded scope, subject to later amendments. **Proposed** awaits a decision. See [product intent](product-intent.md) for the current reading across decisions.
 
 <a id="d1"></a>
 ## D1. Product scope — Accepted (user, 2026-10-13)
@@ -349,6 +349,7 @@ The design was independently reviewed (`.sandbox/reviews/D17-review.md`); all si
 - Its homes' `auth.json` were last refreshed when Orca was last used: 09-18, 09-30, 10-11 and 10-12.
 - Orca refreshes only while it (or a Codex CLI in that home) runs. A takeover while Orca is closed is therefore safe, provided Orca is not started on that home afterwards. The source rename guarantees this.
 
+<a id="d19"></a>
 ## D19. Codex credit continuation: permission is not proof of funds — Accepted (design owner ratification, 2026-10-20)
 
 **Context.** During the design pause (10-19) the implementer rewrote the C5 and C7 credit rules. No brief or decision covered it, but it followed the user's R4 and tray v2 direction: "유료 크레딧 사용 허용" means a Codex account keeps serving from credits once its subscription window is spent. A Sol max independent review covered it (`.sandbox/reviews/credits-logic-20261019/sol-max-final.md`). The design owner reviewed it on 10-20 (`.sandbox/reviews/pause-merges-review-2026-10-20.md`, MUST-FIX 2) and ratifies it as written in C5 ("Codex credit entitlement and subscription observations") and C7 ("Unusable stays narrow").
@@ -428,6 +429,7 @@ These come from the R8 B/C merge review (`.sandbox/reviews/R8-BC-merge-review-20
 - **Polls.** When the placement-poll budget refuses a poll, the regular poll schedule still runs.
 - **Config bounds.** A value outside its bounds logs a `core_warning` and is clamped. It never refuses startup. Unknown keys are ignored with a warning, in every table.
 
+<a id="d21"></a>
 ## D21. codex-qb keeps a separate Codex home; existing sessions are brought in by hardlink import, automatically on resume — Accepted (user direction, 2026-10-21)
 
 **User direction (quoted).** "기존폴더에서 찾아 자동으로 가져온뒤 여는 기능을 넣죠. 복사도 안하고요". Before that the user had asked whether codex-qb can share conversations with the normal `codex` at all.
@@ -579,6 +581,7 @@ Reuse only successful probes, bound to probe revision, platform, reported versio
 
 This is observed compatibility for the managed move path. It does not extend the historical raw-native picker, daemon, ancestor or stale-path guarantees beyond their recorded acceptance evidence. No finite runtime probe guarantees every future native behavior; per-operation checks remain mandatory.
 
+<a id="d22"></a>
 ## D22. The account is chosen at codex-qb launch, and the model catalog is that account's (resolves O13) — Accepted (user direction plus panel, 2026-10-21)
 
 **User direction (quoted).**
@@ -615,6 +618,7 @@ The disagreement narrowed to two facts, which settle it:
 - **Gap logging.** Every placement and move made for a model choice is logged and shown in the panel.
 - **Not chosen:** a union catalog, and routing each request by model.
 
+<a id="d23"></a>
 ## D23. Image generation through qb: a separate image home Qi with a custom provider, and qb relays the images routes — Accepted (user direction plus panel, 2026-10-21)
 
 **User direction.** "codex-qb에는 이미지 도구가 없습니다 → 이건 우리가 빨리 지원하고 (모델 지정처럼 이미지젠 지정 시 지원하는 계정으로 잡아주도록)". Any imagegen model is fine (gpt-image-2).
@@ -674,6 +678,7 @@ New Qi sessions passed a real built-in image generation and a local PNG edit thr
    - **If it does not:** existing sessions stay out of Qi.
 3. **Copying stays prohibited** (D21).
 
+<a id="d24"></a>
 ## D24. Per-account burn rate and projected exhaustion, display only; the dashboard window uses the tray icon — Accepted (user direction, 2026-10-22)
 
 **User direction.** "계정별 소진속도랑(시간기준을 어떻게할지가 중요) 예상소진까지 걸리는 시간, 예상소진시각 등을 알수있으면 좋겠네요" and "대시보드창의 아이콘도 트레이아이콘처럼 일관성있게".
@@ -714,6 +719,7 @@ When the projection falls at or after the reset, it shows "초기화 전 소진 
 
 **Order.** R13, right after R11 lands. The frozen dashboard-polish backlog stays frozen apart from these two user-directed items.
 
+<a id="d25"></a>
 ## D25. Hold instead of moving when the limit resets within the prompt-cache lifetime — Accepted (design owner, 2026-10-22; prompted by a user question)
 
 **User question.** "클로드 5시간한도 도달했다고 다른계정으로 옮겨서처리하면 캐시미적중으로 비용엄청나오지 않을지? 긴급세션개념 도입해서 긴급세션아니면 기본적으로 5h한도같은건 기다리게하면 안되나요". Also: "codex, claude 둘다 세션관리방법이 다르다면 다르게 동작해야합니다", and the prompt cache is isolated per account and cannot be migrated.
@@ -737,6 +743,7 @@ When the projection falls at or after the reset, it shows "초기화 전 소진 
 **D24 amendment 2 (user, 2026-10-22; split decided by the design owner): the usage chart is a rolling window, not the calendar day.** "그래프그릴때 0시~24시 고저보다는 n시+24-n시 보여주는게 낫지않나 (e.g. 최근22시간+향후2시간)". The usage chart now spans the calendar day (`day_start..day_end` in `dashboard_usage_geometry.rs`), so in the morning most of the plot is empty future and yesterday evening is gone. The chart instead spans **now − 19 h to now + 5 h** (the user gave 22 h + 2 h only as an example and left the split open). The future band equals the 5h window length, because a 5h window always resets within 5 h. Its next reset and any projected exhaustion before that reset are therefore always on the chart; 2 h would cut most of them off. 19 h of history still reaches back to the previous evening. A 7d reset beyond the band appears as an edge label ("초기화 월 09:00 →"). A "지금" line marks now, and hour ticks keep clock labels, with the date at midnight. The 2-hour future area shows reset markers and, once Part A lands, the projected usage as a dashed line to the projected exhaustion or the window edge. The history fetch covers the full 19 h across midnight. The "오늘" filters of the session and event lists keep calendar-day meaning; only the chart changes.
 
 
+<a id="d26"></a>
 ## D26. Urgent sessions move at a 5h limit; other sessions wait for the reset — Accepted (user direction, 2026-10-22)
 
 **User direction.** "긴급세션개념 도입해서 긴급세션아니면 기본적으로 5h한도같은건 기다리게하면 안되나요". Clarified: "긴급세션개념은 … 5h제한달았을때 계정바꿔서라도 재개할지 기다릴지".
@@ -767,6 +774,7 @@ The cost is that the session pauses until the reset.
 
 **D24 amendment 3 (design owner, 2026-10-22; question collected by the main at the Part A gate).** The 7d-only rule generalizes by window length. A window **longer than one day** (7d, Free 30d and any other) projects with the window average and shows the recent-rate projection beside it. Windows of one day or less project with the recent rate (fallback: average). The reason is D24's: extrapolating 30 minutes of work over days ignores nights and idle days. Durations of 24 h or more read "n일 m시간" instead of "60시간 0분".
 
+<a id="d27"></a>
 ## D27. Make the server-to-client contract a compiled type, and accept UI only through the real path — Accepted (design owner, 2026-10-22; prompted by a user question)
 
 **User question.** "프로그램의 로직버그로인한 실수를 막기위한 하드게이트가 필요할까요 아니면 그런 로직버그를 ast 등으로 논리적으로 검사하는 … 검사기를 두는방법은 없을까요?"
@@ -807,6 +815,7 @@ The cost is that the session pauses until the reset.
 
 **Order.** R15, after R13 Part F (renumbered by D29). Item 4 applies from now on.
 
+<a id="d28"></a>
 ## D28. Provider-wide exhaustion forecast from measured accounts, labelled with its coverage — Accepted (user direction, design owner on the coverage rule, 2026-10-22)
 
 **User direction.** "프로바이더별 통합 소진예측도 필요해 (얘는 전계정 예측이 가능할때만 제공할지 가능한계정정보만 취합해서 제공할지 고민하고 적용)".
@@ -838,6 +847,7 @@ The cost is that the session pauses until the reset.
 
 **Boundaries.** Display only, like D24. Placement and D20 are unchanged.
 
+<a id="d29"></a>
 ## D29. Guard against qb's own logic errors burning tokens through needless account moves — Accepted (user direction, design owner on the mechanism, 2026-10-22)
 
 **User direction.** The concern behind D27's question: "우리 로직실수로 (패치 등의 과정에서) 토큰을 녹이는 (계정스위치 등으로 캐시날아가거나) 문제가 생겨버릴때". A patch with a routing mistake can move sessions needlessly. Every move makes the next turn re-read the whole context uncached; at 100–350k tokens per session (D15 incident) that is real money and quota. Tests alone cannot be trusted to catch every such mistake.
@@ -921,6 +931,7 @@ Minutes are dropped once the remainder is a day or more. The provider summary us
   - A one-line verdict sits beside it, e.g. "0.6 accounts ahead of pace" or "running 0.4 accounts behind", using the D24 amendment 5 wording style.
 - **5-hour windows.** They are not aggregated: they reset too often for a pace line to inform a decision. They stay on the account cards.
 
+<a id="d30"></a>
 ## D30. qb protects accounts that are also used outside it, automatically — Accepted (user direction, 2026-10-23)
 
 **Incident.** acct-alpha (Codex Plus) reset its 5-hour window at 12:19 KST. Between 12:19 and 12:42, qb spilled 4 Codex sessions onto it from acct-d, whose concurrent WebSocket cap was full, and the window went from 0% to 100% in 24 minutes. The user's own session on acct-alpha's direct home (another project's main session) was then blocked until 17:19.
@@ -936,6 +947,8 @@ Minutes are dropped once the remainder is a day or more. The provider summary us
    - The mark clears after a full window with no outside rise.
 3. There is no setting and no user action. The user's direct homes (codex-mz, codex-ib and the others) keep working, and qb gives way to them.
 
+<a id="d26-fallback"></a>
+
 **D26 amendment 1 (design owner, 2026-10-24; incident reported by another project's supervisor).** A non-urgent Codex goal main stopped for good at a 5h limit, and its supervisor had to restart it by hand.
 - **What the ledger shows.** At 03:18 KST its account hit the 5h limit, with the reset at 07:41. The session's 8 WebSocket reconnects each got a 504 from qb after 10 s with no upstream attempt. Its HTTP fallback then got the far-wait limit response in 3 ms, and Codex ended the turn with "Exceeded retry limit, last status: 429". The manual `codex-qb resume` at 03:21 then moved the session anyway: the launch path re-places a binding whose account is unusable. The session paid for the stop, the restart and the cold turn.
 - **Cause.** Item 5 requires that a session never stays stopped after its reset without a resume. The resume half (N5d-native) is disabled in ordinary builds, but the far-wait fallback shipped. So "wait" currently means "stop until someone notices".
@@ -948,6 +961,7 @@ Minutes are dropped once the remainder is a day or more. The provider summary us
 3. Until a path is accepted, the far wait on it keeps the amendment 1 move, so no session stops without a resume.
 
 
+<a id="d31"></a>
 ## D31. Linux headless core for the home server — Accepted (user direction, 2026-10-24/25)
 
 **Request.** The user is moving coding-agent work to a home server (Ubuntu Server 24.04, Tailscale). Agents run inside per-project Incus system containers ("boxes"). The server must have its own quota-baton before any agent runs there. No tunnel from the server to the PC's core is allowed.
@@ -992,12 +1006,14 @@ A static test enforces this, and both targets are checked at every gate.
 
 **D29 amendment 5 (design owner, 2026-10-29; blind Opus max + Fable xhigh panel after the GOAL stagnation rule fired).** The minimum recorder could never feed a replay. It captured only account and collection events, and it stopped at its cap on 10-23. Its consumer was built for six days without a producer. Replay acceptance now rests on a **decision tape** recorded at the router's selection entries, with identity and power checks (GOAL "Outcome series" item 2). Data-fed gates need their producer installed first, and an end-to-end run on 1 h of real capture on day one. The N7 pooled-forecast acceptance is pre-registered in account-equivalents (p90 <= 0.20 at 1 h, <= 0.40 at 3 h, >= 100 origins over >= 7 days, not worse than persistence) and waits for live forecast logs. Brief: `.sandbox/briefs/N6r-decision-tape.md`.
 
+<a id="d32"></a>
 ## D32. Reset-credit inventory and explicit use — Accepted (user direction, 2026-11-07)
 
 The user requested reset-credit counts and a use action with confirmation, consuming the earliest-expiring credit first, and explicitly prohibited real consumption during testing. This is distinct from the paid-credit continuation permission in D16/R5. The behavior is normative in contract C9.1; the implementation assignment is R26. Initial Codex scope follows the existing captured field, not an assumption that its current redemption protocol is known. UI additions preserve the existing account layout and confirmation pattern. Design/planning remains in `<pane>`; the existing development Codex `<pane>` owns implementation. The paused Claude sessions stay paused.
 
 **Execution amendment (user correction, 2026-11-07).** Dispatch alone is insufficient task management. Replace the obsolete paused development Goal with an active R26 native Goal; keep a separate active design-supervision Goal. The design owner verifies actual Goal state and progress evidence at protocol, implementation, synthetic acceptance and final gate boundaries, resolves or routes impediments, and reviews the final result. A brief, a started turn or a synthetic-only unsupported adapter is not completion. This changes execution management, not permission to consume real credits or deploy.
 
+<a id="d33"></a>
 ## D33. Provider format resilience, Claude reset UI cleanup, dashboard polish and public history hygiene — Accepted (user direction, 2026-11-27)
 
 **Incident.** On 2026-11-26, a Claude account hit its 7-day quota limit on a 429 response (`7d` status `rejected`, `unified_status = rejected`). After the user reset usage on `claude.ai`, `/api/oauth/usage` reported `0%` utilization with `resets_at: null` for unstarted windows. Because both `is_complete_snapshot` and `claude_poll_retires_rejection` required a non-null `reset_at` timestamp, every refresh updated `used_pct` to `0%` while still inheriting the old 429 `rejected` status, keeping the account stuck in `cooling(quota)` ("Account limit reached").
@@ -1010,3 +1026,18 @@ The user requested reset-credit counts and a use action with confirmation, consu
 4. **Hide unusable Claude reset-credit UI; expose universal tray `release-hold`.** Live reads confirm Anthropic's OAuth surface returns `eligible: false, ineligible_reason: "surface"` for Claude reset credits. Showing `"리셋권 없음"` on cards or a permanent `"리셋권 사용…"` button in Claude menus when no eligible grants exist is misleading. Claude now hides reset-credit card lines and menu entries unless Anthropic actually returns eligible grants. Conversely, the tray menu's `"한도 해제 후 다시 시도"` (`release-hold`) escape hatch is opened for every account-scoped `cooling(quota)` account (Claude and Codex alike; the core still enforces the Codex unpaid-credit guard), giving operators a one-click recovery path if an unseen upstream format change ever sticks a hold.
 5. **Dashboard UX, English grammar and README refresh.** Fixed the `Now` label overlapping its reference line on Usage provider charts, eliminated vertical Direct2D subpixel seams in `Gap` fills, fixed English singular/plural wording (`1 account ready`, `1 hour ago`, `1 min ago`, `1 bound session`), rewrote `README.md` with clear, concise prose and no internal links, and regenerated clean light/dark dashboard and flyout screenshots.
 6. **Public repository hygiene (`v0.8.0`).** Internal agent-orchestration files (`AGENTS.md`, `GOAL.md`, `docs/questions-for-supervisor.md`, `docs/milestones.md`), internal-only commits, and personal author email metadata are stripped from the public export in `.sandbox/publish/build_public.sh` before publishing `main` and releasing `v0.8.0`.
+
+<a id="d34"></a>
+## D34. Show pace against each deadline — Accepted (user direction, 2026-12-12)
+
+A user deciding whether to start more work needs a reference for each quota window. Show a white vertical line for even use by natural reset and a distinct marker with hover details for earlier reset-credit expiries. Pink, grouping and independent projections from the window start are implementation choices. These references do not predict a redemption sequence or authorize a routing change. See [C9.2](contract.md#pace).
+
+<a id="d35"></a>
+## D35. Separate inspection from spending — Accepted (user direction, 2026-12-12)
+
+An entry labelled as consumption discouraged inspection. Let the user read the effect first. The user chose typed agreement followed by an explicit one-credit action. See [C9.1](contract.md#reset-credits).
+
+<a id="d36"></a>
+## D36. Let independent Codex moves make progress — Accepted (user direction, 2026-12-13)
+
+A user starting several moves should not have to restart a valid operation just because another move is committing. The implementation overlaps preparation and waits for the shared writer lock. Concurrent changes to the same store could invalidate both plans. Revalidation and the recovery journal remain necessary. This decision concerns home migration, separate from D29 account routing. See [C12.1](contract.md#moves).

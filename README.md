@@ -1,8 +1,10 @@
 # quota-baton
 
-**Run Claude Code and Codex CLI across multiple subscription accounts without breaking prompt caches.**
+**Run Claude Code and Codex CLI across multiple subscription accounts while limiting unnecessary cache loss.**
 
-quota-baton is a local proxy (Windows tray + dashboard, and a headless Linux systemd core) that routes each session to one of your own Claude or ChatGPT subscription accounts and keeps it there until that account can no longer serve it.
+quota-baton is a local proxy (Windows tray + dashboard, and a headless Linux systemd core) that routes each session to one of your own Claude or ChatGPT subscription accounts and favors keeping the same account across turns.
+
+[제품 의도와 설계 기준](docs/product-intent.md) · [Documentation map](docs/README.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-overview-dark.png">
@@ -13,18 +15,18 @@ Measured over one week of daily use (Oct 16–22, 2026): **116,611** relayed req
 
 ## Why quota-baton
 
-- **Sticky session affinity.** Usage thresholds only pick where a *new* session starts. A running session stays on its account until that account hits a quota limit, gets revoked, or is paused—so prompt caches are not thrown away to chase a slightly emptier account.
-- **Byte-for-byte relay.** Request and response bodies from the official Claude Code and Codex CLI pass through untouched. Only credential and routing headers change; there is no client impersonation, tool injection, or forced flags.
+- **Sticky session affinity.** New sessions spread across eligible accounts. Existing sessions keep their account subject to routing policy, model access and bounded overload recovery.
+- **Protocol fidelity.** The proxy preserves official client traffic under the [relay contract](docs/contract.md). It does not impersonate clients or translate between providers.
 - **Predictable memory.** quota-baton never stores conversation history. Each in-flight request keeps at most one bounded copy of its body until the first response byte arrives, then releases it immediately.
-- **Live quota and burn-rate forecasts.** Usage comes from response headers and each provider's usage endpoint. Every account shows remaining capacity and an exhaustion forecast (for example, `5h 47m left · runs out 11:27 (weekly)`), alongside a provider-wide weekly pace chart.
+- **Live quota and burn-rate forecasts.** Compare observed remaining quota with an even pace to reset or an earlier credit expiry. Account forecasts depend on available usage data.
 - **Smart limit handling.** When a 5-hour limit resets within the prompt-cache lifetime, a session waits on its own account instead of re-sending its full context elsewhere. Model-scoped Claude limits stay scoped to that model while other models keep running. Rate-limited requests pace smoothly instead of failing fast with synthesized 429s, and accounts used outside quota-baton are detected automatically.
 - **Safe coexistence.** `wire` creates dedicated `claude-qb` and `codex-qb` launchers alongside your existing setup. Plain `claude` and `codex` stay untouched as a direct fallback.
 
 ## How routing works
 
-`claude-qb` and `codex-qb` route official CLI traffic to the local core on `127.0.0.1:10200`. When a new session starts, the core checks each account's 5-hour and weekly windows and picks the eligible account with the most headroom. An account that just accepted a new session is held back from another burst launch until fresh usage data arrives, preventing sessions from piling onto one account.
+`claude-qb` and `codex-qb` route official CLI traffic to the local core on `127.0.0.1:10200`. When a new session starts, the core checks each account's 5-hour and weekly windows and uses available headroom, model eligibility and routing preferences to choose an account. An account that just accepted a new session is held back from another burst launch until fresh usage data arrives, preventing sessions from piling onto one account.
 
-Once bound, the session stays on that account. If the account runs out of quota, loses authorization, or is paused, the failover happens cleanly before the first byte of the next response reaches the client. Paid credits stay off unless you explicitly allow them per account, and `quota-baton serve --takeover` upgrades the core in place with **0 dropped connections** (verified across 1,890 consecutive 10 ms probes).
+The default policy permits bounded rebalancing. `recover` switches only when the current account becomes ineligible. `strict` disables automatic switching. A switch can cost prompt-cache reuse. The proxy never replays a request on another account after delivery of the response has begun. Paid credits stay off unless explicitly allowed per account.
 
 Four Codex accounts over two days—as each Plus account hits its weekly limit, new work flows smoothly to the next:
 

@@ -5,23 +5,19 @@
 | Field | Value |
 |---|---|
 | Role | Architecture (how the system is built and why) |
-| Lifecycle | Draft — awaiting user approval |
-| Normativity | Non-normative until Accepted. Behavioural rules live in [contract.md](contract.md). |
-| Scope | v0 (MVP) and the roadmap to cutover |
-| Last verified | 2026-10-13. Revised after the P1 design pre-check (Fable xhigh, Opus max); see `.sandbox/reviews/design-precheck-consolidated.md`. |
-| Supersedes | Nothing. Inherits the draft handed over by session qa-x-db on 2026-10-13. |
+| Lifecycle | Living design with historical MVP plans and verification notes. |
+| Normativity | [Product intent](product-intent.md) explains priorities. [Decisions](decisions.md) record amendments. [Contract](contract.md) owns observable behaviour. |
 
 ## 1. Purpose and scope
 
-quota-baton is a personal, local proxy. It lets the user's genuine Claude Code and Codex CLI sessions run across several of the user's own subscription accounts per provider. When one account runs out of quota, the next one takes the baton. A Windows tray flyout shows usage and account health.
+quota-baton is a personal, local proxy. It lets the user's genuine Claude Code and Codex CLI sessions run across several of the user's own subscription accounts per provider. The core selects an eligible account within the requested provider and preserves affinity subject to policy. Windows has a separate tray and dashboard. Linux can run the [headless core](linux.md) independently.
 
 In scope (MVP):
 - Clients: genuine Claude Code (Anthropic Messages API) and genuine Codex CLI (OpenAI Responses API over HTTP SSE and WebSocket). This includes Codex CLI homes managed by Orca.
 - Upstreams: `api.anthropic.com` with Claude OAuth accounts, and `chatgpt.com/backend-api/codex` with ChatGPT OAuth accounts.
 - N accounts per provider, session affinity, quota-aware selection, refresh and re-login handling, and a tray flyout.
 
-Later (designed for, not built in MVP):
-- Anthropic-compatible API-key providers used from Claude Code: DeepSeek, Z.ai (GLM), Xiaomi MiMo ([D8](decisions.md#d8)).
+[D16](decisions.md#d16) retired the D8 API-key expansion plan. Upstream accounts use subscription OAuth.
 
 Out of scope, permanently:
 - Protocol translation, for example Claude models inside Codex ([D2](decisions.md#d2)).
@@ -118,7 +114,7 @@ What a design needs follows from those numbers:
   - Exactly one refresher exists per token family: quota-baton for owned and adopted accounts, CPA for linked ones.
   - There is one writer per account file.
   - Rotated tokens are persisted atomically before use.
-- **P7 Small surface.** Two upstream families now, plus one later class: Anthropic-compatible API-key providers. No translation.
+- **P7 Small surface.** Two subscription provider families. No translation.
 - **P8 Local only.**
   - Bound to 127.0.0.1.
   - Client-key authentication and a Host-header check.
@@ -129,7 +125,7 @@ What a design needs follows from those numbers:
 ```
  Claude Code ─┐                       ┌─► api.anthropic.com        (Claude OAuth accounts)
  Codex CLI ───┼─► quota-baton core ───┼─► chatgpt.com/backend-api/codex (ChatGPT OAuth accounts)
- (Orca homes)─┘   127.0.0.1:<data>    └─► [later] Anthropic-compatible API-key providers
+ (Orca homes)─┘   127.0.0.1:<data>
                        ▲  127.0.0.1:<admin> (token)
                        │
                  quota-baton tray  (flyout UI, client of the admin API)
@@ -162,7 +158,7 @@ The provider interface (`trait Provider`) covers:
 - parsing usage headers and events
 - polling usage
 
-The later API-key providers implement the same trait without OAuth.
+The provider boundary keeps credential refresh and quota semantics specific to each provider.
 
 ## 5. Data-plane request lifecycle (HTTP)
 
@@ -714,6 +710,8 @@ Each row of contract C5 and C6 has a test. In particular:
 
 ## 17. Milestones
 
+These are the original implementation stages. For the current scope and remaining verification, see the [product plan](product-intent.md#plan).
+
 Each milestone is independently verifiable and sized for an implementer working at medium reasoning. Codex implements; this design session reviews each milestone before the next one starts.
 
 | M | Content | Verification |
@@ -732,9 +730,11 @@ Each milestone is independently verifiable and sized for an implementer working 
 | M7b | Tee plus compressed body retention, and the memory guard | A2; budget tests |
 | M7c | Soak | A1 |
 | M8 | Cutover tool: journaled `wire` / `unwire` with a dry-run diff. Checklist: the Claude settings env; the Codex default home (keep `openai_base_url` in the top section for the herdr shim); Orca homes are **not** wired (the user does not use Orca), but herdr's `session-homes.json` may still resume old sessions in Orca homes, which keep pointing at the previous proxy until those sessions are retired; `model_catalog_json` without the 14 `anthropic/*` entries (D2), never pointed at a frozen file (R8 I-19); autostart; what happens to other clients on 10100, such as pi and omp; stop the previous proxy's scheduled tasks (`cliproxyapi-proxy`, `cliproxyapi-quota-watch`); offer to archive or delete plaintext credential copies in the previous proxy backups (R8 I-33). Wiring rules (R8 I-34–I-36): wired homes send the client key, never their own ChatGPT token; never change the provider id of existing Codex threads; write config files atomically and retry on a locked file | Dry run reviewed by the user. **Running it is the user's decision** ([D9](decisions.md#d9)). |
-| Later | Anthropic-compatible API-key providers (DeepSeek, Z.ai, MiMo); token accounting in the ledger | — |
+| Historical proposal | D16 removed API-key providers from scope. | — |
 
 ## 18. Open questions
+
+This section preserves the original research questions. Later decisions and amendments in the [decision log](decisions.md) take precedence.
 
 - **O1–O7** correspond to Phase 0 items V1–V7. O2 (V2, account portability) was answered on 2026-10-13: pass-through ([D10](decisions.md#d10)). The M3 WebSocket cells are confirmation only.
 - **O8.** Resolved. Codex posts `{base}/images/generations` and `{base}/images/edits` (`codex-api/src/endpoint/images.rs:62-83`), so the upstream is `https://chatgpt.com/backend-api/codex/images/{generations,edits}`. V7 confirms acceptance.
