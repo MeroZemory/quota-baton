@@ -66,6 +66,7 @@ pub(super) struct Worker {
     refresh: mpsc::Sender<()>,
     visible: watch::Sender<bool>,
     flyout_visible: AtomicBool,
+    credit_reads: Mutex<std::collections::BTreeMap<String, Instant>>,
     closing: watch::Sender<bool>,
     supervise: Arc<AtomicBool>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -161,6 +162,7 @@ impl Worker {
             refresh,
             visible,
             flyout_visible: AtomicBool::new(false),
+            credit_reads: Mutex::default(),
             closing,
             supervise: enabled,
             thread: Mutex::new(Some(thread)),
@@ -242,6 +244,61 @@ fn unavailable(hwnd: isize) {
     drop(model);
     post(hwnd, super::STATE_CHANGED);
 }
+// Ordinary Codex usage snapshots can report only the count. While a window is
+// visible, fetch missing dates without opening a preview or updating Consent.
+fn request_credit_dates(read: &TrayRead) {
+    use qb_proto::admin_account::{AdminHealth, AdminProvider, AdminUserState};
+    use qb_proto::reset_credits::ResetCreditState;
+    let Some(worker) = super::WORKER.get() else {
+        return;
+    };
+    if !*worker.visible.borrow() || !matches!(read.health, CoreHealth::Healthy(_)) {
+        return;
+    }
+    let mut recent = worker
+        .credit_reads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    recent.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+    for a in &read.snapshot.accounts {
+        if !matches!(a.provider, AdminProvider::Codex)
+            || !matches!(a.user_state, AdminUserState::Active)
+            || !matches!(a.health, AdminHealth::Ready {})
+            || a.windows.is_empty()
+            || !a.reset_credits.as_ref().is_some_and(|i| {
+                i.available_count.is_some_and(|n| n > 0)
+                    && (i.state == ResetCreditState::Stale
+                        || (i.state == ResetCreditState::Fresh && i.grants.is_empty()))
+            })
+            || recent.contains_key(&a.id)
+        {
+            continue;
+        }
+        let id = a.id.clone();
+        if worker.submit(async move {
+            if !*worker.visible.borrow() {
+                return;
+            }
+            // A refresh invalidates an outstanding provider preview.
+            {
+                let state = super::session().lock().unwrap_or_else(|e| e.into_inner());
+                let flow = &state.reset_credits;
+                if flow.busy || flow.account.is_some() || flow.unknown.contains_key(&id) {
+                    return;
+                }
+            }
+            if let Ok(client) = AdminClient::from_home()
+                && client.refresh_reset_credits(&id).await.is_ok()
+            {
+                worker.refresh();
+                worker.dashboard.dirty(super::dashboard_io::STATE);
+            }
+        }) {
+            recent.insert(a.id.clone(), Instant::now());
+        }
+    }
+}
+
 async fn refresh_state(hwnd: isize, health: Arc<Mutex<CoreHealth>>) {
     let result: anyhow::Result<TrayRead> = async {
         let client = AdminClient::from_home()?;
@@ -252,6 +309,7 @@ async fn refresh_state(hwnd: isize, health: Arc<Mutex<CoreHealth>>) {
     .await;
     match result {
         Ok(read) => {
+            request_credit_dates(&read);
             if super::publish_read(read).is_ok() {
                 post(hwnd, super::STATE_CHANGED);
             } else {
@@ -770,6 +828,7 @@ mod tests {
             refresh,
             visible,
             flyout_visible: AtomicBool::new(false),
+            credit_reads: Mutex::default(),
             closing,
             supervise: Arc::new(AtomicBool::new(true)),
             thread: Mutex::new(None),

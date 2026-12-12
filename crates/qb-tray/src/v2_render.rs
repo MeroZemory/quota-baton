@@ -1104,6 +1104,16 @@ impl Renderer {
                         self.fill(target, edge, crate::v2_colors::PACE_EDGE, alpha, 0.)?;
                         self.fill(target, tick, crate::v2_colors::PACE_TICK, alpha, 0.)?;
                     }
+                    for marker in &boxes.credit_markers {
+                        self.fill(target, marker.edge, crate::v2_colors::PACE_EDGE, alpha, 0.)?;
+                        self.fill(
+                            target,
+                            marker.tick,
+                            crate::v2_colors::CREDIT_TICK,
+                            alpha,
+                            0.,
+                        )?;
+                    }
                 }
             }
         }

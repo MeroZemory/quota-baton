@@ -3244,6 +3244,14 @@ fn tooltip_content(
         {
             return Some((text, boxrow.rect));
         }
+        if let Some(marker) = boxrow
+            .usage_lines
+            .iter()
+            .flat_map(|line| &line.credit_markers)
+            .find(|marker| contains(marker.hit, x, y))
+        {
+            return Some((marker.tooltip.clone(), marker.hit));
+        }
         for (rect, text) in [
             (boxrow.chip, row.chip_tooltip.clone()),
             (
@@ -5382,6 +5390,82 @@ mod tests {
         assert!(tooltip_content(&view, &scene, x, popup.clip.bottom + 1.).is_none());
         assert!(tooltip_content(&view, &scene, x, line.rect.bottom).is_none());
     }
+    #[test]
+    fn credit_marker_hover_matches_each_window_and_groups_nearby_expiries() {
+        let now = v2::timestamp("2026-12-12T12:00:00Z").unwrap();
+        let grants:Vec<_> = ["13:00", "13:01", "16:00"].iter().enumerate().map(|(i,time)|serde_json::json!({
+            "id":format!("private-{i}"), "status":"available","reset_type":"codex_rate_limits",
+            "expires_at":{"type":"at","at":format!("2026-12-12T{time}:00Z")}
+        })).collect();
+        let input = serde_json::json!({"pools":{"codex":{"eligible":1}},"accounts":[{
+            "id":"credit-tip","provider":"codex","user_state":"active","pool_eligible":true,
+            "health":{"kind":"ready"},"windows":[
+               {"name":"5h","used_pct":20,"reset_at":"2026-12-12T15:00:00Z"},
+               {"name":"7d","used_pct":80,"reset_at":"2026-12-17T12:00:00Z"}],
+            "reset_credits":{"state":"fresh","observed_at":now.to_rfc3339(),"available_count":3,"grants":grants}
+        }]}).to_string();
+        let view = v2::project(&input, now.into()).unwrap();
+        let scene = geometry::Scene::build(&view, geometry::Presentation::default(), 900.);
+        let lines = &scene.row("credit-tip").unwrap().usage_lines;
+        assert_eq!(lines[0].credit_markers.len(), 1);
+        assert_eq!(lines[1].credit_markers.len(), 2);
+        for line in lines {
+            for m in &line.credit_markers {
+                let (tip, anchor) =
+                    tooltip_content(&view, &scene, m.tick.left + 1., m.tick.top).unwrap();
+                assert_eq!(tip, m.tooltip);
+                assert_eq!(anchor, m.hit);
+                assert!(!tip.contains("private-"));
+            }
+        }
+        let first = &lines[0].credit_markers[0].tooltip;
+        assert!(
+            first.contains("66.7%") && first.contains("20%") && first.contains("66.3%"),
+            "{first}"
+        );
+        let mut crowded: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let mut extra = crowded["accounts"][0].clone();
+        extra["id"] = serde_json::json!("another-tip");
+        crowded["accounts"].as_array_mut().unwrap().push(extra);
+        let v = v2::project(&crowded.to_string(), now.into()).unwrap();
+        let scrolled = geometry::Scene::build(
+            &v,
+            geometry::Presentation {
+                offset: f32::MAX,
+                ..Default::default()
+            },
+            420.,
+        );
+        assert!(scrolled.offset > 0.);
+        let bar = scrolled
+            .sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .next_back()
+            .unwrap()
+            .usage_lines
+            .last()
+            .unwrap();
+        let m = &bar.credit_markers[0];
+        assert_eq!(m.tick.top, bar.bar.top - 2.);
+        assert_eq!(
+            tooltip_content(&v, &scrolled, m.tick.left + 1., m.tick.top)
+                .unwrap()
+                .0,
+            m.tooltip
+        );
+        let later = v2::project(&input, (now + chrono::Duration::minutes(5)).into()).unwrap();
+        let stale = geometry::Scene::build(&later, geometry::Presentation::default(), 900.);
+        assert!(
+            stale
+                .row("credit-tip")
+                .unwrap()
+                .usage_lines
+                .iter()
+                .all(|l| l.credit_markers.is_empty())
+        );
+    }
+
     #[test]
     fn stationary_and_focused_tooltips_read_the_latest_snapshot() {
         let build = |used| {

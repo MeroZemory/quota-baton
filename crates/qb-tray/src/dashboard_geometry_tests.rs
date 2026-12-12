@@ -1880,6 +1880,7 @@ fn r27_reset_cta_requires_actual_exhaustion_and_actionable_nonzero_or_unknown_co
                             reset: "synthetic reset".into(),
                             remaining_pct,
                             pace_remaining: None,
+                            credit_paces: vec![],
                         })
                         .into_iter()
                         .collect::<Vec<_>>();
@@ -1986,6 +1987,7 @@ fn r27_reset_card_height_and_node_reservation_follow_only_visible_reset_geometry
                 reset: "later".into(),
                 remaining_pct: 50,
                 pace_remaining: None,
+                credit_paces: vec![],
             },
             m::AccountUsageWindow {
                 label: "secondary".into(),
@@ -1993,6 +1995,7 @@ fn r27_reset_card_height_and_node_reservation_follow_only_visible_reset_geometry
                 reset: "later".into(),
                 remaining_pct: 50,
                 pace_remaining: None,
+                credit_paces: vec![],
             },
         ];
         tile.windows = group.windows.clone();
@@ -2059,5 +2062,94 @@ fn r27_reset_card_height_and_node_reservation_follow_only_visible_reset_geometry
         let zero = build(&v);
         assert_eq!(card_height(&zero), card_height(&quiet));
         assert_eq!(zero.accessibility.len(), quiet.accessibility.len());
+    }
+}
+
+#[test]
+fn reset_credit_pace_markers_draw_after_white_and_expose_hover_tooltips() {
+    for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
+        crate::i18n::with_language(language, || {
+            let mut state = DashboardState {
+                tab: Tab::Overview,
+                grouped: true,
+                range: Range::All,
+                ..Default::default()
+            };
+            let mut v = view(&mut state);
+            v.provider_usage.clear();
+            v.groups.retain(|group| group.provider == "codex");
+            v.groups.truncate(1);
+            let group = &mut v.groups[0];
+            group.collapsed = false;
+            group.relogin_reason.clear();
+            group.windows = vec![m::AccountUsageWindow {
+                label: "weekly".into(),
+                remaining: "50%".into(),
+                reset: "synthetic reset".into(),
+                remaining_pct: 50,
+                pace_remaining: Some(0.5),
+                credit_paces: vec![
+                    v2::CreditPace {
+                        fraction: 0.5,
+                        tooltip: "synthetic first reset credit pace".into(),
+                    },
+                    v2::CreditPace {
+                        fraction: 0.75,
+                        tooltip: "synthetic second reset credit pace".into(),
+                    },
+                ],
+            }];
+            for size in [[1024., 640.], [1320., 960.]] {
+                let scene = Scene::build(&v, &state, size, &Metrics::default());
+                let white = scene
+                    .draw
+                    .iter()
+                    .position(|draw| {
+                        matches!(
+                            draw,
+                            Draw::Fill {
+                                color: Color::PaceTick,
+                                ..
+                            }
+                        )
+                    })
+                    .expect("the existing white marker remains visible");
+                let credits: Vec<_> = scene
+                    .draw
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, draw)| {
+                        matches!(
+                            draw,
+                            Draw::Fill {
+                                color: Color::CreditTick,
+                                ..
+                            }
+                        )
+                        .then_some(index)
+                    })
+                    .collect();
+                assert_eq!(credits.len(), 2);
+                assert!(credits.iter().all(|index| *index > white));
+                for text in [
+                    "synthetic first reset credit pace",
+                    "synthetic second reset credit pace",
+                ] {
+                    let tip = scene
+                        .tooltips
+                        .iter()
+                        .find(|tip| tip.text == text)
+                        .expect("credit marker registers a hover region");
+                    assert_eq!(
+                        scene.tooltip_at(
+                            (tip.rect.left + tip.rect.right) / 2.,
+                            (tip.rect.top + tip.rect.bottom) / 2.,
+                        ),
+                        Some(text),
+                        "marker hover must win actual scene lookup"
+                    );
+                }
+            }
+        });
     }
 }

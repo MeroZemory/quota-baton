@@ -269,6 +269,7 @@ pub struct RowBox {
 }
 #[derive(Debug, Clone)]
 pub struct UsageLineBox {
+    pub credit_markers: Vec<CreditMarker>,
     pub line: Rect,
     pub reset: Option<Rect>,
     pub bar: Rect,
@@ -1300,6 +1301,11 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                     bar_fill = fill;
                 }
                 usage_lines.push(UsageLineBox {
+                    credit_markers: credit_markers(
+                        track,
+                        item.window.pace_remaining(row.projected_at),
+                        &row.credit_paces(&item.window, row.projected_at),
+                    ),
                     line: text,
                     reset: reset_box,
                     bar: track,
@@ -1312,6 +1318,7 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                 let track = r(16., top + 20., 344., top + 24.);
                 bar = Some(track);
                 usage_lines.push(UsageLineBox {
+                    credit_markers: Vec::new(),
                     line: usage.unwrap(),
                     reset: None,
                     bar: track,
@@ -2132,6 +2139,55 @@ pub(crate) fn pace_marker(bar: Rect, fraction: f32) -> (Rect, Rect) {
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct CreditMarker {
+    pub edge: Rect,
+    pub tick: Rect,
+    pub hit: Rect,
+    pub tooltip: String,
+}
+
+pub(crate) fn credit_markers(
+    bar: Rect,
+    white: Option<f32>,
+    paces: &[v2::CreditPace],
+) -> Vec<CreditMarker> {
+    let white_x = white.map(|f| pace_marker(bar, f).1.left + 1.);
+    let mut markers: Vec<CreditMarker> = Vec::new();
+    for pace in paces {
+        let mut x = pace_marker(bar, pace.fraction).1.left + 1.;
+        if let Some(w) = white_x
+            && (w - x).abs() < 4.
+        {
+            x = if w - 4. >= bar.left + 2. {
+                w - 4.
+            } else {
+                w + 4.
+            };
+        }
+        if let Some(previous) = markers
+            .iter_mut()
+            .find(|m| (m.tick.left + 1. - x).abs() < 8.)
+        {
+            previous.tooltip.push('\n');
+            previous.tooltip.push_str(&pace.tooltip);
+            continue;
+        }
+        markers.push(CreditMarker {
+            edge: r(x - 2., bar.top - 3., x + 2., bar.bottom + 3.),
+            tick: r(x - 1., bar.top - 2., x + 1., bar.bottom + 2.),
+            hit: r(
+                (x - 4.).max(bar.left),
+                bar.top - 4.,
+                (x + 4.).min(bar.right),
+                bar.bottom + 4.,
+            ),
+            tooltip: pace.tooltip.clone(),
+        });
+    }
+    markers
+}
+
 pub fn h(rect: Rect) -> f32 {
     (rect.bottom - rect.top).max(0.)
 }
@@ -2351,6 +2407,11 @@ fn shift_row(row: &mut RowBox, dy: f32) {
             shift(reset, dy);
         }
         shift(&mut line.bar, dy);
+        for m in &mut line.credit_markers {
+            shift(&mut m.edge, dy);
+            shift(&mut m.tick, dy);
+            shift(&mut m.hit, dy);
+        }
         if let Some(fill) = &mut line.fill {
             shift(fill, dy);
         }
@@ -2407,6 +2468,26 @@ mod tests {
     fn ready_view() -> v2::View {
         view(vec![account("a")], 1)
     }
+    #[test]
+    fn credit_ticks_keep_white_visible_and_merge_close_deadlines() {
+        for width in [64., 328.] {
+            for f in [0., 0.5, 1.] {
+                let bar = r(16., 20., 16. + width, 24.);
+                let (white, _) = pace_marker(bar, f);
+                let paces = ["A", "B"].map(|s| v2::CreditPace {
+                    fraction: f,
+                    tooltip: s.into(),
+                });
+                let markers = credit_markers(bar, Some(f), &paces);
+                assert_eq!(markers.len(), 1);
+                let m = &markers[0];
+                assert!(m.edge.right <= white.left || m.edge.left >= white.right);
+                assert!(m.edge.left >= bar.left && m.edge.right <= bar.right);
+                assert_eq!(m.tooltip, "A\nB");
+            }
+        }
+    }
+
     #[test]
     fn pace_marker_is_centered_and_stays_in_both_track_widths() {
         for width in [64., 328.] {

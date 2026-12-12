@@ -72,6 +72,7 @@ pub enum Color {
     BarPaused,
     PaceEdge,
     PaceTick,
+    CreditTick,
     PipOutline,
     Verdict(v2::Tone),
     Series7d,
@@ -2518,6 +2519,12 @@ fn usage_bar(b: &mut Builder<'_>, r: Rect, window: &m::AccountUsageWindow, pause
         let (edge, tick) = crate::v2_geometry::pace_marker(r, fraction);
         b.fill(edge, Color::PaceEdge, 0.);
         b.fill(tick, Color::PaceTick, 0.);
+    }
+    for marker in crate::v2_geometry::credit_markers(r, window.pace_remaining, &window.credit_paces)
+    {
+        b.fill(marker.edge, Color::PaceEdge, 0.);
+        b.fill(marker.tick, Color::CreditTick, 0.);
+        b.tooltip(marker.hit, marker.tooltip);
     }
 }
 fn group_header(b: &mut Builder<'_>, g: &m::AccountGroup, r: Rect, sticky: bool) {

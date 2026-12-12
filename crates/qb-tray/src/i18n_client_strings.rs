@@ -1,5 +1,9 @@
 //! Client presentation copy only; protocol codes and account metadata stay unchanged.
 pub(crate) const STRINGS: &[(&str, &str)] = &[
+    (
+        "리셋권 {0}개 만료 · {1}\n{2}시간 {3}분 남음\n{4} 목표 사용률 {5}% · 현재 {6}%",
+        "Reset credits expiring: {0} · {1}\n{2}h {3}m left\n{4} target used {5}% · current {6}%",
+    ),
     ("일부 모델 한도", "Model limit"),
     ("모델 주간", "Model weekly"),
     ("{0} 주간", "{0} weekly"),

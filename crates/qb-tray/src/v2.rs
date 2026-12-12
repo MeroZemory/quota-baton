@@ -342,6 +342,7 @@ pub struct Section {
 }
 #[derive(Debug, Clone)]
 pub struct AccountRow {
+    pub(crate) projected_at: DateTime<Utc>,
     /// Compact bottom-group copy; raw facts and menu capabilities are retained.
     pub excluded_reason: Option<&'static str>,
     pub raw: Account,
@@ -922,15 +923,127 @@ impl WindowMetric {
     // The bar shows remaining quota, so equal consumption over the whole
     // window leaves the same fraction as the time remaining until reset.
     pub(crate) fn pace_remaining(&self, now: DateTime<Utc>) -> Option<f32> {
+        let span = self.span_ms()?;
+        let left = (self.reset? - now).num_milliseconds();
+        (left > 0 && left as u64 <= span).then(|| left as f32 / span as f32)
+    }
+
+    fn span_ms(&self) -> Option<u64> {
         self.remaining?;
         let minutes = if model_window(&self.raw.name) {
             10_080
         } else {
             window_minutes(&self.raw.name)?
         };
-        let span = minutes.checked_mul(60_000)?;
-        let left = (self.reset? - now).num_milliseconds();
-        (left > 0 && left as u64 <= span).then(|| left as f32 / span as f32)
+        minutes.checked_mul(60_000)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CreditPace {
+    pub fraction: f32,
+    pub tooltip: String,
+}
+
+impl AccountRow {
+    pub(crate) fn credit_paces(
+        &self,
+        window: &WindowMetric,
+        now: DateTime<Utc>,
+    ) -> Vec<CreditPace> {
+        use qb_proto::reset_credits::{
+            ResetCreditExpiry, ResetCreditState, ResetCreditStatus, ResetCreditType,
+        };
+        let (Some(inv), Some(reset), Some(span)) =
+            (&self.raw.reset_credits, window.reset, window.span_ms())
+        else {
+            return vec![];
+        };
+        if inv.state != ResetCreditState::Fresh
+            || window.pace_remaining(now).is_none()
+            || inv
+                .observed_at
+                .as_deref()
+                .and_then(timestamp)
+                .is_none_or(|at| at > now || now - at >= chrono::Duration::minutes(5))
+        {
+            return vec![];
+        }
+        let codex = self.raw.provider == "codex"
+            && inv.claude.is_none()
+            && window.account_scoped
+            && self.reset_credits.as_ref().is_some_and(|line| line.can_use);
+        let scope = match window.raw.name.as_str() {
+            "5h" | "primary" => "five_hour",
+            "7d" | "secondary" => "seven_day",
+            "7d_oi" => "seven_day_opus",
+            "7d_sonnet" => "seven_day_sonnet",
+            other => other,
+        };
+        let mut deadlines = BTreeMap::<DateTime<Utc>, u64>::new();
+        for grant in &inv.grants {
+            if grant.status != ResetCreditStatus::Available {
+                continue;
+            }
+            let ResetCreditExpiry::At { at } = &grant.expires_at else {
+                continue;
+            };
+            let Some(expiry) = timestamp(at).filter(|at| now < *at && *at < reset) else {
+                continue;
+            };
+            let count = match grant.reset_type {
+                ResetCreditType::CodexRateLimits if codex => 1,
+                ResetCreditType::ClaudeRateLimits if self.raw.provider == "claude" => {
+                    let Some(g) = inv
+                        .claude
+                        .as_ref()
+                        .filter(|c| c.eligible)
+                        .and_then(|c| c.grants.iter().find(|g| g.id == grant.id))
+                    else {
+                        continue;
+                    };
+                    if g.paused
+                        || g.resets_left == 0
+                        || !g.clears.iter().any(|s| s == scope)
+                        || g.starts_at
+                            .as_deref()
+                            .is_some_and(|s| timestamp(s).is_none_or(|t| t > now))
+                    {
+                        continue;
+                    }
+                    g.resets_left
+                }
+                _ => continue,
+            };
+            let n = deadlines.entry(expiry).or_default();
+            *n = n.saturating_add(count);
+        }
+        // Remaining quota at an even pace from this window's start to each deadline.
+        let elapsed = span - (reset - now).num_milliseconds() as u64;
+        deadlines
+            .into_iter()
+            .map(|(expiry, count)| {
+                let left = (expiry - now).num_milliseconds().max(1) as u64;
+                let fraction = left as f32 / (elapsed as f32 + left as f32);
+                let minutes = left.div_ceil(60_000);
+                let tooltip = crate::i18n::format(
+                    "리셋권 {0}개 만료 · {1}\n{2}시간 {3}분 남음\n{4} 목표 사용률 {5}% · 현재 {6}%",
+                    &[
+                        count.to_string(),
+                        expiry
+                            .with_timezone(&Local)
+                            .format("%m/%d %H:%M")
+                            .to_string(),
+                        (minutes / 60).to_string(),
+                        (minutes % 60).to_string(),
+                        window.label.clone(),
+                        format!("{:.1}", 100. * (1. - fraction)),
+                        window.used.unwrap_or_default().to_string(),
+                    ],
+                );
+                CreditPace { fraction, tooltip }
+            })
+            .collect()
     }
 }
 
@@ -1111,6 +1224,7 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
         forecast_tooltip.push_str(&placement_capacity_label(tokens, english));
     }
     AccountRow {
+        projected_at: now,
         excluded_reason: exclusion_reason(a),
         raw: a.clone(),
         plan_tooltip: plan
@@ -2522,6 +2636,32 @@ mod tests {
             assert_eq!(at("5h", now() + chrono::Duration::hours(2)), None);
             assert_eq!(at("5h", now() - chrono::Duration::hours(4)), None);
         }
+    }
+
+    #[test]
+    fn claude_credit_deadline_tracks_only_the_granted_window_even_before_limit() {
+        let mut a = base("claude-tip");
+        a["provider"] = json!("claude");
+        a["windows"] = json!([
+            window("5h", 30., "2026-10-18T14:05:00Z"),
+            window("7d", 50., "2026-10-21T12:05:00Z")
+        ]);
+        let at = "2026-10-18T13:05:00Z";
+        a["reset_credits"] = json!({"state":"fresh","observed_at":now().to_rfc3339(),"available_count":2,
+            "grants":[{"id":"test","status":"available","reset_type":"claude_rate_limits","expires_at":{"type":"at","at":at}}],
+            "claude":{"eligible":true,"exhausted":[],"grants":[{"id":"test","label":"Weekly","resets_left":2,
+                "ends_at":at,"clears":["seven_day"],"blocking":[],"paused":false,"usable_now":false,
+                "use_requires_limit":true,"gives_back_weekly":true,"percent_used":{}}]}});
+        let v = view(vec![a], 1);
+        let row = actual_row(&v, "claude-tip");
+        assert!(row.credit_paces(&row.windows[0], now()).is_empty());
+        let weekly = row.credit_paces(&row.windows[1], now());
+        assert_eq!(weekly.len(), 1);
+        assert_eq!(weekly[0].fraction, 1. / 97.);
+        assert!(
+            row.credit_paces(&row.windows[1], now() + chrono::Duration::hours(1))
+                .is_empty()
+        );
     }
 
     #[test]
