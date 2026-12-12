@@ -2415,6 +2415,11 @@ mod r261_login_native_metrics_tests {
                                 true,
                             ),
                             (
+                                Action::CopyGuide,
+                                crate::i18n::static_text("안내문 복사").into(),
+                                true,
+                            ),
+                            (
                                 Action::Open,
                                 crate::i18n::static_text("인증 페이지 열기").into(),
                                 true,

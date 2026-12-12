@@ -2371,7 +2371,10 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
             set_view(None);
             invalidate_model();
         }
-        LoginAction::Open | LoginAction::CopyLink | LoginAction::CopyCode => {
+        LoginAction::Open
+        | LoginAction::CopyLink
+        | LoginAction::CopyCode
+        | LoginAction::CopyGuide => {
             let (generation, method, value) = {
                 let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
                 let Some(value) = flow.value(action, elapsed()) else {
@@ -2380,7 +2383,7 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
                 (flow.generation, flow.method, value)
             };
             let Some(method) = method else { return };
-            if action != LoginAction::CopyCode
+            if !matches!(action, LoginAction::CopyCode | LoginAction::CopyGuide)
                 && !qb_tray::client::login::trusted_url("codex", method, &value)
             {
                 return;
@@ -2439,6 +2442,8 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
                             flow.browser_failed = !ok;
                         } else if action == LoginAction::CopyCode {
                             flow.copied = ok;
+                        } else if action == LoginAction::CopyGuide {
+                            flow.guide_copied = ok;
                         }
                     }
                 }
