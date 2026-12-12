@@ -2122,6 +2122,18 @@ fn r(left: f32, top: f32, right: f32, bottom: f32) -> Rect {
         bottom,
     }
 }
+/// White 2-DIP tick with a narrow contrast edge, kept inside the track ends.
+pub(crate) fn pace_marker(bar: Rect, fraction: f32) -> (Rect, Rect) {
+    let x = bar.left
+        + ((bar.right - bar.left) * fraction)
+            .round()
+            .clamp(2., bar.right - bar.left - 2.);
+    (
+        r(x - 2., bar.top - 3., x + 2., bar.bottom + 3.),
+        r(x - 1., bar.top - 2., x + 1., bar.bottom + 2.),
+    )
+}
+
 pub fn h(rect: Rect) -> f32 {
     (rect.bottom - rect.top).max(0.)
 }
@@ -2397,6 +2409,19 @@ mod tests {
     fn ready_view() -> v2::View {
         view(vec![account("a")], 1)
     }
+    #[test]
+    fn pace_marker_is_centered_and_stays_in_both_track_widths() {
+        for width in [64., 328.] {
+            let track = r(16., 24., 16. + width, 28.);
+            let (_, tick) = pace_marker(track, 0.5);
+            assert_eq!(tick.left, 16. + width / 2. - 1.);
+            assert_eq!(tick.right - tick.left, 2.);
+            assert_eq!(h(tick), 8.);
+            assert_eq!(pace_marker(track, 0.).0.left, track.left);
+            assert_eq!(pace_marker(track, 1.).0.right, track.right);
+        }
+    }
+
     #[test]
     fn r18_subscription_lines_expand_native_cards_with_measured_wrapping() {
         for state in ["active", "disabled", "relogin"] {

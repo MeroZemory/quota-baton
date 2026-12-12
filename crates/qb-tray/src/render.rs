@@ -682,6 +682,8 @@ pub fn color(p: Palette, c: Color) -> Rgb {
         Color::BarLow => p.bars[1],
         Color::BarCritical => p.bars[2],
         Color::BarPaused => p.bars[3],
+        Color::PaceEdge => crate::v2_colors::PACE_EDGE,
+        Color::PaceTick => crate::v2_colors::PACE_TICK,
         Color::PipOutline => Rgb::hex(0x9db8d6),
         Color::Verdict(tone) => p.tone(tone),
         Color::Series7d => Rgb::hex(if p.dark { 0xb5b5b5 } else { 0x50555b }),

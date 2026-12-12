@@ -918,6 +918,22 @@ fn metric(w: &Window, a: &Account, now: DateTime<Utc>) -> WindowMetric {
             && (scope == w.name || scope.strip_prefix("model:") == Some(w.name.as_str())),
     }
 }
+impl WindowMetric {
+    // The bar shows remaining quota, so equal consumption over the whole
+    // window leaves the same fraction as the time remaining until reset.
+    pub(crate) fn pace_remaining(&self, now: DateTime<Utc>) -> Option<f32> {
+        self.remaining?;
+        let minutes = if model_window(&self.raw.name) {
+            10_080
+        } else {
+            window_minutes(&self.raw.name)?
+        };
+        let span = minutes.checked_mul(60_000)?;
+        let left = (self.reset? - now).num_milliseconds();
+        (left > 0 && left as u64 <= span).then(|| left as f32 / span as f32)
+    }
+}
+
 fn window_minutes(name: &str) -> Option<u64> {
     match name {
         "5h" | "primary" => Some(300),
@@ -2478,6 +2494,36 @@ mod tests {
         assert_eq!(usage.lines[0].window.label, "30일");
         assert_eq!(usage.binding.as_ref().unwrap().raw.name, "43200m");
     }
+    #[test]
+    fn pace_uses_each_reset_and_duration_independently_of_consumption() {
+        for provider in ["codex", "claude"] {
+            let mut a = base("pace");
+            a["provider"] = json!(provider);
+            a["windows"] = json!([
+                window("5h", 65., "2026-10-18T14:05:00Z"),
+                window("7d", 20., "2026-10-21T12:05:00Z"),
+                window("43200m", 0., "2026-11-02T12:05:00Z"),
+                window("7d_sonnet", 100., "2026-10-20T12:05:00Z"),
+            ]);
+            let v = view(vec![a], 1);
+            let windows = &actual_row(&v, "pace").windows;
+            let at = |name: &str, time| {
+                windows
+                    .iter()
+                    .find(|w| w.raw.name == name)
+                    .unwrap()
+                    .pace_remaining(time)
+            };
+            assert_eq!(at("5h", now()), Some(0.4));
+            assert_eq!(at("5h", now() + chrono::Duration::hours(1)), Some(0.2));
+            assert_eq!(at("7d", now()), Some(3. / 7.));
+            assert_eq!(at("43200m", now()), Some(0.5));
+            assert_eq!(at("7d_sonnet", now()), Some(2. / 7.));
+            assert_eq!(at("5h", now() + chrono::Duration::hours(2)), None);
+            assert_eq!(at("5h", now() - chrono::Duration::hours(4)), None);
+        }
+    }
+
     #[test]
     fn unknown_meter_and_authoritative_missing_meter() {
         let mut a = base("a");

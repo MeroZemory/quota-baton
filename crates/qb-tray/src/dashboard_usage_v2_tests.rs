@@ -19,12 +19,14 @@ fn fixture() -> (m::DashboardView, m::UsageTile) {
             remaining: "64% 남음".into(),
             reset: "09:40 초기화".into(),
             remaining_pct: 64,
+            pace_remaining: None,
         },
         m::AccountUsageWindow {
             label: "주간".into(),
             remaining: "65% 남음".into(),
             reset: "10/27 15:33 초기화".into(),
             remaining_pct: 65,
+            pace_remaining: None,
         },
     ];
     t.series = [("5시간", 64.), ("주간", 65.)]

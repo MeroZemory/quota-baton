@@ -70,6 +70,8 @@ pub enum Color {
     BarLow,
     BarCritical,
     BarPaused,
+    PaceEdge,
+    PaceTick,
     PipOutline,
     Verdict(v2::Tone),
     Series7d,
@@ -2487,7 +2489,8 @@ fn chip(b: &mut Builder<'_>, text: &str, tone: v2::Tone, r: Rect, radius: f32) {
     b.fill(r, Color::ChipBg(tone), radius);
     b.center_text(r, text, 12., true, Color::ChipFg(tone), false);
 }
-fn usage_bar(b: &mut Builder<'_>, r: Rect, remaining: u8, paused: bool) {
+fn usage_bar(b: &mut Builder<'_>, r: Rect, window: &m::AccountUsageWindow, paused: bool) {
+    let remaining = window.remaining_pct;
     b.fill(r, Color::Track, 2.);
     if remaining == 0 && !paused {
         b.line(
@@ -2512,6 +2515,11 @@ fn usage_bar(b: &mut Builder<'_>, r: Rect, remaining: u8, paused: bool) {
             },
             2.,
         );
+    }
+    if let Some(fraction) = window.pace_remaining {
+        let (edge, tick) = crate::v2_geometry::pace_marker(r, fraction);
+        b.fill(edge, Color::PaceEdge, 0.);
+        b.fill(tick, Color::PaceTick, 0.);
     }
 }
 fn group_header(b: &mut Builder<'_>, g: &m::AccountGroup, r: Rect, sticky: bool) {
@@ -2730,12 +2738,7 @@ fn group_header(b: &mut Builder<'_>, g: &m::AccountGroup, r: Rect, sticky: bool)
                 Color::Text,
                 false,
             );
-            usage_bar(
-                b,
-                rect(x + 106., y + 6., 64., 4.),
-                window.remaining_pct,
-                g.paused,
-            );
+            usage_bar(b, rect(x + 106., y + 6., 64., 4.), window, g.paused);
             b.text(
                 rect(x + 178., y, 118., 16.),
                 window.reset.clone(),

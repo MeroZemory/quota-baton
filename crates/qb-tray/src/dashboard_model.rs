@@ -594,6 +594,7 @@ pub struct AccountUsageWindow {
     pub remaining: String,
     pub reset: String,
     pub remaining_pct: u8,
+    pub pace_remaining: Option<f32>,
 }
 #[derive(Clone, Debug)]
 pub struct EventRow {
@@ -902,6 +903,7 @@ fn account_windows(a: &v2::AccountRow, clock: &Clock) -> Vec<AccountUsageWindow>
                     w.reset_text.clone().unwrap_or_default()
                 },
                 remaining_pct: pct,
+                pace_remaining: w.pace_remaining(clock.utc()),
             })
         })
         .collect()

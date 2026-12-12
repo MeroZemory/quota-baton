@@ -1879,6 +1879,7 @@ fn r27_reset_cta_requires_actual_exhaustion_and_actionable_nonzero_or_unknown_co
                             remaining: format!("{remaining_pct}%"),
                             reset: "synthetic reset".into(),
                             remaining_pct,
+                            pace_remaining: None,
                         })
                         .into_iter()
                         .collect::<Vec<_>>();
@@ -1985,12 +1986,14 @@ fn r27_reset_card_height_and_node_reservation_follow_only_visible_reset_geometry
                 remaining: "50%".into(),
                 reset: "later".into(),
                 remaining_pct: 50,
+                pace_remaining: None,
             },
             m::AccountUsageWindow {
                 label: "secondary".into(),
                 remaining: "50%".into(),
                 reset: "later".into(),
                 remaining_pct: 50,
+                pace_remaining: None,
             },
         ];
         tile.windows = group.windows.clone();

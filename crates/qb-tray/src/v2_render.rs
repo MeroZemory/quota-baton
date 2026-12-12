@@ -1099,6 +1099,11 @@ impl Renderer {
                         };
                         self.fill(target, fill, color, alpha, 2.)?;
                     }
+                    if let Some(fraction) = line.window.pace_remaining(o.now.into()) {
+                        let (edge, tick) = g::pace_marker(boxes.bar, fraction);
+                        self.fill(target, edge, crate::v2_colors::PACE_EDGE, alpha, 0.)?;
+                        self.fill(target, tick, crate::v2_colors::PACE_TICK, alpha, 0.)?;
+                    }
                 }
             }
         }

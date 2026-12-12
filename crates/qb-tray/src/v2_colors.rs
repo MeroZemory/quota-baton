@@ -3,6 +3,8 @@ use super::v2::Tone;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
+pub(crate) const PACE_EDGE: Rgb = Rgb::hex(0x3d4148);
+pub(crate) const PACE_TICK: Rgb = Rgb::hex(0xffffff);
 impl Rgb {
     pub const fn hex(rgb: u32) -> Self {
         Self((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
