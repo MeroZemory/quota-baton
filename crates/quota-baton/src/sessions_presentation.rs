@@ -23,6 +23,9 @@ pub(crate) struct Preview<'a> {
     /// Raw goal states are localized; unrecognized values use a fixed label.
     pub(crate) goal_before: Option<&'a str>,
     pub(crate) goal_after: Option<&'a str>,
+    /// The chain has ancestor threads (a fork reading another conversation's
+    /// records), which a move would have to take away: only share is possible.
+    pub(crate) share_only: bool,
     pub(crate) verbose: Option<Verbose<'a>>,
 }
 
@@ -64,8 +67,13 @@ pub(crate) fn format_body(language: Language, preview: &Preview<'_>) -> String {
             let _ = writeln!(out, "  어디서   {source}    기본 Codex 홈");
             let _ = writeln!(out, "  어디로   {target}    codex-qb 홈");
             let _ = writeln!(out, "  목표     {goal}\n");
-            out.push_str("  move    원본 홈에서 빼고 qb로 옮깁니다. 이후 원본 홈에서는 열 수 없습니다.  (추천)\n");
-            out.push_str("  share   원본 홈에도 남겨 둡니다. 두 곳에서 동시에 열지 마세요.\n");
+            if preview.share_only {
+                out.push_str("  이 대화는 다른 대화에서 분기해 그 대화의 기록을 함께 씁니다.\n  원래 대화를 원본 홈에 남겨야 하므로 share로만 가져올 수 있습니다.\n");
+                out.push_str("  share   원본 홈에도 남겨 둡니다. 두 곳에서 동시에 열지 마세요.\n");
+            } else {
+                out.push_str("  move    원본 홈에서 빼고 qb로 옮깁니다. 이후 원본 홈에서는 열 수 없습니다.  (추천)\n");
+                out.push_str("  share   원본 홈에도 남겨 둡니다. 두 곳에서 동시에 열지 마세요.\n");
+            }
         }
         Language::En => {
             let _ = writeln!(out, "Bring conversation {id} into qb · history {size}");
@@ -73,8 +81,13 @@ pub(crate) fn format_body(language: Language, preview: &Preview<'_>) -> String {
             let _ = writeln!(out, "  From    {source}    default Codex home");
             let _ = writeln!(out, "  To      {target}    codex-qb home");
             let _ = writeln!(out, "  Goal    {goal}\n");
-            out.push_str("  move    Move into qb and remove from the source home. It can no longer be opened there.  (recommended)\n");
-            out.push_str("  share   Keep it in the source home too. Do not open it in both places at once.\n");
+            if preview.share_only {
+                out.push_str("  This conversation was forked from another one and reads its records.\n  The original must stay in the source home, so it can only be shared.\n");
+                out.push_str("  share   Keep it in the source home too. Do not open it in both places at once.\n");
+            } else {
+                out.push_str("  move    Move into qb and remove from the source home. It can no longer be opened there.  (recommended)\n");
+                out.push_str("  share   Keep it in the source home too. Do not open it in both places at once.\n");
+            }
         }
     }
     if let Some(verbose) = &preview.verbose {
@@ -238,6 +251,7 @@ mod tests {
             profile_home: r"C:\Users\Sample",
             goal_before: Some("blocked"),
             goal_after: Some("blocked"),
+            share_only: false,
             verbose: None,
         }
     }
@@ -269,6 +283,31 @@ move 또는 share를 입력하세요 (취소: Enter) > "#;
   Return later: quota-baton sessions return 01234567-89ab-cdef-0123-456789abcdef
 
 Enter move or share (cancel: Enter) > "#;
+
+    #[test]
+    fn share_only_preview_drops_move_and_explains_the_fork() {
+        for language in [Language::Ko, Language::En] {
+            let body = format_body(
+                language,
+                &Preview {
+                    share_only: true,
+                    ..preview()
+                },
+            );
+            assert!(!body.contains("  move "), "{body}");
+            assert!(body.contains("  share "));
+        }
+        assert!(
+            format_body(
+                Language::Ko,
+                &Preview {
+                    share_only: true,
+                    ..preview()
+                }
+            )
+            .contains("share로만 가져올 수 있습니다")
+        );
+    }
 
     #[test]
     fn golden_ko_plain_metadata() {

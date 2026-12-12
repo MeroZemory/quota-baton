@@ -64,7 +64,12 @@ fn ask_with_io(
     }
 
     let english = crate::sessions_progress::english();
-    let prompt = if default == Mode::Resolve && english {
+    let share_only = default == Mode::Share && !allow_share;
+    let prompt = if share_only && english {
+        "Waiting for input. Enter share to keep it in the source home too and bring it into qb. (Enter alone cancels)\nChoice > "
+    } else if share_only {
+        "입력을 기다립니다. 원본 홈에도 남겨 두고 qb로 가져오려면 share를 입력한 뒤 Enter를 누르세요. (Enter만 누르면 취소)\n선택 > "
+    } else if default == Mode::Resolve && english {
         "Waiting for input. Enter resolve to recover this conversation's owner. (Enter alone cancels)\nChoice > "
     } else if default == Mode::Resolve {
         "입력을 기다립니다. 소유 위치를 복구하려면 resolve를 정확히 입력한 뒤 Enter를 누르세요. (Enter만 누르면 취소)\n선택 > "
@@ -95,7 +100,11 @@ fn ask_with_io(
                 .then_some(Mode::Resolve)
                 .ok_or_else(|| anyhow!(CANCELLED));
         }
-        if let Some(mode) = parse_mode(&input, allow_share) {
+        if share_only {
+            if parse_mode(&input, true) == Some(Mode::Share) {
+                return Ok(Mode::Share);
+            }
+        } else if let Some(mode) = parse_mode(&input, allow_share) {
             return Ok(mode);
         }
         if input.is_empty() || matches!(input.as_str(), "\n" | "\r\n") || attempt == 1 {
@@ -198,6 +207,29 @@ mod tests {
         io::{BufRead, Cursor},
         rc::Rc,
     };
+
+    #[test]
+    fn share_only_prompt_accepts_share_and_refuses_move() {
+        let run = |input: &str| {
+            let mut reader = Cursor::new(input.as_bytes().to_vec());
+            let mut output = Vec::new();
+            let result = ask_with_io(
+                false,
+                Mode::Share,
+                false,
+                "manual",
+                (true, true),
+                |line| reader.read_line(line),
+                &mut output,
+            );
+            (result, String::from_utf8(output).unwrap())
+        };
+        let (result, output) = run("share\n");
+        assert_eq!(result.unwrap(), Mode::Share);
+        assert!(output.contains("share") && !output.contains("move"));
+        assert!(run("move\nmove\n").0.is_err());
+        assert!(run("\n").0.is_err());
+    }
 
     fn with_text(input: &str, allow_share: bool) -> (Result<Mode>, String) {
         let mut reader = Cursor::new(input.as_bytes());
