@@ -23,10 +23,19 @@ pub(crate) struct Preview<'a> {
     /// Raw goal states are localized; unrecognized values use a fixed label.
     pub(crate) goal_before: Option<&'a str>,
     pub(crate) goal_after: Option<&'a str>,
-    /// The chain has ancestor threads (a fork reading another conversation's
-    /// records), which a move would have to take away: only share is possible.
-    pub(crate) share_only: bool,
+    /// Why a move is impossible and only share is offered, if it is.
+    pub(crate) share_only: Option<ShareOnly>,
     pub(crate) verbose: Option<Verbose<'a>>,
+}
+
+/// A move would take records away from conversations that stay in the source
+/// home, so only share is possible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShareOnly {
+    /// This conversation is a fork reading its ancestor's records.
+    Forked,
+    /// Other conversations were forked from this one and read its records.
+    HasForks,
 }
 
 pub(crate) struct Verbose<'a> {
@@ -67,8 +76,11 @@ pub(crate) fn format_body(language: Language, preview: &Preview<'_>) -> String {
             let _ = writeln!(out, "  어디서   {source}    기본 Codex 홈");
             let _ = writeln!(out, "  어디로   {target}    codex-qb 홈");
             let _ = writeln!(out, "  목표     {goal}\n");
-            if preview.share_only {
-                out.push_str("  이 대화는 다른 대화에서 분기해 그 대화의 기록을 함께 씁니다.\n  원래 대화를 원본 홈에 남겨야 하므로 share로만 가져올 수 있습니다.\n");
+            if let Some(reason) = preview.share_only {
+                out.push_str(match reason {
+                    ShareOnly::Forked => "  이 대화는 다른 대화에서 분기해 그 대화의 기록을 함께 씁니다.\n  원래 대화를 원본 홈에 남겨야 하므로 share로만 가져올 수 있습니다.\n",
+                    ShareOnly::HasForks => "  이 대화에서 분기한 대화가 원본 홈에서 이 기록을 함께 씁니다.\n  이 대화를 원본 홈에 남겨야 하므로 share로만 가져올 수 있습니다.\n",
+                });
                 out.push_str("  share   원본 홈에도 남겨 둡니다. 두 곳에서 동시에 열지 마세요.\n");
             } else {
                 out.push_str("  move    원본 홈에서 빼고 qb로 옮깁니다. 이후 원본 홈에서는 열 수 없습니다.  (추천)\n");
@@ -81,8 +93,11 @@ pub(crate) fn format_body(language: Language, preview: &Preview<'_>) -> String {
             let _ = writeln!(out, "  From    {source}    default Codex home");
             let _ = writeln!(out, "  To      {target}    codex-qb home");
             let _ = writeln!(out, "  Goal    {goal}\n");
-            if preview.share_only {
-                out.push_str("  This conversation was forked from another one and reads its records.\n  The original must stay in the source home, so it can only be shared.\n");
+            if let Some(reason) = preview.share_only {
+                out.push_str(match reason {
+                    ShareOnly::Forked => "  This conversation was forked from another one and reads its records.\n  The original must stay in the source home, so it can only be shared.\n",
+                    ShareOnly::HasForks => "  Conversations forked from this one read its records in the source home.\n  It must stay there, so it can only be shared.\n",
+                });
                 out.push_str("  share   Keep it in the source home too. Do not open it in both places at once.\n");
             } else {
                 out.push_str("  move    Move into qb and remove from the source home. It can no longer be opened there.  (recommended)\n");
@@ -251,7 +266,7 @@ mod tests {
             profile_home: r"C:\Users\Sample",
             goal_before: Some("blocked"),
             goal_after: Some("blocked"),
-            share_only: false,
+            share_only: None,
             verbose: None,
         }
     }
@@ -290,7 +305,7 @@ Enter move or share (cancel: Enter) > "#;
             let body = format_body(
                 language,
                 &Preview {
-                    share_only: true,
+                    share_only: Some(ShareOnly::Forked),
                     ..preview()
                 },
             );
@@ -301,12 +316,33 @@ Enter move or share (cancel: Enter) > "#;
             format_body(
                 Language::Ko,
                 &Preview {
-                    share_only: true,
+                    share_only: Some(ShareOnly::Forked),
                     ..preview()
                 }
             )
             .contains("share로만 가져올 수 있습니다")
         );
+    }
+
+    #[test]
+    fn share_only_preview_for_a_conversation_with_forks_explains_why() {
+        let body = format_body(
+            Language::Ko,
+            &Preview {
+                share_only: Some(ShareOnly::HasForks),
+                ..preview()
+            },
+        );
+        assert!(!body.contains("  move "), "{body}");
+        assert!(body.contains("이 대화에서 분기한 대화가"));
+        let body = format_body(
+            Language::En,
+            &Preview {
+                share_only: Some(ShareOnly::HasForks),
+                ..preview()
+            },
+        );
+        assert!(body.contains("forked from this one") && !body.contains("  move "));
     }
 
     #[test]

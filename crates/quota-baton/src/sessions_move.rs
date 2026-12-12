@@ -897,6 +897,7 @@ pub(super) fn import(
             &super::migration_files(catalog, id)?,
             &store.target,
             &m.database,
+            false,
         )?;
     }
     if o.apply {

@@ -2403,6 +2403,14 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
                     }
                     if action == LoginAction::Open {
                         let copied = code.as_deref().map(copy_to_clipboard);
+                        // Copying waits on a child process: a cancel or a new
+                        // login meanwhile must not open the old page.
+                        {
+                            let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
+                            if flow.generation != generation || !flow.interactive(elapsed()) {
+                                return None;
+                            }
+                        }
                         return Some((open_login_browser(&value).is_ok(), copied));
                     }
                     Some((copy_to_clipboard(&value), None))
@@ -2417,15 +2425,20 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
                         && let Some(ok) = work
                     {
                         let (ok, code_copied) = ok;
-                        if let Some(copied) = code_copied {
-                            flow.copied = copied;
-                        }
+                        // The clipboard holds only the last copy: show that one.
+                        let mut copied_now = |code: bool| {
+                            flow.copied = code;
+                            flow.guide_copied = !code;
+                        };
                         if action == LoginAction::Open {
+                            if code_copied == Some(true) {
+                                copied_now(true);
+                            }
                             flow.browser_failed = !ok;
-                        } else if action == LoginAction::CopyCode {
-                            flow.copied = ok;
-                        } else if action == LoginAction::CopyGuide {
-                            flow.guide_copied = ok;
+                        } else if action == LoginAction::CopyCode && ok {
+                            copied_now(true);
+                        } else if action == LoginAction::CopyGuide && ok {
+                            copied_now(false);
                         }
                     }
                 }

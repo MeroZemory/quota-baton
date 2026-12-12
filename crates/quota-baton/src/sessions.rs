@@ -885,6 +885,7 @@ fn preview(
     files: &[discovery::Rollout],
     target: &Path,
     database: &db::DbPlan,
+    has_forks: bool,
 ) -> Result<()> {
     use crate::sessions_presentation::{
         self as presentation, FileLink, Language, Preview, Verbose,
@@ -955,7 +956,13 @@ fn preview(
             profile_home: &profile,
             goal_before: before,
             goal_after: after.as_deref(),
-            share_only: !ancestors.is_empty(),
+            share_only: if !ancestors.is_empty() {
+                Some(presentation::ShareOnly::Forked)
+            } else if has_forks {
+                Some(presentation::ShareOnly::HasForks)
+            } else {
+                None
+            },
             verbose: crate::sessions_progress::verbose().then_some(Verbose {
                 files: &links,
                 ancestors: &ancestors,
@@ -1498,7 +1505,13 @@ fn import_one_using(
         }
     }
     if announce {
-        preview(id, &files, &store.target, &database)?;
+        preview(
+            id,
+            &files,
+            &store.target,
+            &database,
+            !catalog.descendants(id).is_empty(),
+        )?;
     }
     if !apply {
         return Ok(true);
@@ -1577,6 +1590,14 @@ fn import_one_using(
                 .transpose()?;
             guard::safe_path(&store.target, &link.target)?;
             linker(&link.source,&link.target).map_err(|_|anyhow::anyhow!("하드링크를 만들 수 없습니다. 같은 드라이브의 홈을 사용하세요. 기록은 복사하지 않았습니다"))?;
+            // The link is made by path: if the source name was swapped after its
+            // identity was recorded, drop the new link before any record changes.
+            if guard::identity(&link.target)? != link.identity {
+                let _ = fs::remove_file(&link.target);
+                bail!(
+                    "연결하는 동안 원본 기록 파일이 바뀌었습니다. sessions unimport 후 다시 시도하세요"
+                );
+            }
         }
     }
     checkpoint(store, id, "linked")?;
@@ -1762,6 +1783,10 @@ fn unimport(store: &Store, id: &str, apply: bool, force: bool) -> Result<()> {
                     .transpose()?;
                 guard::safe_path(&entry.source_home, &link.source)?;
                 fs::hard_link(&link.target, &link.source)?;
+                if guard::identity(&link.source)? != link.identity {
+                    let _ = fs::remove_file(&link.source);
+                    bail!("복구하는 동안 이동한 기록 파일이 바뀌었습니다");
+                }
             }
             for other in journal.imports.values_mut() {
                 for alias in &mut other.files {
@@ -2142,7 +2167,10 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
     discovery::wait_until_quiet(&first, std::time::Duration::from_secs(1))?;
     // A fork reads its ancestor's records, which must stay in the source home:
     // a move refuses such a chain, so offer share only instead of failing.
-    let share_only = first.iter().any(|file| file.thread != id);
+    // A conversation others were forked from must also stay: their records
+    // read its file, so a move refuses it too.
+    let share_only =
+        first.iter().any(|file| file.thread != id) || !matches[0].descendants(id).is_empty();
     import_one(
         &store,
         &matches[0],
@@ -2160,6 +2188,24 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
         "quota-baton sessions import --from \"{}\" {id} --apply",
         matches[0].home.display()
     );
+    // The plan shown above must be the plan applied: refuse if the chain changed
+    // while waiting for input (for example a parent's active path).
+    let shown: Vec<_> = first
+        .iter()
+        .map(|f| (f.thread.clone(), f.physical.clone(), f.path.clone()))
+        .collect();
+    let recheck = |matches: &[discovery::Catalog]| -> Result<()> {
+        let now: Vec<_> = discovery::catalog(&matches[0].home)?
+            .chain(id)?
+            .iter()
+            .map(|f| (f.thread.clone(), f.physical.clone(), f.path.clone()))
+            .collect();
+        ensure!(
+            now == shown,
+            "미리보기 뒤 대화 기록 구성이 바뀌었습니다. 다시 실행해 새 미리보기를 확인하세요"
+        );
+        Ok(())
+    };
     let mode = if share_only {
         sessions_confirm::ask(
             false,
@@ -2170,6 +2216,7 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
     } else {
         sessions_confirm::ask(false, Mode::Move, true, &manual)?
     };
+    recheck(&matches)?;
     let keep_source = matches!(mode, Mode::Share);
     if keep_source {
         crate::print_stdout(format_args!(

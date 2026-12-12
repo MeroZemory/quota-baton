@@ -401,7 +401,7 @@ impl Flow {
                 if let Some(device) = device {
                     card.code = Some(device.user_code.clone());
                     card.body.push_str(&format!("\n{}\n{}", device.verification_url, crate::i18n::format("남은 시간 {0}초", &[self.deadline.unwrap_or(now).saturating_sub(now).as_secs().to_string()])));
-                    if self.copied { card.body.push_str(&format!("\n{}", t("코드를 복사했습니다. 열린 페이지에 붙여 넣으세요."))); }
+                    if self.copied && !self.browser_failed { card.body.push_str(&format!("\n{}", t("코드를 복사했습니다. 열린 페이지에 붙여 넣으세요."))); }
                     card.actions.push((Action::CopyGuide, t(if self.guide_copied { "안내문 복사됨" } else { "안내문 복사" }).into(), true));
                 }
                 if self.status_uncertain { card.body.push_str(&format!("\n{}", t("연결을 확인하며 기존 로그인 상태를 다시 확인하고 있습니다. 새 요청은 만들지 않습니다."))); }

@@ -816,6 +816,13 @@ fn wait_quiet_for(items: &[Rollout], quiet: Duration, poll: Duration) -> Result<
     let Some(seen) = newest_write(items)? else {
         return Ok(());
     };
+    // A future write time is not "recent use" we can wait out.
+    let age = SystemTime::now().duration_since(seen).map_err(|_| {
+        anyhow::anyhow!("최근에 사용한 대화입니다. 먼저 대화를 종료하고 120초 후 다시 시도하세요")
+    })?;
+    // Bound the wait with the monotonic clock so a wall-clock change cannot
+    // stretch or shorten it; the wall-clock condition must still hold at the end.
+    let deadline = std::time::Instant::now() + quiet.saturating_sub(age) + poll;
     let mut announced = false;
     loop {
         ensure!(
@@ -825,6 +832,10 @@ fn wait_quiet_for(items: &[Rollout], quiet: Duration, poll: Duration) -> Result<
         if SystemTime::now().duration_since(seen).unwrap_or_default() >= quiet {
             return Ok(());
         }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "최근에 사용한 대화입니다. 먼저 대화를 종료하고 120초 후 다시 시도하세요"
+        );
         if !announced {
             crate::sessions_progress::phase(crate::sessions_progress::Phase::Settling, None)?;
             announced = true;
