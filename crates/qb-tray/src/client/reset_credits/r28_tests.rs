@@ -282,7 +282,7 @@ fn localized_names_expiry_effect_count_and_reasons_never_show_identifiers_or_ali
             let title = claude_preview_title(&p).unwrap();
             assert_eq!(
                 title,
-                qb_tray::i18n::format("{0} 리셋권 1개 사용", &["Fable".into()])
+                qb_tray::i18n::format("{0} 리셋권 상세 정보", &["Fable".into()])
             );
             let confirmation = g::Scene::build(
                 &view(Some(&i), "active", "ready", "pro"),
@@ -299,6 +299,7 @@ fn localized_names_expiry_effect_count_and_reasons_never_show_identifiers_or_ali
             );
             assert_eq!(confirmation.dialog.unwrap().title_text, Some(title));
             let body = preview_body_at(&p, &clock);
+            assert!(body.contains(&text("이 화면에서는 리셋권이 차감되지 않습니다.")));
             let line = inventory_line_at("claude", Some(&i), &clock);
             assert!(line.text.contains("Full") && line.text.contains("Fable"));
             assert!(line.text.contains("11/30 19:00"));
@@ -553,7 +554,9 @@ fn codex_wire_bytes_and_confirmation_copy_remain_unchanged() {
         p.effect = "eligible_codex_limits".into();
         assert!(claude_preview_title(&p).is_none());
         let body = preview_body(&p);
-        assert!(body.contains(&text("이 계정의 Codex 사용 한도가 초기화됩니다.")));
+        assert!(body.contains(&text(
+            "사용을 확정하면 이 계정의 Codex 사용 한도가 초기화됩니다."
+        )));
         assert!(!body.contains("Claude") && !body.contains("Fable"));
         let mut c = Consent::default();
         let generation = c.begin("cl-secret", false).unwrap();
@@ -795,7 +798,7 @@ fn r28_copy_polish_full_result_requires_selected_type_not_window_shape() {
 }
 
 #[test]
-fn r28_copy_polish_confirmation_keeps_identity_one_effect_remaining_and_expiry_only() {
+fn r28_preview_keeps_identity_one_effect_remaining_expiry_and_read_only_notice() {
     for language in [UiLanguage::Ko, UiLanguage::En] {
         with_language(language, || {
             for label in ["Full", "Fable"] {
@@ -805,9 +808,10 @@ fn r28_copy_polish_confirmation_keeps_identity_one_effect_remaining_and_expiry_o
                 let body = preview_body_at(&p, &clock);
                 assert_eq!(
                     body.lines().count(),
-                    5,
-                    "identity, email, effect, remaining, expiry; plan is attached by host"
+                    6,
+                    "identity, email, effect, remaining, expiry and read-only notice"
                 );
+                assert!(body.ends_with(&text("이 화면에서는 리셋권이 차감되지 않습니다.")));
                 assert!(body.starts_with("Chosen account\nsample@example.invalid\n"));
                 assert!(!body.contains(&claude_preview_title(&p).unwrap()));
                 assert!(!body.contains(&text("초기화:")) && !body.contains("Clears:"));

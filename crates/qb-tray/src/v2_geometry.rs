@@ -657,7 +657,7 @@ impl Scene {
                 d.body_offset = p
                     .popup_offset
                     .clamp(0., (d.body_height - h(d.body)).max(0.));
-                d.buttons[0].label = crate::i18n::static_text("1개 사용").into();
+                d.buttons[0].label = crate::i18n::static_text("사용 확인…").into();
                 d.buttons[0].target = Target::ConfirmResetCredit(id.clone());
                 d.buttons[0].enabled = *ready && p.core_ok && !p.pending_ids.contains(id);
                 scene.targets = vec![HitBox {
@@ -1372,10 +1372,8 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                 .as_ref()
                 .and_then(|i| i.available_count)
                 .map_or_else(
-                    || crate::i18n::static_text("리셋권으로 지금 초기화").into(),
-                    |n| {
-                        crate::i18n::format("리셋권으로 지금 초기화 ({0}개 남음)", &[n.to_string()])
-                    },
+                    || crate::i18n::static_text("리셋권 확인").into(),
+                    |n| crate::i18n::format("리셋권 확인 ({0}개)", &[n.to_string()]),
                 );
             next += 6.;
             reset_credit_action = Some(button(
@@ -1517,8 +1515,8 @@ fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
             .as_ref()
             .and_then(|i| i.available_count)
             .map_or_else(
-                || crate::i18n::static_text("리셋권 사용…").into(),
-                |n| crate::i18n::format("리셋권 사용… ({0}개)", &[n.to_string()]),
+                || crate::i18n::static_text("리셋권 확인").into(),
+                |n| crate::i18n::format("리셋권 확인 ({0}개)", &[n.to_string()]),
             );
         let reason = reason
             .or_else(|| zero.then(|| crate::i18n::static_text("사용 가능한 리셋권이 없습니다.")));

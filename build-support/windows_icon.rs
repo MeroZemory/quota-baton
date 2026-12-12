@@ -21,11 +21,13 @@ pub fn embed(binary: &str) {
     );
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     fs::write(out.join("quota-baton.ico"), ico()).expect("write executable ICO");
-    fs::write(
-        out.join("quota-baton.rc"),
-        "LANGUAGE 0, 0\n1 ICON \"quota-baton.ico\"\n",
-    )
-    .expect("write executable RC");
+    let mut resources = String::from("LANGUAGE 0, 0\n1 ICON \"quota-baton.ico\"\n");
+    if binary == "quota-baton-tray" {
+        let dialog = "src/windows_tray/reset_confirm.rc";
+        println!("cargo:rerun-if-changed={dialog}");
+        resources.push_str(&fs::read_to_string(dialog).expect("read reset confirmation dialog"));
+    }
+    fs::write(out.join("quota-baton.rc"), resources).expect("write executable RC");
 
     let explicit = env::var_os("RC");
     let compilers = explicit

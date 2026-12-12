@@ -1,5 +1,7 @@
 #[path = "windows_tray/dpi.rs"]
 mod dpi;
+#[path = "windows_tray/reset_confirm.rs"]
+mod reset_confirm;
 
 #[cfg(feature = "testkit")]
 #[path = "flyout_perf.rs"]
@@ -1807,16 +1809,52 @@ fn dispatch_reset_credit_grant(hwnd: HWND, id: String, refresh: bool, grant_id: 
     }
 }
 fn confirm_reset_credit(hwnd: HWND, id: String) {
-    if view_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_deref()
-        != Some(format!("reset-credits:{id}").as_str())
+    let expected_view = format!("reset-credits:{id}");
+    let owner = {
+        let view = view_state().lock().unwrap_or_else(|e| e.into_inner());
+        if view.as_deref() != Some(expected_view.as_str()) {
+            return;
+        }
+        view.owner()
+    };
+    let (generation, preview) = {
+        let state = session().lock().unwrap_or_else(|e| e.into_inner());
+        let consent = &state.reset_credits;
+        let Some(preview) = consent.preview.as_ref().filter(|p| p.account == id) else {
+            return;
+        };
+        (consent.operation(), preview.clone())
+    };
+    // The native modal pumps messages. Never keep a UI lock across it, and
+    // never let an answer authorize a replaced preview (even for the same ID).
+    let answer = reset_confirm::ask(hwnd, &preview);
+    if matches!(answer, reset_confirm::Answer::Cancel) {
+        return;
+    }
+    {
+        let view = view_state().lock().unwrap_or_else(|e| e.into_inner());
+        if view.owner() != owner || view.as_deref() != Some(expected_view.as_str()) {
+            return;
+        }
+    }
+    let online = model().lock().unwrap_or_else(|e| e.into_inner()).2;
+    if !online
+        || row_view(&projected(), &id)
+            .is_none_or(|row| v2::reset_credit_account_refusal(&row.raw).is_some())
     {
         return;
     }
     let (request, operation) = {
         let mut state = session().lock().unwrap_or_else(|e| e.into_inner());
+        let consent = &mut state.reset_credits;
+        if consent.operation() != generation || consent.preview.as_ref() != Some(&preview) {
+            return;
+        }
+        if !matches!(answer, reset_confirm::Answer::Use) {
+            drop(state);
+            dispatch_reset_credit(hwnd, id, true);
+            return;
+        }
         let request = state.reset_credits.confirm(&id, chrono::Utc::now());
         (request, state.reset_credits.operation())
     };
@@ -3598,7 +3636,7 @@ fn element_name(frame: &PaintedFrame, target: &HitTarget) -> String {
             })
             .map(|b| b.label.clone())
             .unwrap_or_default(),
-        HitTarget::ConfirmResetCredit(_) => i18n::text("1개 사용").into_owned(),
+        HitTarget::ConfirmResetCredit(_) => i18n::text("사용 확인…").into_owned(),
         HitTarget::SelectResetCredit { .. } => frame
             .scene
             .popup

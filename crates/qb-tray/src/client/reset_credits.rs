@@ -123,7 +123,7 @@ fn inventory_line_at<Tz: TimeZone>(
         tooltip: format!(
             "{}\n{}",
             text("리셋권 확인 전"),
-            text("리셋권 사용을 열어 확인해 주세요.")
+            text("계정 메뉴에서 ‘리셋권 확인’을 선택하세요.")
         ),
         can_use: false,
     };
@@ -163,7 +163,7 @@ fn inventory_line_at<Tz: TimeZone>(
         .refusal
         .or_else(|| choice.as_ref().err().copied())
         .map(refusal_text)
-        .unwrap_or_else(|| text("만료가 가장 빠른 리셋권 1개를 사용합니다."));
+        .unwrap_or_else(|| text("사용을 확정하면 만료가 가장 빠른 리셋권부터 차감됩니다."));
     line.tooltip = format!(
         "{}\n{}\n{}",
         line.text,
@@ -184,7 +184,7 @@ pub fn refusal_text(r: qb_proto::reset_credits::ResetCreditRefusal) -> String {
     text(match r {
         Unknown => "리셋권을 새로고침해 주세요.",
         Unsupported => "리셋권 · 지원 안 함",
-        Stale => "리셋권 정보가 변경되었거나 만료되었습니다. 새 미리보기를 열어 주세요.",
+        Stale => "리셋권 정보가 변경되었거나 만료되었습니다. ‘리셋권 확인’을 다시 열어 주세요.",
         NoCredits => "사용 가능한 리셋권이 없습니다.",
         Incomplete => "리셋권 상세 정보가 불완전하여 가장 빠른 만료를 확인할 수 없습니다.",
         UnknownEligibility => "리셋권 사용 자격을 확인하지 못했습니다.",
@@ -397,7 +397,7 @@ pub fn claude_preview_title(p: &ResetCreditPreview) -> Option<String> {
         .iter()
         .find(|g| g.id == p.grant.id)?;
     Some(qb_tray::i18n::format(
-        "{0} 리셋권 1개 사용",
+        "{0} 리셋권 상세 정보",
         &[claude_label(g)],
     ))
 }
@@ -510,9 +510,9 @@ fn claude_preview_body<Tz: TimeZone>(p: &ResetCreditPreview, now: &DateTime<Tz>)
     let full = g.grant_type.as_deref() == Some("full");
     lines.push(qb_tray::i18n::format(
         if full {
-            "이 계정의 {0}가 초기화됩니다."
+            "사용을 확정하면 이 계정의 {0}가 초기화됩니다."
         } else {
-            "이 계정의 {0} 사용 한도가 초기화됩니다."
+            "사용을 확정하면 이 계정의 {0} 사용 한도가 초기화됩니다."
         },
         &[claude_effect_summary(&g.clears, full)],
     ));
@@ -524,6 +524,7 @@ fn claude_preview_body<Tz: TimeZone>(p: &ResetCreditPreview, now: &DateTime<Tz>)
         "만료: {0}",
         &[claude_expiry_at(g, now)],
     ));
+    lines.push(text("이 화면에서는 리셋권이 차감되지 않습니다."));
     lines.join("\n")
 }
 
@@ -560,7 +561,8 @@ fn claude_result_body(
 
 pub const UNKNOWN: &str =
     "사용 결과를 확인하지 못했습니다. 리셋권이 이미 사용됐을 수 있으니 다시 확인해 주세요.";
-pub const STALE: &str = "리셋권 정보가 변경되었거나 만료되었습니다. 새 미리보기를 열어 주세요.";
+pub const STALE: &str =
+    "리셋권 정보가 변경되었거나 만료되었습니다. ‘리셋권 확인’을 다시 열어 주세요.";
 #[derive(Debug, thiserror::Error)]
 pub enum ActionError {
     #[error("reset-credit preview is stale")]
@@ -753,25 +755,22 @@ fn preview_body_at<Tz: TimeZone>(p: &ResetCreditPreview, now: &DateTime<Tz>) -> 
         ResetCreditExpiry::At { at } => match display_time_parts(at, now) {
             Some((stamp, hint)) => {
                 if qb_tray::i18n::language() == qb_tray::i18n::UiLanguage::Ko {
-                    qb_tray::i18n::format(
-                        "만료가 가장 빠른 리셋권({0} 만료, {1})을 사용합니다.",
-                        &[stamp, hint],
-                    )
+                    qb_tray::i18n::format("우선 사용 대상: {0} 만료 ({1})", &[stamp, hint])
                 } else {
                     qb_tray::i18n::format(
-                        "만료가 가장 빠른 리셋권({0} 만료)을 사용합니다.",
+                        "우선 사용 대상: {0} 만료",
                         &[format!("{stamp} ({hint})")],
                     )
                 }
             }
             None => text("리셋권 만료를 확인하지 못했습니다."),
         },
-        ResetCreditExpiry::Never => text("만료가 없는 리셋권 1개를 사용합니다."),
+        ResetCreditExpiry::Never => text("우선 사용 대상: 만료일이 없는 리셋권"),
         ResetCreditExpiry::Unknown => text("리셋권 만료를 확인하지 못했습니다."),
     });
     lines.push(text(
         if p.grant.reset_type == ResetCreditType::CodexRateLimits {
-            "이 계정의 Codex 사용 한도가 초기화됩니다."
+            "사용을 확정하면 이 계정의 Codex 사용 한도가 초기화됩니다."
         } else {
             "초기화할 사용 한도를 확인하지 못했습니다."
         },
@@ -782,6 +781,7 @@ fn preview_body_at<Tz: TimeZone>(p: &ResetCreditPreview, now: &DateTime<Tz>) -> 
             None => text("사용 후 남는 리셋권: 확인 전"),
         },
     );
+    lines.push(text("이 화면에서는 리셋권이 차감되지 않습니다."));
     lines.join("\n")
 }
 
@@ -1262,7 +1262,7 @@ mod tests {
         assert!(!line.text.contains("2026") && !line.tooltip.contains("T10:00"));
     }
     #[test]
-    fn r27_korean_confirmation_uses_one_expiry_clause_and_english_bytes_stay_the_same() {
+    fn r27_preview_uses_one_expiry_clause_and_conditional_copy_in_both_languages() {
         let clock = DateTime::parse_from_rfc3339("2026-11-10T20:57:00+09:00").unwrap();
         let mut p = preview();
         p.grant.expires_at = ResetCreditExpiry::At {
@@ -1272,14 +1272,14 @@ mod tests {
             let body = preview_body_at(&p, &clock);
             assert_eq!(
                 body.lines().nth(2).unwrap(),
-                "만료가 가장 빠른 리셋권(11/12 00:57 만료, 1일 후)을 사용합니다."
+                "우선 사용 대상: 11/12 00:57 만료 (1일 후)"
             );
             assert_eq!(body.matches('(').count(), 1);
             assert_eq!(body.matches(')').count(), 1);
         });
         qb_tray::i18n::with_language(qb_tray::i18n::UiLanguage::En, || {
             let expected = format!(
-                "{}\n{}\nThe reset credit that expires first will be used (expires 11/12 00:57 (in 1 day)).\nThis account's Codex usage limits will be reset.\nReset credits remaining after use: 0",
+                "{}\n{}\nFirst credit to be used: expires 11/12 00:57 (in 1 day)\nIf you confirm, this account's Codex usage limits will be reset.\nReset credits remaining after use: 0\nNo reset credits are deducted on this screen.",
                 p.label, p.email
             );
             assert_eq!(preview_body_at(&p, &clock).as_bytes(), expected.as_bytes());
@@ -1523,8 +1523,11 @@ mod tests {
                     now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
                 let body = preview_body_at(&p, &local_now);
                 assert!(body.contains(&p.label) && body.contains(&p.email));
+                assert!(body.contains(&text("이 화면에서는 리셋권이 차감되지 않습니다.")));
                 assert!(body.contains("11/08 19:00"));
-                assert!(body.contains(&text("이 계정의 Codex 사용 한도가 초기화됩니다.")));
+                assert!(body.contains(&text(
+                    "사용을 확정하면 이 계정의 Codex 사용 한도가 초기화됩니다."
+                )));
                 assert!(body.contains(&qb_tray::i18n::format(
                     "사용 후 남는 리셋권: {0}개",
                     &["1".into()]
@@ -1542,7 +1545,9 @@ mod tests {
                 p.grant.reset_type = ResetCreditType::Unknown;
                 p.inventory.available_count = None;
                 let body = preview_body_at(&p, &local_now);
-                assert!(!body.contains(&text("이 계정의 Codex 사용 한도가 초기화됩니다.")));
+                assert!(!body.contains(&text(
+                    "사용을 확정하면 이 계정의 Codex 사용 한도가 초기화됩니다."
+                )));
                 assert!(body.contains(&text("사용 후 남는 리셋권: 확인 전")));
                 p.label = p.account.clone();
                 p.email.clear();

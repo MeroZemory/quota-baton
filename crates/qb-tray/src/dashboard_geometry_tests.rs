@@ -1920,11 +1920,10 @@ fn r27_reset_cta_requires_actual_exhaustion_and_actionable_nonzero_or_unknown_co
                         );
                         if let Some(action) = actions.first() {
                             let label = match count {
-                                Some(count) => crate::i18n::format(
-                                    "리셋권으로 지금 초기화 ({0}개 남음)",
-                                    &[count.to_string()],
-                                ),
-                                None => crate::i18n::static_text("리셋권으로 지금 초기화").into(),
+                                Some(count) => {
+                                    crate::i18n::format("리셋권 확인 ({0}개)", &[count.to_string()])
+                                }
+                                None => crate::i18n::static_text("리셋권 확인").into(),
                             };
                             assert_eq!(action.name, label);
                             assert_eq!(action.role, Role::Button);

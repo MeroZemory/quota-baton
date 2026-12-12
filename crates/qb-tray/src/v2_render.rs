@@ -1528,7 +1528,7 @@ impl Renderer {
                     .iter()
                     .any(|b| matches!(b.target, g::Target::ConfirmResetCredit(_)))
                 {
-                    "리셋권 1개 사용"
+                    "리셋권 상세 정보"
                 } else {
                     "리셋권"
                 },
@@ -2358,7 +2358,9 @@ mod r26_native_metrics_tests {
                     "{}\n{}\n{}",
                     "synthetic-long-account-name-".repeat(60),
                     "long-email@example.invalid".repeat(60),
-                    crate::i18n::static_text("만료가 가장 빠른 리셋권 1개를 사용합니다.")
+                    crate::i18n::static_text(
+                        "사용을 확정하면 만료가 가장 빠른 리셋권부터 차감됩니다."
+                    )
                 );
                 for cap in [240., 480., 800.] {
                     let mut p = g::Presentation {

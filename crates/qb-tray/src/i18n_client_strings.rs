@@ -31,8 +31,8 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ("만료 확인 전", "Expiry unknown"),
     ("리셋권 확인 전", "Reset credits not checked yet"),
     (
-        "리셋권 사용을 열어 확인해 주세요.",
-        "Open Use reset credit to check.",
+        "계정 메뉴에서 ‘리셋권 확인’을 선택하세요.",
+        "Select “Check reset credits” in the account menu.",
     ),
     ("리셋권 없음", "No reset credits"),
     ("리셋권 {0}개", "Reset credits: {0}"),
@@ -51,22 +51,6 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ("{0}분 후", "in {0} min"),
     ("1분 이내", "in under 1 min"),
     ("Codex 계정", "Codex account"),
-    (
-        "만료가 가장 빠른 리셋권({0} 만료)을 사용합니다.",
-        "The reset credit that expires first will be used (expires {0}).",
-    ),
-    (
-        "만료가 가장 빠른 리셋권({0} 만료, {1})을 사용합니다.",
-        "The reset credit that expires first will be used (expires {0} ({1})).",
-    ),
-    (
-        "만료가 없는 리셋권 1개를 사용합니다.",
-        "One reset credit with no expiry will be used.",
-    ),
-    (
-        "이 계정의 Codex 사용 한도가 초기화됩니다.",
-        "This account's Codex usage limits will be reset.",
-    ),
     (
         "초기화할 사용 한도를 확인하지 못했습니다.",
         "Could not verify which usage limits will be reset.",
@@ -98,12 +82,12 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ),
     ("확인 시각 {0}", "Observed {0}"),
     (
-        "만료가 가장 빠른 리셋권 1개를 사용합니다.",
-        "Use one reset credit with the earliest verified expiry.",
+        "사용을 확정하면 만료가 가장 빠른 리셋권부터 차감됩니다.",
+        "If you confirm, the credit that expires first will be used.",
     ),
     (
-        "리셋권 정보가 변경되었거나 만료되었습니다. 새 미리보기를 열어 주세요.",
-        "Reset-credit information changed or expired. Open a new preview.",
+        "리셋권 정보가 변경되었거나 만료되었습니다. ‘리셋권 확인’을 다시 열어 주세요.",
+        "Reset-credit information changed or expired. Open “Check reset credits” again.",
     ),
     ("사용 가능한 리셋권이 없습니다.", "No usable reset credits."),
     (
@@ -150,9 +134,7 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ),
     ("리셋권 확인 중…", "Checking reset credits…"),
     ("리셋권 새로고침", "Refresh reset credits"),
-    ("리셋권 사용…", "Use reset credit…"),
     ("리셋권 1개 사용", "Use one reset credit"),
-    ("1개 사용", "Use one"),
     ("리셋권 · 계정 메뉴…", "Reset credits · account menu…"),
     ("세션 번호가 올바르지 않습니다", "Invalid session ID"),
     (
@@ -287,11 +269,7 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ("리셋권 · {0}", "Reset credits · {0}"),
     (" · 가장 빠른 만료 {0}", " · Earliest expiry {0}"),
     ("Claude 계정", "Claude account"),
-    ("{0} 리셋권 1개 사용", "Use one {0} reset credit"),
-    (
-        "이 계정의 {0} 사용 한도가 초기화됩니다.",
-        "This account’s {0} usage limits will be reset.",
-    ),
+    ("{0} 리셋권 상세 정보", "{0} reset credit details"),
     ("사용 후 남는 횟수: {0}", "Uses left after reset: {0}"),
     ("초기화했습니다: {0}", "Reset: {0}"),
     ("남은 횟수: {0}", "Uses left: {0}"),
@@ -315,12 +293,36 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "모든 사용 한도 (5시간 · 주간 · 모델별)",
         "All usage limits (5-hour, weekly, per-model)",
     ),
-    (
-        "이 계정의 {0}가 초기화됩니다.",
-        "{0} on this account will be reset.",
-    ),
     ("초기화: {0} · {1} · {2}", "Clears: {0} · {1} · {2}"),
     ("1회 남음", "1 use left"),
     ("{0}회 남음", "{0} uses left"),
     ("만료: {0}", "Expires: {0}"),
+    (
+        "이 화면에서는 리셋권이 차감되지 않습니다.",
+        "No reset credits are deducted on this screen.",
+    ),
+    (
+        "우선 사용 대상: {0} 만료 ({1})",
+        "First credit to be used: expires {0} ({1})",
+    ),
+    (
+        "우선 사용 대상: {0} 만료",
+        "First credit to be used: expires {0}",
+    ),
+    (
+        "우선 사용 대상: 만료일이 없는 리셋권",
+        "First credit to be used: no expiration date",
+    ),
+    (
+        "사용을 확정하면 이 계정의 Codex 사용 한도가 초기화됩니다.",
+        "If you confirm, this account's Codex usage limits will be reset.",
+    ),
+    (
+        "사용을 확정하면 이 계정의 {0}가 초기화됩니다.",
+        "If you confirm, {0} on this account will be reset.",
+    ),
+    (
+        "사용을 확정하면 이 계정의 {0} 사용 한도가 초기화됩니다.",
+        "If you confirm, this account's {0} usage limits will be reset.",
+    ),
 ];
