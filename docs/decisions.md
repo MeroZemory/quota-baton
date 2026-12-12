@@ -365,6 +365,8 @@ The design was independently reviewed (`.sandbox/reviews/D17-review.md`); all si
 <a id="d20"></a>
 ## D20. Routing policies kept, default rebalance; no herding onto accounts with weak usage evidence — Accepted (user direction, 2026-10-20)
 
+[D37](#d37) sets the target optimization preference. D20 remains the implemented movement policy.
+
 **User direction (quoted).** "기본값은 분산허용입니다 (사용량예측기능이 이미 있다면 분산허용이 올바릅니다). 다만 사용한지 얼마안된계정, 막 사용한계정의 사용량예측이 제대로안될 때 사용량이 적다는이유로 한계정에 여러세션이 몰리는문제를 회피하는 분명한 방법을 적용해주세요."
 
 **1. Routing policies.** Keep the `impl/cache-routing` surface: `strict` / `recover` / `rebalance` per project and per root session, plus the admin API and the CLI. This supersedes the D11 §4 rule that drain is the only manual placement setting. The default is `rebalance`. A user who sets no policy MUST get exactly the D15/C7.1 behaviour, including the review fixes below.
@@ -1041,3 +1043,12 @@ An entry labelled as consumption discouraged inspection. Let the user read the e
 ## D36. Let independent Codex moves make progress — Accepted (user direction, 2026-12-13)
 
 A user starting several moves should not have to restart a valid operation just because another move is committing. The implementation overlaps preparation and waits for the shared writer lock. Concurrent changes to the same store could invalidate both plans. Revalidation and the recovery journal remain necessary. This decision concerns home migration, separate from D29 account routing. See [C12.1](contract.md#moves).
+
+<a id="d37"></a>
+## D37. Compare the value of expiring quota with the cost of switching — Accepted product intent (user, 2026-12-13)
+
+**Decision.** Offer three preferences in settings. Default to **자동** (Auto). Also offer **작업 연속성 우선** (prioritize continuity) and **구독량 활용 우선** (prioritize subscription use). In Auto, switching a healthy session to use otherwise expiring quota requires a positive net gain even after allowing for estimation error, cache loss and retransmission. For this purpose, ties, inconclusive comparisons and missing evidence keep the current account.
+
+**Safety across all preferences.** An optimization must never move a batch of healthy sessions at once and consume the available quota by resending their histories. Prevent cumulative loss before dispatch. Monitor actual moves and their cost independently, and give the operator a way to stop further moves if the decision logic is wrong. D29 incident counts and a warning after a costly turn alone cannot establish a safe spending bound.
+
+**Scope.** This changes the design goal for quota optimization. The [proposed mechanism](account-routing-design.md#auto) still needs validation. The current [routing contract](contract.md#c72-explicit-root-session-routing-intent) retains D20 permissions and observation-only forecasting. No reset-credit redemption, additional paid usage, or change of model or effort is authorized by this decision.

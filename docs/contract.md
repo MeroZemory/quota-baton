@@ -532,6 +532,18 @@ ordinary move rules. Capacity never authorizes a binding move. New
 sessions retain ordinary D20/D30 placement and weak-evidence protection. A
 freshly reset destination still has weak evidence.
 
+<a id="move-protection"></a>
+
+### C7.4 Repeated account moves and measured rereads (D29)
+
+The move guard is separate from the C7.1 discretionary limits. A first placement is not an account change. A proposed change must pass the guard at commit. Discarded permits consume no move, and stale permits cannot commit.
+
+- **Session.** Defaults allow one move in ten minutes and three in one hour. A newly observed unusable source after arrival with changed evidence permits recovery subject to the return and global rules. Within 30 minutes, returning to a previous account normally needs changed evidence observed after departure. When the current source newly fails and that previous account is the sole eligible target, an emergency return is possible. Only the first rescue within retained one-hour history may exceed the session count limits. Charge it. Further moves in that history must respect those limits.
+- **Global.** Default to six incidents per rolling ten minutes. A known shared failure of one source with the same observed unusability evidence counts once. Healthy-source moves and moves without sufficient evidence count separately. An attempt to add a seventh distinct incident trips the guard for 240 seconds by default. While tripped, neither a shared failure nor an emergency return can override it. Expiry or authenticated `POST /admin/v1/routing/move-guard/clear` clears the global trip and global history, preserving session limits and return evidence.
+- **Observation.** Report refusals and issue a warning on trip. For the first destination turn compare uncached input with the median of up to eight comparable prior samples for that session. Count only the nonnegative excess. Missing evidence is unknown. Report rolling one-hour and 24-hour totals with measured and unknown counts and the observation start. Crossing the measured hourly threshold (default 100,000 extra tokens) raises a warning. This is a retrospective estimate, with no spending authority or automatic cost cutoff.
+
+[D37](decisions.md#d37) describes a planned preference and additional protections. It adds no move reason to the current C7 rules.
+
 ## C8. Session keys and the allowed body peek
 
 ### Claude
