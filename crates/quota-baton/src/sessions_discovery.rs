@@ -794,6 +794,46 @@ impl Catalog {
 #[path = "sessions_compressed_tests.rs"]
 mod compressed_tests;
 
+const QUIET: Duration = Duration::from_secs(120);
+
+fn newest_write(items: &[Rollout]) -> Result<Option<SystemTime>> {
+    let mut newest = None;
+    for item in items {
+        let modified = fs::metadata(&item.path)?.modified()?;
+        newest = newest.max(Some(modified));
+    }
+    Ok(newest)
+}
+
+/// Wait out the quiet period for a conversation that was closed moments ago,
+/// instead of failing and asking the user to retry by hand. Any new write
+/// while waiting means the conversation is still open: refuse as before.
+pub(crate) fn wait_until_quiet(items: &[Rollout], poll: Duration) -> Result<()> {
+    wait_quiet_for(items, QUIET, poll)
+}
+
+fn wait_quiet_for(items: &[Rollout], quiet: Duration, poll: Duration) -> Result<()> {
+    let Some(seen) = newest_write(items)? else {
+        return Ok(());
+    };
+    let mut announced = false;
+    loop {
+        ensure!(
+            newest_write(items)? == Some(seen),
+            "최근에 사용한 대화입니다. 먼저 대화를 종료하고 120초 후 다시 시도하세요"
+        );
+        if SystemTime::now().duration_since(seen).unwrap_or_default() >= quiet {
+            return Ok(());
+        }
+        if !announced {
+            crate::sessions_progress::phase(crate::sessions_progress::Phase::Settling, None)?;
+            announced = true;
+        }
+        crate::sessions_progress::check()?;
+        std::thread::sleep(poll);
+    }
+}
+
 pub(crate) fn refuse_recent(items: &[Rollout], now: SystemTime) -> Result<()> {
     for item in items {
         let modified = fs::metadata(&item.path)?.modified()?;
@@ -895,6 +935,30 @@ mod tests {
             .unwrap();
         assert!(refuse_recent(&chain, SystemTime::now()).is_ok());
         assert!(refuse_recent(&chain, old - Duration::from_secs(1)).is_err());
+        assert!(wait_until_quiet(&chain, Duration::from_millis(1)).is_ok());
+        // Just written, then quiet: waits instead of failing.
+        let started = std::time::Instant::now();
+        fs::write(&chain[0].path, "x").unwrap();
+        assert!(
+            wait_quiet_for(
+                &chain,
+                Duration::from_millis(300),
+                Duration::from_millis(20)
+            )
+            .is_ok()
+        );
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        // Written again while waiting: still open, refused.
+        fs::write(&chain[0].path, "x").unwrap();
+        let path = chain[0].path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            fs::write(&path, "xy").unwrap();
+        });
+        let error =
+            wait_quiet_for(&chain, Duration::from_secs(5), Duration::from_millis(20)).unwrap_err();
+        writer.join().unwrap();
+        assert!(error.to_string().starts_with("최근에 사용한 대화입니다"));
     }
     #[test]
     fn malformed_filename_unicode_never_panics_and_ambiguous_segments_refuse() {

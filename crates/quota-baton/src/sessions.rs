@@ -2130,6 +2130,9 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
         }
     }
     crate::sessions_admission::verify_installed_version()?;
+    // A conversation closed in another window moments ago is waited out here,
+    // before any lock is taken; the import still rechecks under its locks.
+    discovery::wait_until_quiet(&first, std::time::Duration::from_secs(1))?;
     import_one(
         &store,
         &matches[0],

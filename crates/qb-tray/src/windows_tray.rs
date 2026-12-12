@@ -2375,12 +2375,16 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
         | LoginAction::CopyLink
         | LoginAction::CopyCode
         | LoginAction::CopyGuide => {
-            let (generation, method, value) = {
+            let (generation, method, value, code) = {
                 let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
                 let Some(value) = flow.value(action, elapsed()) else {
                     return;
                 };
-                (flow.generation, flow.method, value)
+                // Opening the device page also copies its code: the page asks for it next.
+                let code = (action == LoginAction::Open)
+                    .then(|| flow.value(LoginAction::CopyCode, elapsed()))
+                    .flatten();
+                (flow.generation, flow.method, value, code)
             };
             let Some(method) = method else { return };
             if !matches!(action, LoginAction::CopyCode | LoginAction::CopyGuide)
@@ -2398,36 +2402,10 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
                         }
                     }
                     if action == LoginAction::Open {
-                        return Some(open_login_browser(&value).is_ok());
+                        let copied = code.as_deref().map(copy_to_clipboard);
+                        return Some((open_login_browser(&value).is_ok(), copied));
                     }
-                    // Sensitive input is stdin, not shell source/arguments. Never schedule clearing.
-                    if std::env::var_os("QB_TRAY_TEST_NO_CLIPBOARD").is_some() {
-                        return Some(true);
-                    }
-                    use std::io::Write;
-                    let child = Command::new("powershell.exe")
-                        .creation_flags(CREATE_NO_WINDOW.0)
-                        .args([
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            "Set-Clipboard -Value ([Console]::In.ReadToEnd())",
-                        ])
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                    Some(match child {
-                        Ok(mut child) => {
-                            let written = child
-                                .stdin
-                                .take()
-                                .is_some_and(|mut input| input.write_all(value.as_bytes()).is_ok());
-                            let finished = child.wait().is_ok_and(|status| status.success());
-                            written && finished
-                        }
-                        Err(_) => false,
-                    })
+                    Some((copy_to_clipboard(&value), None))
                 })
                 .await
                 .ok()
@@ -2438,6 +2416,10 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
                         && flow.interactive(elapsed())
                         && let Some(ok) = work
                     {
+                        let (ok, code_copied) = ok;
+                        if let Some(copied) = code_copied {
+                            flow.copied = copied;
+                        }
                         if action == LoginAction::Open {
                             flow.browser_failed = !ok;
                         } else if action == LoginAction::CopyCode {
@@ -2451,6 +2433,59 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
             });
         }
     }
+}
+
+/// Script that reads stdin as raw UTF-8 bytes into `$t`. Windows PowerShell 5.1
+/// decodes `[Console]::In` with the OEM code page (CP949 on Korean Windows),
+/// which garbled Korean clipboard text; decoding the bytes explicitly avoids that.
+const CLIPBOARD_READ_UTF8: &str = "$m = New-Object IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($m); $t = [Text.Encoding]::UTF8.GetString($m.ToArray())";
+
+// Sensitive input is stdin, not shell source/arguments. Never schedule clearing.
+fn copy_to_clipboard(value: &str) -> bool {
+    if std::env::var_os("QB_TRAY_TEST_NO_CLIPBOARD").is_some() {
+        return true;
+    }
+    run_powershell_stdin(
+        &format!("{CLIPBOARD_READ_UTF8}; Set-Clipboard -Value $t"),
+        value,
+    )
+}
+
+fn run_powershell_stdin(script: &str, input: &str) -> bool {
+    use std::io::Write;
+    let child = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            let written = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(input.as_bytes()).is_ok());
+            let finished = child.wait().is_ok_and(|status| status.success());
+            written && finished
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_script_reads_korean_stdin_as_utf8() {
+    let out = std::env::temp_dir().join(format!("qb-tray-clip-{}.txt", std::process::id()));
+    let text = "Codex 계정 연결 안내\n3. 이 코드를 입력하세요: X8YL-8GWU0\n";
+    let script = format!(
+        "{CLIPBOARD_READ_UTF8}; [IO.File]::WriteAllText('{}', $t, [Text.UTF8Encoding]::new($false))",
+        out.display()
+    );
+    assert!(run_powershell_stdin(&script, text));
+    let read = std::fs::read_to_string(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(read, text);
 }
 
 // Serialize generation checks with publishing, so cancellation cannot race a

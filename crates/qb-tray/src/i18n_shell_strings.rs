@@ -54,6 +54,10 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ("남은 시간 {0}초", "Time remaining: {0}s"),
     ("코드 복사됨", "Code copied"),
     ("코드 복사", "Copy code"),
+    (
+        "코드를 복사했습니다. 열린 페이지에 붙여 넣으세요.",
+        "Code copied. Paste it into the page that opened.",
+    ),
     ("안내문 복사", "Copy instructions"),
     ("안내문 복사됨", "Instructions copied"),
     (

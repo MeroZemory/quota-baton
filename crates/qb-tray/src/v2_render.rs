@@ -2410,11 +2410,6 @@ mod r261_login_native_metrics_tests {
                         code: Some("W".repeat(128)),
                         actions: vec![
                             (
-                                Action::CopyCode,
-                                crate::i18n::static_text("코드 복사").into(),
-                                true,
-                            ),
-                            (
                                 Action::CopyGuide,
                                 crate::i18n::static_text("안내문 복사").into(),
                                 true,
