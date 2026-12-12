@@ -389,6 +389,43 @@ fn r9_cross_volume_refuses_without_copy_and_pending_journal_rolls_back() {
 }
 
 #[test]
+fn share_refuses_a_source_swapped_after_its_identity_was_recorded() {
+    let f = Fixture::new();
+    let source = f.add(A, None, false, "active");
+    let catalog = discovery::catalog(&f.source).unwrap();
+    let original = fs::read(&source).unwrap();
+    let error = import_one_using(
+        &f.store,
+        &catalog,
+        A,
+        ImportOptions {
+            apply: true,
+            skip_existing: false,
+            announce: false,
+            keep_source: true,
+            clean_stale: false,
+        },
+        |a, b| {
+            // Another process renames the recorded file away and puts a
+            // different file at the same name just before the path-based link.
+            fs::rename(a, a.with_extension("moved"))?;
+            fs::write(a, b"SYNTHETIC-SWAPPED-IN")?;
+            fs::hard_link(a, b)
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("원본 기록 파일이 바뀌었습니다"),
+        "{error}"
+    );
+    let record = &f.store.load().unwrap().imports[A];
+    assert!(!record.complete);
+    assert!(record.files.iter().all(|f| !f.target.exists()));
+    assert!(!f.store.target.join("state_5.sqlite").exists());
+    assert_eq!(fs::read(source.with_extension("moved")).unwrap(), original);
+}
+
+#[test]
 fn r9_interrupted_after_first_link_can_unimport_and_retry() {
     let f = Fixture::new();
     f.add(A, None, true, "active");
