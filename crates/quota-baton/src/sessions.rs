@@ -24,6 +24,8 @@ pub(crate) fn friendly_error(error: &anyhow::Error) -> Option<String> {
     }
     const FIXED: &[&str] = &[
         discovery::ROLLOUT_PATH_ERROR,
+        PREVIEW_CHANGED,
+        "연결하는 동안 원본 기록 파일이 바뀌었습니다. sessions unimport 후 다시 시도하세요",
         "대화 상태와 기록 경로가 다릅니다",
         "전용 Codex 홈 연결이 없습니다. 먼저 wire를 실행하세요",
         "전용 Codex 홈 연결을 먼저 완료하세요",
@@ -974,6 +976,24 @@ fn preview(
     Ok(())
 }
 
+// A mismatched name may itself have been replaced after hard_link. Only
+// remove a verified extra link to the current source, never an unrelated file.
+fn check_new_link(
+    root: &Path,
+    source: &Path,
+    new_name: &Path,
+    expected: guard::FileIdentity,
+) -> Result<()> {
+    let actual = guard::identity(new_name)?;
+    if actual != expected {
+        if guard::identity(source).is_ok_and(|id| id == actual) {
+            guard::unlink_counted(root, new_name, actual, 2)?;
+        }
+        bail!("연결하는 동안 원본 기록 파일이 바뀌었습니다. sessions unimport 후 다시 시도하세요");
+    }
+    Ok(())
+}
+
 fn verify_links(entry: &Import, growth: bool) -> Result<()> {
     for link in &entry.files {
         guard::safe_path(&entry.source_home, &link.source)?;
@@ -1355,17 +1375,61 @@ fn import_one(
     id: &str,
     options: ImportOptions,
 ) -> Result<bool> {
-    if !options.keep_source {
-        return staged::import(store, catalog, id, options);
-    }
-    import_one_using(store, catalog, id, options, |a, b| fs::hard_link(a, b))
+    import_with_preview(store, catalog, id, options, None)
 }
 
+const PREVIEW_CHANGED: &str =
+    "미리보기 뒤 대화 기록 구성이 바뀌었습니다. 다시 실행해 새 미리보기를 확인하세요";
+type PreviewFiles = BTreeMap<PathBuf, (String, String, guard::FileIdentity)>;
+
+fn preview_files(files: &[discovery::Rollout]) -> Result<PreviewFiles> {
+    files
+        .iter()
+        .map(|f| {
+            Ok((
+                f.path.clone(),
+                (
+                    f.thread.clone(),
+                    f.physical.clone(),
+                    guard::identity(&f.path)?,
+                ),
+            ))
+        })
+        .collect()
+}
+
+fn import_with_preview(
+    store: &Store,
+    catalog: &discovery::Catalog,
+    id: &str,
+    options: ImportOptions,
+    shown: Option<&PreviewFiles>,
+) -> Result<bool> {
+    if !options.keep_source {
+        return staged::import(store, catalog, id, options, shown);
+    }
+    share_using(store, catalog, id, options, shown, |a, b| {
+        fs::hard_link(a, b)
+    })
+}
+
+#[cfg(test)]
 fn import_one_using(
     store: &Store,
     catalog: &discovery::Catalog,
     id: &str,
     options: ImportOptions,
+    linker: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<bool> {
+    share_using(store, catalog, id, options, None, linker)
+}
+
+fn share_using(
+    store: &Store,
+    catalog: &discovery::Catalog,
+    id: &str,
+    options: ImportOptions,
+    shown: Option<&PreviewFiles>,
     linker: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<bool> {
     returning::ensure_not_pending(store, id)?;
@@ -1445,6 +1509,17 @@ fn import_one_using(
     } else {
         guard::probe_decoded(&homes, &threads, &names)?
     };
+    if apply {
+        discovery::refuse_recent(&files, SystemTime::now())?;
+    }
+    if let Some(shown) = shown {
+        ensure!(&preview_files(&files)? == shown, "{PREVIEW_CHANGED}");
+        if apply {
+            // Compare the locked source inventory as well as the list we will link.
+            let fresh = migration_files(&discovery::catalog(&catalog.home)?, id)?;
+            ensure!(&preview_files(&fresh)? == shown, "{PREVIEW_CHANGED}");
+        }
+    }
     let retain_ancestor =
         !keep_source && source_has_dependents(&discovery::catalog(&catalog.home)?, id)?;
     check_destination_inventory(&catalog.home, &store.target, &files)?;
@@ -1521,6 +1596,12 @@ fn import_one_using(
         let target = store.target.join("sessions").join(&file.relative);
         guard::safe_path(&store.target, &target)?;
         let identity = guard::identity(&file.path)?;
+        if let Some(shown) = shown {
+            ensure!(
+                shown.get(&file.path).is_some_and(|f| f.2 == identity),
+                "{PREVIEW_CHANGED}"
+            );
+        }
         let owned = if target.exists() {
             ensure!(
                 guard::identity(&target)? == identity,
@@ -1590,14 +1671,7 @@ fn import_one_using(
                 .transpose()?;
             guard::safe_path(&store.target, &link.target)?;
             linker(&link.source,&link.target).map_err(|_|anyhow::anyhow!("하드링크를 만들 수 없습니다. 같은 드라이브의 홈을 사용하세요. 기록은 복사하지 않았습니다"))?;
-            // The link is made by path: if the source name was swapped after its
-            // identity was recorded, drop the new link before any record changes.
-            if guard::identity(&link.target)? != link.identity {
-                let _ = fs::remove_file(&link.target);
-                bail!(
-                    "연결하는 동안 원본 기록 파일이 바뀌었습니다. sessions unimport 후 다시 시도하세요"
-                );
-            }
+            check_new_link(&store.target, &link.source, &link.target, link.identity)?;
         }
     }
     checkpoint(store, id, "linked")?;
@@ -1783,10 +1857,12 @@ fn unimport(store: &Store, id: &str, apply: bool, force: bool) -> Result<()> {
                     .transpose()?;
                 guard::safe_path(&entry.source_home, &link.source)?;
                 fs::hard_link(&link.target, &link.source)?;
-                if guard::identity(&link.source)? != link.identity {
-                    let _ = fs::remove_file(&link.source);
-                    bail!("복구하는 동안 이동한 기록 파일이 바뀌었습니다");
-                }
+                check_new_link(
+                    &entry.source_home,
+                    &link.target,
+                    &link.source,
+                    link.identity,
+                )?;
             }
             for other in journal.imports.values_mut() {
                 for alias in &mut other.files {
@@ -2169,9 +2245,10 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
     // a move refuses such a chain, so offer share only instead of failing.
     // A conversation others were forked from must also stay: their records
     // read its file, so a move refuses it too.
+    let shown = preview_files(&migration_files(&matches[0], id)?)?;
     let share_only =
         first.iter().any(|file| file.thread != id) || !matches[0].descendants(id).is_empty();
-    import_one(
+    import_with_preview(
         &store,
         &matches[0],
         id,
@@ -2182,30 +2259,13 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
             keep_source: share_only || DEFAULT_KEEP_SOURCE,
             clean_stale: false,
         },
+        Some(&shown),
     )?;
     use crate::sessions_confirm::{self, Mode};
     let manual = format!(
         "quota-baton sessions import --from \"{}\" {id} --apply",
         matches[0].home.display()
     );
-    // The plan shown above must be the plan applied: refuse if the chain changed
-    // while waiting for input (for example a parent's active path).
-    let shown: Vec<_> = first
-        .iter()
-        .map(|f| (f.thread.clone(), f.physical.clone(), f.path.clone()))
-        .collect();
-    let recheck = |matches: &[discovery::Catalog]| -> Result<()> {
-        let now: Vec<_> = discovery::catalog(&matches[0].home)?
-            .chain(id)?
-            .iter()
-            .map(|f| (f.thread.clone(), f.physical.clone(), f.path.clone()))
-            .collect();
-        ensure!(
-            now == shown,
-            "미리보기 뒤 대화 기록 구성이 바뀌었습니다. 다시 실행해 새 미리보기를 확인하세요"
-        );
-        Ok(())
-    };
     let mode = if share_only {
         sessions_confirm::ask(
             false,
@@ -2216,14 +2276,13 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
     } else {
         sessions_confirm::ask(false, Mode::Move, true, &manual)?
     };
-    recheck(&matches)?;
     let keep_source = matches!(mode, Mode::Share);
     if keep_source {
         crate::print_stdout(format_args!(
             "경고: 공유한 대화를 두 홈에서 동시에 열지 마세요. 같은 기록을 수정합니다."
         ))?;
     }
-    import_one(
+    import_with_preview(
         &store,
         &matches[0],
         id,
@@ -2234,6 +2293,7 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
             keep_source,
             clean_stale: false,
         },
+        Some(&shown),
     )?;
     let action = if keep_source {
         "연결했습니다"

@@ -389,6 +389,55 @@ fn r9_cross_volume_refuses_without_copy_and_pending_journal_rolls_back() {
 }
 
 #[test]
+fn resume_refuses_replaced_file_with_same_path_header_and_age() -> Result<()> {
+    for keep_source in [true, false] {
+        let f = Fixture::new();
+        let source = f.add(A, None, false, "active");
+        let catalog = discovery::catalog(&f.source)?;
+        let shown = preview_files(&migration_files(&catalog, A)?)?;
+        let options = ImportOptions {
+            apply: false,
+            skip_existing: false,
+            announce: true,
+            keep_source,
+            clean_stale: false,
+        };
+        import_with_preview(&f.store, &catalog, A, options, Some(&shown))?;
+        let original = source.with_extension("original");
+        fs::rename(&source, &original)?;
+        fs::copy(&original, &source)?;
+        let error = import_with_preview(
+            &f.store,
+            &catalog,
+            A,
+            ImportOptions {
+                apply: true,
+                announce: false,
+                ..options
+            },
+            Some(&shown),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), PREVIEW_CHANGED);
+        assert!(!f.store.path().exists());
+        assert_no_move_journal(&f, A);
+        assert_eq!(fs::read(&source)?, fs::read(&original)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn mismatched_link_cleanup_preserves_an_unrelated_replacement() -> Result<()> {
+    let f = Fixture::new();
+    let source = f.add(A, None, false, "active");
+    let other = f.store.target.join("replacement");
+    fs::write(&other, b"SYNTHETIC-UNRELATED")?;
+    assert!(check_new_link(&f.store.target, &source, &other, guard::identity(&source)?).is_err());
+    assert_eq!(fs::read(other)?, b"SYNTHETIC-UNRELATED");
+    Ok(())
+}
+
+#[test]
 fn share_refuses_a_source_swapped_after_its_identity_was_recorded() {
     let f = Fixture::new();
     let source = f.add(A, None, false, "active");

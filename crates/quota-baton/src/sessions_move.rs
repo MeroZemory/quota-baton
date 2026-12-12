@@ -245,14 +245,14 @@ fn verify_files(m: &Move) -> Result<()> {
     }
     Ok(())
 }
-fn descendants(home: &Path, id: &str) -> Result<()> {
+fn descendants(home: &Path, id: &str) -> Result<discovery::Catalog> {
     let c = discovery::catalog(home)?;
     c.ensure_readable_for(&BTreeSet::from([id.to_owned()]))?;
     ensure!(
         c.descendants(id).is_empty(),
         "이 대화에서 갈라진 대화가 있습니다. 가족 이동을 지원하기 전에는 옮길 수 없습니다"
     );
-    Ok(())
+    Ok(c)
 }
 fn rows_compatible(expected: &db::DbPlan, partial: bool) -> Result<()> {
     let actual = db::source_snapshot(
@@ -815,7 +815,32 @@ fn execute(store: &Store, m: &mut Move) -> Result<()> {
     }
     Ok(())
 }
-fn run_plan(store: &Store, mut m: Move) -> Result<()> {
+// The same physical file can have several source names, including an
+// archived alias. The first name found need not be the active DB path.
+fn matches_primary_files(m: &Move, files: &super::PreviewFiles) -> bool {
+    let primary = m.files.iter().filter(|f| f.target.is_some());
+    primary
+        .clone()
+        .all(|segment| segment.sources.iter().any(|path| files.contains_key(path)))
+        && files.iter().all(|(path, (thread, physical, identity))| {
+            thread == &m.id
+                && primary.clone().any(|segment| {
+                    segment.identity == *identity
+                        && segment.physical == *physical
+                        && segment.sources.contains(path)
+                })
+        })
+}
+
+fn run_plan(store: &Store, m: Move) -> Result<()> {
+    run_plan_with_preview(store, m, None)
+}
+
+fn run_plan_with_preview(
+    store: &Store,
+    mut m: Move,
+    shown: Option<&super::PreviewFiles>,
+) -> Result<()> {
     crate::sessions_progress::check()?;
     let _admission = admission::exclusive(&m.homes, &m.id)?;
     let _store = store.lock()?;
@@ -829,11 +854,25 @@ fn run_plan(store: &Store, mut m: Move) -> Result<()> {
         .flat_map(|f| f.sources.iter().cloned())
         .collect::<Vec<_>>();
     let _guards = guard::reserve_decoded_exclusive(&m.homes, std::slice::from_ref(&m.id), &names)?;
+    // A writer may have closed between planning and acquiring the Codex locks.
+    discovery::refuse_recent_paths(names.iter().map(PathBuf::as_path), SystemTime::now())?;
     db::verify_destination_provider(&m.database)?;
     verify_files(&m)?;
     for home in &m.homes {
         if home != &m.target {
-            descendants(home, &m.id)?;
+            let current = descendants(home, &m.id)?;
+            if home == &m.source {
+                // verify_files checks known names only. A new physical segment
+                // of this same thread is not a descendant and must also veto.
+                let files = super::migration_files(&current, &m.id)?;
+                let current_files = super::preview_files(&files)?;
+                ensure!(
+                    matches_primary_files(&m, &current_files)
+                        && shown.is_none_or(|s| s == &current_files),
+                    "{}",
+                    super::PREVIEW_CHANGED
+                );
+            }
         }
     }
     // Archiving a previous journal is already a write. Admit cancellation
@@ -872,6 +911,7 @@ pub(super) fn import(
     catalog: &discovery::Catalog,
     id: &str,
     o: ImportOptions,
+    shown: Option<&super::PreviewFiles>,
 ) -> Result<bool> {
     if let Some(m) = load(store, id)? {
         ensure!(
@@ -891,6 +931,13 @@ pub(super) fn import(
         false,
         &catalog.home,
     )?;
+    if let Some(shown) = shown {
+        ensure!(
+            matches_primary_files(&m, shown),
+            "{}",
+            super::PREVIEW_CHANGED
+        );
+    }
     if o.announce {
         super::preview(
             id,
@@ -903,7 +950,7 @@ pub(super) fn import(
     if o.apply {
         #[cfg(not(test))]
         admission::verify_installed_version()?;
-        run_plan(store, m)?;
+        run_plan_with_preview(store, m, shown)?;
     }
     Ok(true)
 }

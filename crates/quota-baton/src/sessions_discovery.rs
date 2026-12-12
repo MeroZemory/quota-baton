@@ -846,10 +846,17 @@ fn wait_quiet_for(items: &[Rollout], quiet: Duration, poll: Duration) -> Result<
 }
 
 pub(crate) fn refuse_recent(items: &[Rollout], now: SystemTime) -> Result<()> {
-    for item in items {
-        let modified = fs::metadata(&item.path)?.modified()?;
+    refuse_recent_paths(items.iter().map(|item| item.path.as_path()), now)
+}
+
+pub(crate) fn refuse_recent_paths<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    now: SystemTime,
+) -> Result<()> {
+    for path in paths {
+        let modified = fs::metadata(path)?.modified()?;
         ensure!(
-            now.duration_since(modified).unwrap_or_default() >= Duration::from_secs(120),
+            now.duration_since(modified).unwrap_or_default() >= QUIET,
             "최근에 사용한 대화입니다. 먼저 대화를 종료하고 120초 후 다시 시도하세요"
         );
     }

@@ -73,6 +73,36 @@ fn r12_provider_roundtrip_keeps_hardlinks_and_original_rollout_bytes() -> Result
 }
 
 #[test]
+fn move_refuses_same_thread_segment_added_after_planning() -> Result<()> {
+    let f = Fixture::new()?;
+    let plan = f.plan()?;
+    let extra = rollout(&f.source, ROOT, SECOND, None, Some(PHYSICAL))?;
+    let error = run_plan(&f.store, plan).unwrap_err();
+    assert_eq!(error.to_string(), super::super::PREVIEW_CHANGED);
+    assert!(extra.exists() && f.original.exists());
+    assert!(db::thread_path(&f.source, ROOT)?.is_some());
+    assert!(!path(&f.store, ROOT).exists());
+    Ok(())
+}
+
+#[test]
+fn move_refuses_same_bytes_touched_after_planning() -> Result<()> {
+    let f = Fixture::new()?;
+    let plan = f.plan()?;
+    let original = fs::read(&f.original)?;
+    OpenOptions::new()
+        .write(true)
+        .open(&f.original)?
+        .set_times(fs::FileTimes::new().set_modified(SystemTime::now()))?;
+    let error = run_plan(&f.store, plan).unwrap_err();
+    assert!(error.to_string().contains("120초"), "{error}");
+    assert_eq!(fs::read(&f.original)?, original);
+    assert!(!path(&f.store, ROOT).exists());
+    assert!(db::thread_path(&f.store.target, ROOT)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn r12_provider_change_after_preview_refuses_before_unlinking_source() -> Result<()> {
     let fixture = Fixture::new()?;
     let plan = fixture.plan()?;
@@ -1228,6 +1258,7 @@ fn planning_and_read_only_queries_create_no_journal_stage_or_locks() -> Result<(
             keep_source: false,
             clean_stale: false,
         },
+        None,
     )?);
     assert_eq!(tree(f.root.path(), true)?, before);
     assert!(!path(&f.store, ROOT).exists());
