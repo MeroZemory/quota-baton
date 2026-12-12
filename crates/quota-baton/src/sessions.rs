@@ -1568,9 +1568,13 @@ fn import_one_using(
     checkpoint(store, id, "prepared")?;
     for link in &record.files {
         if link.owned {
-            if let Some(parent) = link.target.parent() {
-                qb_core::ensure_private_dir_all(parent)?;
-            }
+            // The target is a native Codex home whose folders carry Codex sandbox
+            // ACLs: create only missing leaves privately, as a move does.
+            let _parent = link
+                .target
+                .parent()
+                .map(|parent| guard::prepare_parent(&store.target, parent))
+                .transpose()?;
             guard::safe_path(&store.target, &link.target)?;
             linker(&link.source,&link.target).map_err(|_|anyhow::anyhow!("하드링크를 만들 수 없습니다. 같은 드라이브의 홈을 사용하세요. 기록은 복사하지 않았습니다"))?;
         }
@@ -1751,9 +1755,11 @@ fn unimport(store: &Store, id: &str, apply: bool, force: bool) -> Result<()> {
                     guard::identity(&link.target)? == link.identity,
                     "이동한 기록을 복구할 수 없습니다"
                 );
-                if let Some(parent) = link.source.parent() {
-                    qb_core::ensure_private_dir_all(parent)?;
-                }
+                let _parent = link
+                    .source
+                    .parent()
+                    .map(|parent| guard::prepare_parent(&entry.source_home, parent))
+                    .transpose()?;
                 guard::safe_path(&entry.source_home, &link.source)?;
                 fs::hard_link(&link.target, &link.source)?;
             }

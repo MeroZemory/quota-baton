@@ -190,6 +190,40 @@ fn assert_no_move_journal(f: &Fixture, id: &str) {
     assert!(!f.store.target.join("sessions").exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn share_import_into_native_codex_folders_with_sandbox_read_ace_succeeds() {
+    // Codex's Windows sandbox grants its CodexSandboxUsers group inherited read
+    // access on its home. Such native folders are not qb data and must not be
+    // refused as non-private (2026-12-12 field failure).
+    let f = Fixture::new();
+    f.add(A, None, false, "active");
+    let native = f.store.target.join("sessions/2026/10");
+    fs::create_dir_all(&native).unwrap();
+    let plain = native
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let granted = std::process::Command::new("icacls.exe")
+        .arg(&plain)
+        .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX"])
+        .output()
+        .unwrap();
+    assert!(
+        granted.status.success(),
+        "grant synthetic sandbox-like read ACE"
+    );
+    f.import(A, true).unwrap();
+    let entry = &f.store.load().unwrap().imports[A];
+    assert!(entry.complete);
+    for link in &entry.files {
+        assert_eq!(
+            guard::identity(&link.source).unwrap(),
+            guard::identity(&link.target).unwrap()
+        );
+    }
+}
+
 #[test]
 fn r9_three_level_dry_run_apply_idempotent_and_unimport() {
     let f = Fixture::new();
