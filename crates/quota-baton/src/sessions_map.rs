@@ -675,6 +675,17 @@ pub(crate) fn plan(path: &Path, id: &str, destination: &Path, backupdir: &Path) 
     Ok(plan)
 }
 
+/// Recheck this UUID after waiting without rejecting updates to other UUIDs.
+pub(crate) fn verify_before(plan: &MapPlan) -> Result<()> {
+    let document = read(&plan.change.path)?;
+    ensure!(
+        (plan.change.map_was_missing || document.bytes.is_some())
+            && entry(&document.value, &plan.change.id)? == plan.change.before.as_deref(),
+        "{CONFLICT}"
+    );
+    Ok(())
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

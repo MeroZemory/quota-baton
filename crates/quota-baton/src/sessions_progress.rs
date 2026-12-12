@@ -19,6 +19,7 @@ pub(crate) enum Phase {
     Header,
     Checking,
     Settling,
+    WaitingForMove,
     Compatibility,
     Preview,
     Confirmation,
@@ -31,6 +32,8 @@ impl Phase {
         match (self, english) {
             (Self::Searching, false) => "홈 검색",
             (Self::Header, false) => "대화 머리말 읽기",
+            (Self::WaitingForMove, false) => "다른 대화의 이동이 끝나기를 기다리는 중",
+            (Self::WaitingForMove, true) => "waiting for another conversation move to finish",
             (Self::Checking, false) => "조상과 잠금 확인",
             (Self::Settling, false) => "다른 창에서 닫은 대화의 기록이 120초 동안 멈추기를 기다림",
             (Self::Compatibility, false) => "Codex 대화 호환성 확인",

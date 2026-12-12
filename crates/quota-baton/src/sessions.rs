@@ -423,15 +423,22 @@ impl Store {
             &serde_json::to_vec_pretty(&serde_json::json!({"schema":1,"payload":payload}))?,
         )
     }
-    fn lock(&self) -> Result<File> {
+    fn lock_file(&self) -> Result<File> {
         let path = self.home.join("journal/sessions-import.lock");
         guard::safe_path(&self.home, &path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Keep the lock name pinned while another process waits on this handle.
+            use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            options.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
+        }
+        Ok(options.open(path)?)
+    }
+    fn lock(&self) -> Result<File> {
+        let file = self.lock_file()?;
         file.try_lock()
             .map_err(|_| anyhow::anyhow!("다른 대화 가져오기 작업이 실행 중입니다"))?;
         Ok(file)
@@ -2337,6 +2344,11 @@ pub(crate) fn admission_check(home: &Path, requested: Option<&str>) -> Result<()
     if dir.exists() {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
+            // atomic_bytes holds UUID.tmp-PID-SEQUENCE exclusively until rename.
+            // Only the published journal is evidence for admission.
+            if staged::is_journal_temp(&path) {
+                continue;
+            }
             guard::safe_path(home, &path)?;
             let exact = path.file_stem().and_then(|v| v.to_str()) == Some(id);
             if fs::metadata(&path)?.len() >= 64 * 1024 * 1024 {

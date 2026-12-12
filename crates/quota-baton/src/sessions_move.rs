@@ -153,6 +153,18 @@ fn load(store: &Store, id: &str) -> Result<Option<Move>> {
     }
     Ok(Some(m))
 }
+pub(super) fn is_journal_temp(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(discovery::valid_id)
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("tmp-"))
+            .and_then(|s| s.split_once('-'))
+            .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok())
+}
+
 pub(super) fn doctor_records(store: &Store) -> Result<Vec<DoctorRecord>> {
     let root = store.home.join("journal/session-moves");
     guard::safe_path(&store.home, &root)?;
@@ -162,6 +174,9 @@ pub(super) fn doctor_records(store: &Store) -> Result<Vec<DoctorRecord>> {
     }
     for entry in fs::read_dir(root)? {
         let p = entry?.path();
+        if is_journal_temp(&p) {
+            continue;
+        }
         let id = p.file_stem().and_then(|v| v.to_str()).context(CONFLICT)?;
         let m = load(store, id)?.context(CONFLICT)?;
         let is_open = open(&m);
@@ -843,7 +858,32 @@ fn run_plan_with_preview(
 ) -> Result<()> {
     crate::sessions_progress::check()?;
     let _admission = admission::exclusive(&m.homes, &m.id)?;
-    let _store = store.lock()?;
+    // Planning and confirmation are independent. Serialize publication before
+    // taking Codex's home-wide coordination locks or opening any journal.
+    let publication_lock = store.lock_file()?;
+    let mut waited = false;
+    loop {
+        crate::sessions_progress::check()?;
+        match publication_lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !waited {
+                    crate::sessions_progress::phase(
+                        crate::sessions_progress::Phase::WaitingForMove,
+                        None,
+                    )?;
+                    #[cfg(test)]
+                    step(store, &m, "waiting_for_move")?;
+                    waited = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    if waited {
+        crate::sessions_progress::phase(crate::sessions_progress::Phase::Checking, None)?;
+    }
     ensure!(
         !pending(store)?,
         "미완료 이동이 있습니다. sessions recover로 먼저 복구하세요"
@@ -857,6 +897,11 @@ fn run_plan_with_preview(
     // A writer may have closed between planning and acquiring the Codex locks.
     discovery::refuse_recent_paths(names.iter().map(PathBuf::as_path), SystemTime::now())?;
     db::verify_destination_provider(&m.database)?;
+    if waited {
+        source_rows_present(&m)?;
+        target_rows_compatible(&m)?;
+        mapping::verify_before(&m.map)?;
+    }
     verify_files(&m)?;
     for home in &m.homes {
         if home != &m.target {

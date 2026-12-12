@@ -73,6 +73,180 @@ fn r12_provider_roundtrip_keeps_hardlinks_and_original_rollout_bytes() -> Result
 }
 
 #[test]
+fn concurrent_moves_wait_then_preserve_both_threads_and_the_map() -> Result<()> {
+    let f = Fixture::new()?;
+    let second = rollout(&f.source, CHILD, CHILD_PHYSICAL, None, None)?;
+    Connection::open(f.source.join("state_5.sqlite"))?.execute(
+        "INSERT INTO threads VALUES(?1,?2,'openai','second',0,1000,2000,11,1000000,2000000,2000,2000000)",
+        params![CHILD,second.to_str().unwrap()],
+    )?;
+    writeln!(
+        OpenOptions::new()
+            .append(true)
+            .open(f.source.join("session_index.jsonl"))?,
+        "{}",
+        serde_json::json!({"id":CHILD,"thread_name":"second","updated_at":"2026-10-20T00:00:00Z"})
+    )?;
+    let expected = [
+        (ROOT, guard::identity(&f.original)?),
+        (CHILD, guard::identity(&second)?),
+    ];
+    let first = f.plan()?;
+    let other = make_plan(
+        &f.store,
+        &f.source,
+        &f.store.target,
+        CHILD,
+        false,
+        &f.source,
+    )?;
+    let store = f.store.clone();
+    let (start, wait) = std::sync::mpsc::channel();
+    let (busy, observed) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || -> Result<()> {
+        wait.recv_timeout(Duration::from_secs(15))?;
+        let _signal = HookGuard::install(move |label| {
+            if label == "waiting_for_move" {
+                busy.send(())?;
+            }
+            Ok(())
+        });
+        run_plan(&store, other)
+    });
+    let hook = HookGuard::install(move |label| {
+        if label == "prepared" {
+            start.send(())?;
+            // Do not release the first journal until try_lock actually reported contention.
+            observed
+                .recv_timeout(Duration::from_secs(15))
+                .context("no lock contention observed")?;
+        }
+        Ok(())
+    });
+    let result = run_plan(&f.store, first);
+    drop(hook);
+    let other_result = worker.join().unwrap();
+    result?;
+    other_result?;
+    assert!(!pending(&f.store)?);
+    let map: serde_json::Value = serde_json::from_slice(&fs::read(&f.store.map_path)?)?;
+    let index = fs::read_to_string(f.store.target.join("session_index.jsonl"))?;
+    for (id, identity) in expected {
+        assert!(db::thread_path(&f.source, id)?.is_none());
+        let moved = db::thread_path(&f.store.target, id)?.context("missing thread")?;
+        assert_eq!(guard::identity(&moved)?, identity);
+        assert_eq!(owner(&f.store, id)?.as_ref(), Some(&f.store.target));
+        assert_eq!(
+            fs::canonicalize(map["sessions"][id].as_str().unwrap())?,
+            f.store.target
+        );
+        assert_eq!(guard::hardlink_count(&moved)?, 1);
+        assert_eq!(index.matches(id).count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn move_wait_cancels_before_journal_or_source_changes() -> Result<()> {
+    let f = Fixture::new()?;
+    let plan = f.plan()?;
+    let hold = f.store.lock()?;
+    let _scope = crate::sessions_progress::test_scope();
+    let _signal = HookGuard::install(|label| {
+        if label == "waiting_for_move" {
+            crate::sessions_progress::test_request_cancel();
+        }
+        Ok(())
+    });
+    let err = run_plan(&f.store, plan).unwrap_err();
+    assert!(
+        !err.downcast_ref::<crate::sessions_progress::Interrupted>()
+            .unwrap()
+            .changed
+    );
+    assert!(f.original.exists() && db::thread_path(&f.source, ROOT)?.is_some());
+    assert!(!path(&f.store, ROOT).exists() && !f.store.map_path.exists());
+    drop(hold);
+    let _permit = admission::exclusive(&[f.source.clone(), f.store.target.clone()], ROOT)?;
+    Ok(())
+}
+
+#[test]
+fn move_wait_rechecks_changes_before_writing_a_journal() -> Result<()> {
+    let f = Fixture::new()?;
+    let plan = f.plan()?;
+    let mut hold = Some(f.store.lock()?);
+    let file = f.original.clone();
+    let _signal = HookGuard::install(move |label| {
+        if label == "waiting_for_move" {
+            File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(SystemTime::now())?;
+            drop(hold.take());
+        }
+        Ok(())
+    });
+    let err = run_plan(&f.store, plan).unwrap_err();
+    assert!(err.to_string().contains("120초"), "{err}");
+    assert!(f.original.exists() && !path(&f.store, ROOT).exists());
+    Ok(())
+}
+
+#[test]
+fn move_wait_refuses_a_changed_map_or_source_row_without_opening_a_journal() -> Result<()> {
+    for change_map in [true, false] {
+        let f = Fixture::new()?;
+        let plan = f.plan()?;
+        let mut hold = Some(f.store.lock()?);
+        let source = f.source.clone();
+        let map = f.store.map_path.clone();
+        let _signal = HookGuard::install(move |label| {
+            if label == "waiting_for_move" {
+                if change_map {
+                    fs::create_dir_all(map.parent().unwrap())?;
+                    let mut doc = serde_json::json!({"sessions":{}});
+                    doc["sessions"][ROOT] = serde_json::to_value(&source)?;
+                    fs::write(&map, serde_json::to_vec(&doc)?)?;
+                } else {
+                    Connection::open(source.join("state_5.sqlite"))?
+                        .execute("UPDATE threads SET title='changed' WHERE id=?1", [ROOT])?;
+                }
+                drop(hold.take());
+            }
+            Ok(())
+        });
+        run_plan(&f.store, plan).expect_err("a stale plan must not be published");
+        assert!(f.original.exists() && !path(&f.store, ROOT).exists());
+        assert!(db::thread_path(&f.store.target, ROOT)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn move_admission_ignores_unpublished_atomic_temp_but_honors_open_journal() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Fixture::new()?;
+    let journal = path(&f.store, ROOT);
+    fs::create_dir_all(journal.parent().unwrap())?;
+    let temp = journal.with_extension("tmp-123-4");
+    let _writer = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(temp)?;
+    super::super::admission_check(&f.store.home, Some(CHILD))?;
+    assert!(!pending(&f.store)?);
+    let m = f.plan()?;
+    save(&f.store, &m)?;
+    assert!(pending(&f.store)?);
+    assert!(super::super::admission_check(&f.store.home, Some(ROOT)).is_err());
+    assert!(super::super::admission_check(&f.store.home, Some(PHYSICAL)).is_err());
+    super::super::admission_check(&f.store.home, Some(CHILD))?;
+    Ok(())
+}
+
+#[test]
 fn move_refuses_same_thread_segment_added_after_planning() -> Result<()> {
     let f = Fixture::new()?;
     let plan = f.plan()?;
