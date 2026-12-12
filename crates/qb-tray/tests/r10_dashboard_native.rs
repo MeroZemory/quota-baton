@@ -1158,6 +1158,49 @@ fn owned_dashboard() -> HWND {
 }
 
 #[test]
+#[ignore = "native HWND test, run alone in an interactive Windows desktop"]
+fn dashboard_reopens_hidden_and_minimized_window_without_replacing_it() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let (send, recv) = mpsc::sync_channel(256);
+    let _cleanup = Cleanup;
+    let bridge = Arc::new(FakeBridge(send));
+    let snapshot = Arc::new(fixture::snapshot(1));
+    let open = || {
+        dashboard_window::open_or_focus(
+            HWND::default(),
+            bridge.clone(),
+            snapshot.clone(),
+            fixture::clock(),
+            false,
+        )
+        .unwrap();
+        let hwnd = owned_dashboard();
+        assert!(unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert!(!unsafe { IsIconic(hwnd) }.as_bool());
+        hwnd
+    };
+    let hwnd = open();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        assert!(!IsIconic(hwnd).as_bool());
+        assert_eq!(open(), hwnd);
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        assert!(IsIconic(hwnd).as_bool());
+        assert_eq!(open(), hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        assert_eq!(open(), hwnd);
+        assert!(IsZoomed(hwnd).as_bool());
+    }
+    assert_eq!(
+        recv.try_iter()
+            .filter(|event| matches!(event, Event::Opened { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
 #[ignore = "manual production HWND evidence; coordinator must use r10-native-capture.py"]
 fn r10_dashboard_native() {
     let output = PathBuf::from(std::env::var_os("R10_STATE_DIR").expect("R10_STATE_DIR"));

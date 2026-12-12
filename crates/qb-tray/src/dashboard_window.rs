@@ -413,6 +413,29 @@ fn frame_valid(h: &Host) -> bool {
     h.life.accepts(h.life.owner, f.stamp.epoch, pixels, dpi)
 }
 
+/// A launcher can override the first ShowWindow command with SW_HIDE.
+/// SetForegroundWindow alone never makes a hidden dashboard visible.
+fn show_dashboard(hwnd: HWND) -> Result<()> {
+    unsafe {
+        // ShowWindow returns the *previous* visibility. Check the actual state,
+        // including after a hidden launch. SW_SHOW keeps a maximized window sized.
+        for _ in 0..2 {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            } else {
+                break;
+            }
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return Err(invalid());
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    Ok(())
+}
+
 /// Call on the existing tray UI thread. No second message loop or runtime.
 pub fn open_or_focus(
     anchor: HWND,
@@ -426,16 +449,10 @@ pub fn open_or_focus(
         return Err(invalid());
     }
     let old = HOST.with(|s| s.borrow().as_ref().map(|h| h.borrow().hwnd));
-    if let Some(hwnd) = old {
-        unsafe {
-            if IsWindow(Some(hwnd)).as_bool() {
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(hwnd);
-                return Ok(());
-            }
-        }
+    if let Some(hwnd) = old
+        && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+    {
+        return show_dashboard(hwnd);
     }
     let module = unsafe { GetModuleHandleW(None) }?;
     let badge = ICON_STATE.with(|s| s.borrow().1);
@@ -547,12 +564,12 @@ pub fn open_or_focus(
     }
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER, 250, None);
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(hwnd);
     }
+    let shown = show_dashboard(hwnd);
     if let Some(h) = current(hwnd) {
         h.borrow_mut().suppress_geometry = false;
     }
+    shown?;
     redraw(hwnd);
     Ok(())
 }
