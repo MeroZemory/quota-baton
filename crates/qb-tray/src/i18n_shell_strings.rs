@@ -54,6 +54,12 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ("남은 시간 {0}초", "Time remaining: {0}s"),
     ("코드 복사됨", "Code copied"),
     ("코드 복사", "Copy code"),
+    ("안내문 복사", "Copy instructions"),
+    ("안내문 복사됨", "Instructions copied"),
+    (
+        "Codex 계정 연결 안내\n1. 브라우저에서 이 주소를 여세요: {0}\n2. 연결할 ChatGPT 계정으로 로그인하세요.\n3. 이 코드를 입력하세요: {1}\n코드는 약 {2}분 동안 유효합니다. 입력을 마치면 이 ChatGPT 계정이 안내를 보낸 사람의 quota-baton에 연결됩니다.",
+        "How to connect a Codex account\n1. Open this page in a browser: {0}\n2. Sign in with the ChatGPT account to connect.\n3. Enter this code: {1}\nThe code is valid for about {2} min. Once entered, this ChatGPT account is connected to the quota-baton of the person who sent these instructions.",
+    ),
     ("인증 페이지 열기", "Open sign-in page"),
     ("브라우저 다시 열기", "Reopen browser"),
     (

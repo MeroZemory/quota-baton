@@ -23,6 +23,7 @@ pub enum Action {
     Open,
     CopyLink,
     CopyCode,
+    CopyGuide,
     Retry,
     Change,
     Cancel,
@@ -84,6 +85,7 @@ pub struct Flow {
     pub prompt: Option<LoginStart>,
     pub deadline: Option<Duration>,
     pub copied: bool,
+    pub guide_copied: bool,
     pub browser_failed: bool,
     pub status_uncertain: bool,
     pub failure: Option<LoginFailure>,
@@ -107,6 +109,7 @@ impl Default for Flow {
             prompt: None,
             deadline: None,
             copied: false,
+            guide_copied: false,
             browser_failed: false,
             status_uncertain: false,
             failure: None,
@@ -180,6 +183,7 @@ impl Flow {
         self.id = None;
         self.deadline = None;
         self.copied = false;
+        self.guide_copied = false;
         self.browser_failed = false;
         self.status_uncertain = false;
         self.failure = None;
@@ -265,6 +269,7 @@ impl Flow {
         self.prompt = None;
         self.deadline = None;
         self.copied = false;
+        self.guide_copied = false;
         self.choose_after_cancel = chooser;
         self.visible = chooser;
         if self.leased {
@@ -312,6 +317,7 @@ impl Flow {
         self.deadline = None;
         self.id = None;
         self.copied = false;
+        self.guide_copied = false;
         let completed = status == LoginState::Completed && !self.completion_reported;
         if completed {
             self.completion_reported = true;
@@ -340,6 +346,13 @@ impl Flow {
         match action {
             Action::Open | Action::CopyLink => Some(prompt.auth_url.clone()),
             Action::CopyCode => prompt.device.as_ref().map(|d| d.user_code.clone()),
+            Action::CopyGuide => prompt.device.as_ref().map(|d| {
+                let left = self.deadline.unwrap_or(now).saturating_sub(now).as_secs();
+                crate::i18n::format(
+                    "Codex 계정 연결 안내\n1. 브라우저에서 이 주소를 여세요: {0}\n2. 연결할 ChatGPT 계정으로 로그인하세요.\n3. 이 코드를 입력하세요: {1}\n코드는 약 {2}분 동안 유효합니다. 입력을 마치면 이 ChatGPT 계정이 안내를 보낸 사람의 quota-baton에 연결됩니다.",
+                    &[d.verification_url.clone(), d.user_code.clone(), left.div_ceil(60).max(1).to_string()],
+                )
+            }),
             _ => None,
         }
     }
@@ -352,6 +365,7 @@ impl Flow {
         self.deadline = None;
         self.cancel_requested = true;
         self.copied = false;
+        self.guide_copied = false;
         true
     }
     /// Capture the rendered card and its capability from one immutable flow
@@ -388,6 +402,7 @@ impl Flow {
                     card.code = Some(device.user_code.clone());
                     card.body.push_str(&format!("\n{}\n{}", device.verification_url, crate::i18n::format("남은 시간 {0}초", &[self.deadline.unwrap_or(now).saturating_sub(now).as_secs().to_string()])));
                     card.actions.push((Action::CopyCode, t(if self.copied { "코드 복사됨" } else { "코드 복사" }).into(), true));
+                    card.actions.push((Action::CopyGuide, t(if self.guide_copied { "안내문 복사됨" } else { "안내문 복사" }).into(), true));
                 }
                 if self.status_uncertain { card.body.push_str(&format!("\n{}", t("연결을 확인하며 기존 로그인 상태를 다시 확인하고 있습니다. 새 요청은 만들지 않습니다."))); }
                 if self.browser_failed { card.body.push_str(&format!("\n{}", t("브라우저를 열지 못했습니다. 주소를 복사하거나 다시 열어 주세요."))); }
@@ -591,6 +606,56 @@ mod tests {
         assert!(f.prompt.is_none());
         assert!(f.leased && f.cancel_requested);
         assert!(f.begin(LoginMethod::Device).is_none());
+    }
+    #[test]
+    fn device_guide_copy_carries_url_code_and_remaining_minutes_until_expiry() {
+        let (mut f, _) = pending(LoginMethod::Device);
+        let deadline = f.deadline.unwrap();
+        crate::i18n::with_language(crate::i18n::UiLanguage::Ko, || {
+            let guide = f.value(Action::CopyGuide, now()).unwrap();
+            assert!(guide.contains("https://auth.openai.com/codex/device"));
+            assert!(guide.contains("SYNTHETIC-CODE"));
+            assert!(guide.contains("약 2분"), "83 s rounds up to 2 min: {guide}");
+            let late = f
+                .value(Action::CopyGuide, deadline - Duration::from_secs(5))
+                .unwrap();
+            assert!(late.contains("약 1분"));
+        });
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            let guide = f.value(Action::CopyGuide, now()).unwrap();
+            assert!(guide.starts_with("How to connect a Codex account"));
+            assert!(guide.contains("SYNTHETIC-CODE"));
+            let labels = f
+                .card(now())
+                .actions
+                .iter()
+                .map(|a| a.1.clone())
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&"Copy instructions".to_string()));
+        });
+        let labels = |f: &Flow| {
+            f.card(now())
+                .actions
+                .iter()
+                .map(|a| a.1.clone())
+                .collect::<Vec<_>>()
+        };
+        crate::i18n::with_language(crate::i18n::UiLanguage::Ko, || {
+            assert!(labels(&f).contains(&"안내문 복사".to_string()));
+            f.guide_copied = true;
+            assert!(labels(&f).contains(&"안내문 복사됨".to_string()));
+        });
+        assert!(f.value(Action::CopyGuide, deadline).is_none());
+        assert!(f.expire(deadline));
+        assert!(!f.guide_copied);
+        let (web, _) = pending(LoginMethod::Web);
+        assert!(web.value(Action::CopyGuide, now()).is_none());
+        assert!(
+            !web.card(now())
+                .actions
+                .iter()
+                .any(|a| a.0 == Action::CopyGuide)
+        );
     }
     #[test]
     fn web_opens_once_and_shell_failure_keeps_copy_and_reopen_without_new_start() {
