@@ -955,6 +955,7 @@ fn preview(
             profile_home: &profile,
             goal_before: before,
             goal_after: after.as_deref(),
+            share_only: !ancestors.is_empty(),
             verbose: crate::sessions_progress::verbose().then_some(Verbose {
                 files: &links,
                 ancestors: &ancestors,
@@ -2133,6 +2134,9 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
     // A conversation closed in another window moments ago is waited out here,
     // before any lock is taken; the import still rechecks under its locks.
     discovery::wait_until_quiet(&first, std::time::Duration::from_secs(1))?;
+    // A fork reads its ancestor's records, which must stay in the source home:
+    // a move refuses such a chain, so offer share only instead of failing.
+    let share_only = first.iter().any(|file| file.thread != id);
     import_one(
         &store,
         &matches[0],
@@ -2141,7 +2145,7 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
             apply: false,
             skip_existing: false,
             announce: true,
-            keep_source: DEFAULT_KEEP_SOURCE,
+            keep_source: share_only || DEFAULT_KEEP_SOURCE,
             clean_stale: false,
         },
     )?;
@@ -2150,7 +2154,16 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
         "quota-baton sessions import --from \"{}\" {id} --apply",
         matches[0].home.display()
     );
-    let mode = sessions_confirm::ask(false, Mode::Move, true, &manual)?;
+    let mode = if share_only {
+        sessions_confirm::ask(
+            false,
+            Mode::Share,
+            false,
+            &manual.replace(" --apply", " --keep-source --apply"),
+        )?
+    } else {
+        sessions_confirm::ask(false, Mode::Move, true, &manual)?
+    };
     let keep_source = matches!(mode, Mode::Share);
     if keep_source {
         crate::print_stdout(format_args!(
