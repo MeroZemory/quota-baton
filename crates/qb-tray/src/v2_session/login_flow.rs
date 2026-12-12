@@ -401,7 +401,7 @@ impl Flow {
                 if let Some(device) = device {
                     card.code = Some(device.user_code.clone());
                     card.body.push_str(&format!("\n{}\n{}", device.verification_url, crate::i18n::format("남은 시간 {0}초", &[self.deadline.unwrap_or(now).saturating_sub(now).as_secs().to_string()])));
-                    card.actions.push((Action::CopyCode, t(if self.copied { "코드 복사됨" } else { "코드 복사" }).into(), true));
+                    if self.copied { card.body.push_str(&format!("\n{}", t("코드를 복사했습니다. 열린 페이지에 붙여 넣으세요."))); }
                     card.actions.push((Action::CopyGuide, t(if self.guide_copied { "안내문 복사됨" } else { "안내문 복사" }).into(), true));
                 }
                 if self.status_uncertain { card.body.push_str(&format!("\n{}", t("연결을 확인하며 기존 로그인 상태를 다시 확인하고 있습니다. 새 요청은 만들지 않습니다."))); }
@@ -644,6 +644,22 @@ mod tests {
             assert!(labels(&f).contains(&"안내문 복사".to_string()));
             f.guide_copied = true;
             assert!(labels(&f).contains(&"안내문 복사됨".to_string()));
+        });
+        assert!(
+            !f.card(now())
+                .actions
+                .iter()
+                .any(|a| a.0 == Action::CopyCode)
+        );
+        crate::i18n::with_language(crate::i18n::UiLanguage::Ko, || {
+            f.copied = false;
+            assert!(!f.card(now()).body.contains("코드를 복사했습니다"));
+            f.copied = true;
+            assert!(
+                f.card(now())
+                    .body
+                    .contains("코드를 복사했습니다. 열린 페이지에 붙여 넣으세요.")
+            );
         });
         assert!(f.value(Action::CopyGuide, deadline).is_none());
         assert!(f.expire(deadline));
