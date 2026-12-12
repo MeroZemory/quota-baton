@@ -1051,4 +1051,6 @@ A user starting several moves should not have to restart a valid operation just 
 
 **Safety across all preferences.** An optimization must never move a batch of healthy sessions at once and consume the available quota by resending their histories. Prevent cumulative loss before dispatch. Monitor actual moves and their cost independently, and give the operator a way to stop further moves if the decision logic is wrong. D29 incident counts and a warning after a costly turn alone cannot establish a safe spending bound.
 
+**Emergency stop (user direction, design choice A).** Stop discretionary switches for healthy sessions. Continue same-account traffic. Allow individually proven necessary recoveries one at a time, subject to the existing hard policy, eligibility and incident checks. Protect forced recovery from optimizer starvation. The operator controls resumption after a manual stop.
+
 **Scope.** This changes the design goal for quota optimization. The [proposed mechanism](account-routing-design.md#auto) still needs validation. The current [routing contract](contract.md#c72-explicit-root-session-routing-intent) retains D20 permissions and observation-only forecasting. No reset-credit redemption, additional paid usage, or change of model or effort is authorized by this decision.

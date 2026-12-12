@@ -598,3 +598,7 @@ Claude uses the same Checking→confirmation→result flow. More than one grant 
 Keep the flyout and dashboard Overview bars at 328 × 4 and 64 × 4 device-independent pixels respectively. Draw a white vertical reference for each window and pink (`#ff80ce`) ticks for qualifying earlier deadlines. Use [C9.2](contract.md#pace) for the values. Preserve the white line when ticks overlap. Group nearby expiries in the hover target, retaining each deadline in the tooltip. No permanent labels or buttons are needed.
 
 A visible surface may request read-only details for an active, ready Codex account with quota windows, a positive count and missing or stale dates. Throttle these lookups to avoid a request on each repaint. Hover grants no spending authority.
+
+## 21. Account switching controls (D37)
+
+Keep Settings in its existing footer position and add a single “계정 전환 관리” entry. Use a keyboard-accessible management window with the current preference, measured cost and coverage, pending reservations and protection state. One prominent action stops optional moves. While stopped, explain the continued recovery of unusable accounts and make resumption a distinct explicit action. A preference change alone cannot resume moves. Opening or refreshing the window changes nothing. Use system dialog contrast and type scaling, preserve KO/EN and show a clear unavailable state with an older or disconnected core.
