@@ -344,6 +344,36 @@ fn absent_null_and_numeric_quota_facts_are_not_filled() {
 }
 
 #[test]
+fn terminal_health_signals_round_trip_without_copying_arbitrary_reasons() {
+    for reason in [
+        "token_endpoint_401",
+        "refresh_token_revoked",
+        "reset_grant_auth_refused",
+    ] {
+        let mut input = inputs();
+        input
+            .accounts
+            .get_mut("private-source-id")
+            .unwrap()
+            .account
+            .health = Health::NeedsRelogin {
+            reason: reason.into(),
+            since: now(),
+        };
+        let recorded = capture_input(&input);
+        let wire = recorded.inputs.as_ref().unwrap().to_inputs().unwrap();
+        assert!(
+            matches!(&wire.accounts[wire.from.as_deref().unwrap()].account.health,
+            Health::NeedsRelogin { reason: restored, .. } if restored == reason)
+        );
+        assert_eq!(
+            ReloginReason::parse(&format!("{reason}: private")),
+            Err(WireRefusal::ReloginReason)
+        );
+    }
+}
+
+#[test]
 fn unsafe_health_overlong_models_and_mapper_errors_have_finite_subtypes() {
     let mut input = inputs();
     input

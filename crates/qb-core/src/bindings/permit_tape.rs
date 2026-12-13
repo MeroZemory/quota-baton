@@ -206,7 +206,9 @@ vocabulary!(Status, Quota, {
 vocabulary!(ReloginReason, ReloginReason, {
     InvalidGrant => "invalid_grant", TokenRevoked => "token_revoked", Revoked => "revoked",
     AuthAfterRefresh => "auth_after_refresh", RefreshReused => "refresh_token_reused",
-    RefreshExpired => "refresh_token_expired", RefreshInvalidated => "refresh_token_invalidated"
+    RefreshExpired => "refresh_token_expired", RefreshInvalidated => "refresh_token_invalidated",
+    TokenEndpoint401 => "token_endpoint_401", RefreshRevoked => "refresh_token_revoked",
+    ResetGrantAuthRefused => "reset_grant_auth_refused"
 });
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
