@@ -1,41 +1,97 @@
 # quota-baton
 
-**Run Claude Code and Codex CLI across multiple subscription accounts while limiting unnecessary cache loss.**
+**Run Claude Code and Codex CLI across your own subscription accounts.** A local proxy chooses an eligible account for each session and tries to keep it there across turns so the client can reuse its prompt cache.
 
-quota-baton is a local proxy (Windows tray + dashboard, and a headless Linux systemd core) that routes each session to one of your own Claude or ChatGPT subscription accounts and favors keeping the same account across turns.
+On Windows, the tray shows how much quota remains and the dashboard shows which sessions are using it. Linux runs the headless core and CLI.
 
-[제품 의도와 설계 기준](docs/product-intent.md) · [Documentation map](docs/README.md)
+[Install on Windows](#quick-start-windows) · [Linux setup](docs/linux.md) · [Read the quota bars](#read-the-quota-bars) · [Reset credits](#reset-credits) · [한국어 사용법](docs/user-guide.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-overview-dark.png">
   <img alt="quota-baton dashboard overview showing active Claude and Codex sessions grouped by account, live quota bars, exhaustion forecasts and recent routing events" src="docs/assets/ui-overview-light.png">
 </picture>
 
-Measured over one week of daily use (Oct 16–22, 2026): **116,611** relayed requests across **720** sessions and **12** accounts, **96.5%** Codex input served from cache, and only **45** account moves.
+*Overview in the Windows dashboard. All interface screenshots use sample accounts and sessions.*
 
-## Why quota-baton
+For the English interface shown here, set `language = "en"` under `[ui]` in `%LOCALAPPDATA%\quota-baton\config.toml`. The default is Korean.
 
-- **Sticky session affinity.** New sessions spread across eligible accounts. Existing sessions keep their account subject to routing policy, model access and bounded overload recovery.
-- **Protocol fidelity.** The proxy preserves official client traffic under the [relay contract](docs/contract.md). It does not impersonate clients or translate between providers.
-- **Predictable memory.** quota-baton never stores conversation history. Each in-flight request keeps at most one bounded copy of its body until the first response byte arrives, then releases it immediately.
-- **Live quota and burn-rate forecasts.** Compare observed remaining quota with an even pace to reset or an earlier credit expiry. Account forecasts depend on available usage data.
-- **Smart limit handling.** When a 5-hour limit resets within the prompt-cache lifetime, a session waits on its own account instead of re-sending its full context elsewhere. Model-scoped Claude limits stay scoped to that model while other models keep running. Rate-limited requests pace smoothly instead of failing fast with synthesized 429s, and accounts used outside quota-baton are detected automatically.
-- **Safe coexistence.** `wire` creates dedicated `claude-qb` and `codex-qb` launchers alongside your existing setup. Plain `claude` and `codex` stay untouched as a direct fallback.
+In one week of local use (Oct 16–22, 2026), quota-baton relayed **116,611 requests** across **720 sessions** and **12 accounts**. There were **45 account moves**, and **96.5% of Codex input** came from cache.
+
+## Dashboard and tray
+
+Double-click the Windows tray icon to open **Overview**. Group sessions by account or search for a project. If a session hits its 5-hour limit, a short wait can preserve its prompt cache.
+
+- **Urgent** favors switching accounts at a 5-hour limit. You can also turn it on during a wait.
+- The **Move** button turns on urgency for a session already waiting for a reset. A short cache wait and routing rules still apply. On Claude rows, the *Move* note explains that Claude cannot resume automatically.
+
+### Read the quota bars
+
+Open the tray to check the **5-hour** and **weekly** limits separately. The filled part of each bar shows how much is **left**.
+
+- **White line** — how much would remain if you used the allowance evenly until its scheduled reset. A bar extending past the line means you have more left than that pace would predict.
+- **Pink line** — the same calculation for a reset credit that expires sooner. Hover over the line to see the deadline, time left and actual versus target usage. The marker is a planning aid. It does not schedule or spend a credit.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-flyout-dark.png">
+  <img alt="Tray with separate 5-hour and weekly bars. The team account has a reset credit expiring before both limits reset." src="docs/assets/ui-flyout-light.png" width="380">
+</picture>
+
+For a longer view, open **Usage**. The top charts compare the remaining quota for each provider with an even pace. Two accounts with 50% left each add up to one **account-equivalent**, even if their plans differ. Each account timeline shows the previous 19 hours and the next 5 hours, including upcoming resets and forecasts.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-usage-dark.png">
+  <img alt="Usage charts for Claude and Codex above four account timelines with reset times and projected remaining quota" src="docs/assets/ui-usage-light.png">
+</picture>
+
+### Trace an account switch
+
+Open **Activity** to see which account hit a limit and where a session went. In this example, `test-harness` moved from `dana` to `team`. The summary shows estimated extra tokens reread after moves over the last hour and 24 hours. Unmeasured moves are counted separately.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-events-dark.png">
+  <img alt="Activity shows the 5-hour limit, the resulting account switch and separate entries for paid credit use and quota resets" src="docs/assets/ui-events-light.png">
+</picture>
+
+**Paid credits** let an account continue serving requests after a limit is reached if a balance is available. They are off by default. Activity records permission changes, the start and end of paid use, and quota resets separately.
+
+### Reset credits
+
+**Check reset credits** in the account menu shows the available grants and their expiry dates. Opening the preview spends nothing. A reset credit restores eligible limits, and using one is irreversible.
+
+**Use one now.** Choose **Confirm use…**, check the account and expiry, then type `I agree` (`동의합니다` in Korean) directly into the confirmation field. Pasting is disabled. Click **Use one reset credit** to authorize a single use. If the outcome is unclear, refresh the credit details before trying again.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-confirm-dark.png">
+  <img alt="One-credit confirmation showing the selected account, expiry, typed consent and Cancel button" src="docs/assets/ui-confirm.png" width="440">
+</picture>
+
+**Use one before it expires.** Automatic use is **off by default**. In the tray, open **Settings → Automatic reset credit use**, select an account and choose **Set up automatic use**. Read the conditions, type the confirmation phrase and select **Enable for this account**. This permission also applies to future credits on that account.
+
+<img alt="Automatic reset credit settings with per-account status, setup, history and Stop all" src="docs/assets/ui-automatic.png" width="670">
+
+- **10 minutes before expiry**, the core records a reminder and the tray can notify you. If the core misses the reminder window, it skips that credit.
+- **5 minutes before expiry**, the core checks eligibility again. You must have used **at least 5%** of an affected limit whose scheduled reset comes after the credit expires. Keep the PC awake and the core running.
+- **Stop all** disables automatic use across accounts. If another automatic attempt occurs within an hour of any reset request, including a manual one, the core blocks it, disables automatic use for all accounts and records a warning. Check **History** before enabling it again.
 
 ## How routing works
 
 `claude-qb` and `codex-qb` route official CLI traffic to the local core on `127.0.0.1:10200`. When a new session starts, the core checks each account's 5-hour and weekly windows and uses available headroom, model eligibility and routing preferences to choose an account. An account that just accepted a new session is held back from another burst launch until fresh usage data arrives, preventing sessions from piling onto one account.
 
+A Claude limit that applies only to one model can leave other models available on that account. The [relay contract](docs/contract.md) describes how the proxy handles requests, rate limits and retries without translating between providers.
+
 The default policy permits bounded rebalancing. `recover` switches only when the current account becomes ineligible. `strict` disables automatic switching. A switch can cost prompt-cache reuse. The proxy never replays a request on another account after delivery of the response has begun. Paid credits stay off unless explicitly allowed per account.
 
-Four Codex accounts over two days—as each Plus account hits its weekly limit, new work flows smoothly to the next:
+<details>
+<summary>See two days of anonymized usage across Codex and Claude accounts</summary>
+
+Weekly usage rose at different times across four Codex accounts.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/codex-weekly-dark.png">
   <img alt="Weekly usage of four Codex accounts over Oct 21 to 22, 2026 showing staggered consumption across accounts" src="docs/assets/codex-weekly-light.png">
 </picture>
 
-Three Claude accounts over two days, each filling and resetting its 5-hour rolling window on its own schedule:
+Each of these three Claude accounts has its own 5-hour reset schedule.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/claude-5h-dark.png">
@@ -44,23 +100,7 @@ Three Claude accounts over two days, each filling and resetting its 5-hour rolli
 
 Both charts are plotted from real local usage history with account names anonymized. See the [architecture guide](docs/architecture.md) for the full routing and memory model.
 
-## Dashboard and tray
-
-Double-click the Windows tray icon to open the native dashboard. The **Overview** tab (shown at the top) groups live sessions by account with remaining quota, exhaustion forecasts, and recent events.
-
-The **Usage** tab pairs a provider-wide weekly pace chart with per-account 24-hour timelines (19 hours back to 5 hours ahead) so upcoming resets and projections stay visible at a glance:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-usage-dark.png">
-  <img alt="Usage tab showing provider weekly remaining charts against an even pace line and per-account 24-hour usage timelines" src="docs/assets/ui-usage-light.png">
-</picture>
-
-The **Tray flyout** gives one-click access to account status, manual usage refreshes, pause/resume controls, paid-credit permissions, and manual hold release:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-flyout-dark.png">
-  <img alt="Tray flyout showing Claude and Codex accounts with 5-hour and weekly bars and quick controls" src="docs/assets/ui-flyout-light.png" width="380">
-</picture>
+</details>
 
 ## Quick start (Windows)
 
@@ -79,7 +119,7 @@ quota-baton accounts login claude
 quota-baton accounts login codex
 ```
 
-Start your CLI sessions with `claude-qb` or `codex-qb`.
+Start sessions with `claude-qb` or `codex-qb`. Your original `claude` and `codex` commands remain available for direct connections.
 
 <details><summary>Manual installation or importing an existing login</summary>
 
@@ -104,10 +144,10 @@ On Linux (`x86_64`, Ubuntu 24.04+ with systemd 255), quota-baton runs as a harde
 | `quota-baton accounts pause <id>` / `resume <id>` | Pause or resume placing new sessions on an account |
 | `quota-baton accounts release-hold <id>` | Clear a quota hold manually and probe on the next request |
 | `quota-baton routing ...` | Set per-project or per-session policy (`strict`, `recover`, `rebalance`) |
-| `codex-qb resume <id>` | Import an existing Codex conversation via hardlinks |
-| `codex-qb --account <id>` | Pin a launch to a specific account and its model catalog |
+| `codex-qb resume <id>` | Resume a Codex conversation by ID |
+| `codex-qb --account <id>` | Prefer an account and its model catalog for a new session |
 | `codex-qb --images` | Launch a Codex session on an image-capable account |
-| `codex-qb --urgent` / `claude-qb --urgent` | Fail over immediately at a 5-hour limit instead of waiting |
+| `codex-qb --urgent` / `claude-qb --urgent` | Prefer a switch at a 5-hour limit, subject to cache waits and routing rules |
 
 To define a short launcher alias such as `codex-ab` for a specific account, add `short = "ab"` under that account in `config.toml` and re-run `quota-baton wire --apply`.
 
@@ -116,13 +156,13 @@ To define a short launcher alias such as `codex-ab` for a specific account, add 
 - **Local-only by default.** Configuration lives in `%LOCALAPPDATA%\quota-baton\config.toml` (override with `QB_HOME`). The core binds strictly to `127.0.0.1` (port `10200` for client traffic, `10201` for the authenticated admin API) and encrypts tokens with Windows DPAPI (or systemd credentials on Linux).
 - **Subscription accounts only.** Supports Claude subscriptions (Claude Code) and ChatGPT subscriptions (Codex CLI). Pay-per-token API keys are not mixed into subscription pools.
 - **Platform split.** The native tray, dashboard, and `*-qb` launchers are Windows 11 (`x64`) only; Linux runs the headless core and CLI.
-- **Language.** The tray and dashboard default to Korean and switch to English with `[ui] language = "en"` in `config.toml`.
-- **Cache cost on moves.** Prompt caches belong to a single account, so any unavoidable move pays one uncached turn; Codex also drops hidden reasoning state from the previous account.
+- **Cache cost on moves.** Switching accounts can require a session to reread context. Codex may also lose access to earlier reasoning state.
 - **Forecasts are estimates.** Exhaustion times are computed from recent local observations, not provider guarantees.
 - **Your accounts, your terms.** Use quota-baton only with accounts you own, in compliance with each provider's terms.
 
 ## Documentation and development
 
+- [Product intent](docs/product-intent.md) · [Documentation map](docs/README.md)
 - [Architecture](docs/architecture.md): system structure, memory bounds, routing, and verification
 - [Behaviour contract](docs/contract.md): normative rules tested by the suite
 - [Decision log](docs/decisions.md): design choices and rationale
