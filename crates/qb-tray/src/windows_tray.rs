@@ -2890,8 +2890,10 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
         HitTarget::Menu { id, action } => match action {
             MenuAction::OpenDashboard => open_dashboard(hwnd),
             MenuAction::OpenResetAutomation => {
-                set_view(None);
-                reset_automation::open(hwnd);
+                if !FIXTURE_MODE.load(Ordering::Relaxed) {
+                    set_view(None);
+                    reset_automation::open(hwnd);
+                }
             }
             MenuAction::OpenConfig => open_config(),
             MenuAction::OpenLogs => open_folder("logs"),
@@ -4794,7 +4796,10 @@ pub fn run(
             }
         }
         refresh_theme(hwnd, true);
-        SetTimer(Some(hwnd), 38, 250, None);
+        // Replaying a captured flyout must never connect to the profile's admin API.
+        if !FIXTURE_MODE.load(Ordering::Relaxed) {
+            SetTimer(Some(hwnd), 38, 250, None);
+        }
         SetTimer(Some(hwnd), 3, 1_000, None);
         SetTimer(Some(hwnd), 1, 60_000, None);
         SetTimer(Some(hwnd), 2, 10_000, None);
