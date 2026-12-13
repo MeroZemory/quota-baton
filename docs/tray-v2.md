@@ -607,6 +607,12 @@ Keep Settings in its existing footer position and add a single “계정 전환 
 
 Use the tray palette, readable account names and clear keyboard focus across both dialogs. The manual dialog identifies the affected account, scope, expiration and the irreversible cost of **one** credit. Cancel is the safe default. The settings window labels the recurring permission separately and keeps Stop all available while the user inspects account details or history. Opening either window, selecting an account or starting setup must never authorize a use. Keep native text editing for Korean input and screen readers. Recheck the control state after theme changes, scaling, expiry or account refresh.
 
+### Windows release checks for both dialogs
+
+Launch the built tray on a clean Windows desktop using its normal activation context. A development process may load a newer common-controls library and hide an unavailable entry point. Verify that the tray starts and can open settings before replacing an installed copy.
+
+Use synthetic accounts for consent and expiry checks. Inspect Korean and English text, light and dark palettes, and 100%, 150% and 200% scaling. Include an unbroken account name, the complete safety warning and a history long enough to scroll. Verify that changing the selected account or opening history clears partial consent. With settings closed, check for one reminder, one mock redemption and one completion notification. On a live installation only open and close the unselected settings view.
+
 ## Expiring reset credit controls (D38)
 
 Settings → 리셋권 자동 사용 opens a modeless all-account view. Keep the selected account, next observed expiry, consent scope, irreversibility, recent history and a separate global stop visible. Enabling applies to future grants and cannot call the one-credit endpoint. Paste, a stale selection or a previous approval cannot enable it. Show a conditional reminder at ten minutes before expiry and a warning on forced stops, including while the dialog is closed. Expired or cancelled reminders are suppressed. The [core](contract.md#reset-credits) owns admission, scheduling and the durable stop.
