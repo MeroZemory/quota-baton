@@ -472,7 +472,13 @@ fn flush_notices(hwnd: HWND) {
     let notice = notices()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .next(elapsed());
+        .dispatch(elapsed(), || {
+            if FIXTURE_MODE.load(Ordering::Relaxed) {
+                None
+            } else {
+                reset_automation::take_notice()
+            }
+        });
     if let Some(notice) = notice {
         let shown = unsafe { notify_balloon(hwnd, &notice.title, &notice.text, notice.kind) };
         #[cfg(all(debug_assertions, feature = "testkit"))]
@@ -2787,6 +2793,13 @@ fn quit_all(hwnd: HWND) {
         }
     }
 }
+fn open_reset_automation(hwnd: HWND) {
+    if !FIXTURE_MODE.load(Ordering::Relaxed) {
+        set_view(None);
+        reset_automation::open(hwnd);
+    }
+}
+
 fn open_dashboard(hwnd: HWND) {
     let Some(worker) = WORKER.get() else { return };
     refresh_theme(hwnd, true);
@@ -2889,12 +2902,7 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
         },
         HitTarget::Menu { id, action } => match action {
             MenuAction::OpenDashboard => open_dashboard(hwnd),
-            MenuAction::OpenResetAutomation => {
-                if !FIXTURE_MODE.load(Ordering::Relaxed) {
-                    set_view(None);
-                    reset_automation::open(hwnd);
-                }
-            }
+            MenuAction::OpenResetAutomation => open_reset_automation(hwnd),
             MenuAction::OpenConfig => open_config(),
             MenuAction::OpenLogs => open_folder("logs"),
             MenuAction::AddClaude => launch_login(hwnd, "claude".into()),
@@ -4134,7 +4142,10 @@ unsafe extern "system" fn window_proc(
             ) =>
         {
             let target = notices().lock().unwrap_or_else(|e| e.into_inner()).finish();
-            if lparam.0 as u32 == NIN_BALLOONUSERCLICK {
+            let clicked = lparam.0 as u32 == NIN_BALLOONUSERCLICK;
+            if clicked && target == Some(notices::Target::ResetAutomation) {
+                open_reset_automation(hwnd);
+            } else if clicked && target.is_some() {
                 let state = match target {
                     Some(notices::Target::Account(id))
                         if model()
@@ -4582,7 +4593,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_TIMER => {
             if wparam.0 == 38 {
-                reset_automation::tick(hwnd);
+                if !FIXTURE_MODE.load(Ordering::Relaxed) {
+                    reset_automation::tick();
+                }
                 return LRESULT(0);
             }
             if wparam.0 == LOGIN_ANIMATION_TIMER {

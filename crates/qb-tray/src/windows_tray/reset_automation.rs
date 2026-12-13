@@ -372,7 +372,7 @@ impl Model {
     }
 }
 
-fn tick_model() -> Option<(String, bool)> {
+pub(super) fn tick() {
     // This runs on its own timer independently of flyout/dialog visibility.
     MODEL.with(|slot| {
         let mut m = slot.borrow_mut();
@@ -434,6 +434,12 @@ fn tick_model() -> Option<(String, bool)> {
             view::restyle(&m);
         }
         m.notices.extend(notices);
+    });
+}
+
+pub(super) fn take_notice() -> Option<crate::notices::AutomationNotice> {
+    MODEL.with(|slot| {
+        let mut m = slot.try_borrow_mut().ok()?;
         if m.last_notice
             .is_some_and(|at| at.elapsed() < Duration::from_secs(8))
         {
@@ -458,37 +464,35 @@ fn tick_model() -> Option<(String, bool)> {
                         let left = at.signed_duration_since(Utc::now()).num_seconds();
                         left > 300 && left <= 600
                     });
-                if !valid {
+                if !valid
+                    || m.received
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+                {
                     continue;
                 }
+            } else if !DateTime::parse_from_rfc3339(&event.at).is_ok_and(|at| {
+                (0..600).contains(&Utc::now().signed_duration_since(at).num_seconds())
+            }) {
+                continue;
             }
             m.last_notice = Some(Instant::now());
-            return Some((
-                notice_text(&event, &label),
-                matches!(
+            return Some(crate::notices::AutomationNotice {
+                title: tr("리셋권 자동 사용", "Automatic reset credit use"),
+                text: notice_text(&event, &label),
+                forced: matches!(
                     event.kind,
                     Kind::RapidStop | Kind::UncertainStop | Kind::StorageStop | Kind::ClockStop
                 ),
-            ));
+            });
         }
         None
     })
 }
-pub(super) fn tick(owner: HWND) {
-    if let Some((notice, forced)) = tick_model() {
-        unsafe {
-            super::notify_balloon(
-                owner,
-                tr("리셋권 자동 사용", "Automatic reset credit use"),
-                &notice,
-                if forced {
-                    crate::tray_icon::signals::Kind::StoreError
-                } else {
-                    crate::tray_icon::signals::Kind::QuotaCredits
-                },
-            );
-        }
-    }
+
+#[cfg(test)]
+fn tick_model() -> Option<(String, bool)> {
+    tick();
+    take_notice().map(|n| (n.text, n.forced))
 }
 
 pub(super) fn open(owner: HWND) {

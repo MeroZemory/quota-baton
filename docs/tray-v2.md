@@ -615,4 +615,6 @@ Use synthetic accounts for consent and expiry checks. Inspect Korean and English
 
 ## Expiring reset credit controls (D38)
 
+Ordinary notices and automation notices share one Windows notification icon. Wait for the shell’s hide, timeout or click callback before submitting another notice. If a callback never arrives, release the slot after 30 seconds. Recheck reminder eligibility at dispatch. A click on an automation notice opens settings. Invalidating a stale account target must leave its slot occupied until the shell finishes.
+
 Settings → 리셋권 자동 사용 opens a modeless all-account view. Keep the selected account, next observed expiry, consent scope, irreversibility, recent history and a separate global stop visible. Enabling applies to future grants and cannot call the one-credit endpoint. Paste, a stale selection or a previous approval cannot enable it. Show a conditional reminder at ten minutes before expiry and a warning on forced stops, including while the dialog is closed. Expired or cancelled reminders are suppressed. The [core](contract.md#reset-credits) owns admission, scheduling and the durable stop.

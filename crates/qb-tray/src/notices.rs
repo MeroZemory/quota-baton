@@ -20,6 +20,13 @@ pub enum Target {
     Account(String),
     Provider(String),
     Core,
+    ResetAutomation,
+}
+
+pub struct AutomationNotice {
+    pub title: &'static str,
+    pub text: String,
+    pub forced: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -40,7 +47,9 @@ pub struct Presentation {
 pub struct Controller {
     debounce: signals::Debouncer,
     pending: VecDeque<Notice>,
-    active: Option<(Duration, Notice)>,
+    // A snapshot can invalidate the click target before the shell releases the icon.
+    active: Option<Notice>,
+    shown_at: Option<Duration>,
     presentation: Presentation,
 }
 
@@ -66,6 +75,7 @@ impl Default for Controller {
             debounce: signals::Debouncer::default(),
             pending: VecDeque::new(),
             active: None,
+            shown_at: None,
             presentation: presentation(Badge::Error, 0),
         }
     }
@@ -169,7 +179,7 @@ impl Controller {
                 if self
                     .active
                     .as_ref()
-                    .is_some_and(|(_, n)| n.target == Target::Account(account.id.clone()))
+                    .is_some_and(|n| n.target == Target::Account(account.id.clone()))
                 {
                     self.active = None;
                 }
@@ -377,8 +387,8 @@ impl Controller {
                 && (notice.target == Target::Core
                     || current.contains(&(notice.target.clone(), notice.kind)))
         });
-        if self.active.as_ref().is_some_and(|(_, notice)| {
-            notice.target != Target::Core
+        if self.active.as_ref().is_some_and(|notice| {
+            !matches!(notice.target, Target::Core | Target::ResetAutomation)
                 && !current.contains(&(notice.target.clone(), notice.kind))
         }) {
             self.active = None;
@@ -445,32 +455,59 @@ impl Controller {
         });
     }
 
-    /// Never show stale account notices while the core is unavailable. Shell
-    /// hide/timeout/click completes active notices; fallback handles missing callbacks.
-    pub fn next(&mut self, elapsed: Duration) -> Option<Notice> {
-        if self.presentation.badge == Badge::Error {
-            return None;
-        }
-        if self.active.as_ref().is_some_and(|(at, _)| {
+    /// The shell identifies callbacks by icon only. Take a time-sensitive reminder
+    /// from its monitor only when the icon is free, so it can recheck eligibility.
+    pub fn dispatch(
+        &mut self,
+        elapsed: Duration,
+        take_automation: impl FnOnce() -> Option<AutomationNotice>,
+    ) -> Option<Notice> {
+        if self.shown_at.is_some_and(|at| {
             elapsed
-                .checked_sub(*at)
+                .checked_sub(at)
                 .is_none_or(|age| age < BALLOON_FALLBACK)
         }) {
             return None;
         }
-        self.active = None;
-        self.pending.retain(|notice| {
-            elapsed
-                .checked_sub(notice.queued_at)
-                .is_none_or(|age| age < Duration::from_secs(600))
-        });
-        let notice = self.pending.pop_front()?;
-        self.active = Some((elapsed, notice.clone()));
+        self.finish();
+        let notice = if let Some(automation) = take_automation() {
+            Notice {
+                target: Target::ResetAutomation,
+                kind: if automation.forced {
+                    Kind::StoreError
+                } else {
+                    Kind::QuotaCredits
+                },
+                title: automation.title.to_owned(),
+                text: automation.text,
+                queued_at: elapsed,
+            }
+        } else {
+            // The independent automation monitor can still report a safety stop
+            // when the ordinary account snapshot is unavailable.
+            if self.presentation.badge == Badge::Error {
+                return None;
+            }
+            self.pending.retain(|notice| {
+                elapsed
+                    .checked_sub(notice.queued_at)
+                    .is_none_or(|age| age < Duration::from_secs(600))
+            });
+            self.pending.pop_front()?
+        };
+        self.active = Some(notice.clone());
+        self.shown_at = Some(elapsed);
         Some(notice)
     }
 
+    #[cfg(test)]
+    fn next(&mut self, elapsed: Duration) -> Option<Notice> {
+        self.dispatch(elapsed, || None)
+    }
+
     pub fn finish(&mut self) -> Option<Target> {
-        self.active.take().map(|(_, n)| n.target)
+        self.shown_at = None;
+        self.active.take().map(|n| n.target)
     }
 }
 
@@ -862,6 +899,7 @@ mod tests {
             assert_eq!(c.next(Duration::ZERO).unwrap().kind, Kind::Relogin);
             observe(&mut c, &muted, 1);
             assert!(c.active.is_none() && c.pending.is_empty());
+            assert_eq!(c.finish(), None);
             assert_eq!(c.presentation().badge, Badge::Normal);
             assert!(c.next(Duration::from_secs(1)).is_none(), "{plan}/{health}");
             let view = projection(&muted, SystemTime::now()).unwrap();
@@ -907,6 +945,7 @@ mod tests {
                     c.pending.is_empty() && c.active.is_none(),
                     "{kind:?}/{plan}/{health}"
                 );
+                assert_eq!(c.finish(), None);
             }
             observe(&mut c, &active, 3);
             assert_eq!(c.next(Duration::from_secs(3)).unwrap().kind, Kind::Relogin);
@@ -1022,6 +1061,7 @@ mod tests {
             s.accounts[0].user_state = state.into();
             observe(&mut c, &s, 1);
             assert!(c.active.is_none() && c.pending.is_empty());
+            assert_eq!(c.finish(), None);
             assert_eq!(c.presentation().badge, Badge::Normal);
             s.accounts[0].user_state = "active".into();
             s.accounts[0].health = json!({"kind":"ready"});
@@ -1094,6 +1134,77 @@ mod tests {
         observe(&mut c, &s, 1800);
         assert!(c.next(Duration::from_secs(1800)).is_some());
     }
+    #[test]
+    fn d38_automation_and_account_balloons_keep_their_own_click_targets() {
+        let mut c = Controller::default();
+        let s = snapshot(json!({"kind":"needs_relogin"}), "active", Some(1));
+        observe(&mut c, &s, 0);
+        let account = Target::Account("cx-synthetic".into());
+        assert_eq!(c.next(Duration::ZERO).unwrap().target, account);
+        assert!(
+            c.dispatch(Duration::from_secs(1), || panic!(
+                "reminder taken while busy"
+            ))
+            .is_none()
+        );
+        assert_eq!(c.finish(), Some(account));
+        c.restarted(Duration::from_secs(2));
+        let warning = c
+            .dispatch(Duration::from_secs(2), || {
+                Some(AutomationNotice {
+                    title: "Automation",
+                    text: "Scheduled".into(),
+                    forced: false,
+                })
+            })
+            .unwrap();
+        assert_eq!(warning.target, Target::ResetAutomation);
+        observe(&mut c, &s, 3);
+        assert!(c.next(Duration::from_secs(3)).is_none());
+        assert_eq!(c.finish(), Some(Target::ResetAutomation));
+        assert_eq!(
+            c.next(Duration::from_secs(3)).unwrap().kind,
+            Kind::CoreRestart
+        );
+        assert_eq!(c.finish(), Some(Target::Core));
+    }
+
+    #[test]
+    fn d38_muted_balloon_waits_for_shell_and_missing_callbacks_expire() {
+        let mut c = Controller::default();
+        let mut s = snapshot(json!({"kind":"needs_relogin"}), "active", Some(1));
+        observe(&mut c, &s, 0);
+        assert_eq!(c.next(Duration::ZERO).unwrap().kind, Kind::Relogin);
+        s.accounts[0].user_state = "paused".into();
+        observe(&mut c, &s, 1);
+        assert!(
+            c.dispatch(Duration::from_secs(1), || panic!(
+                "shell still owns the icon"
+            ))
+            .is_none()
+        );
+        assert_eq!(c.finish(), None);
+        c.unavailable(1);
+        let stop = c
+            .dispatch(Duration::from_secs(2), || {
+                Some(AutomationNotice {
+                    title: "Automation",
+                    text: "Stopped".into(),
+                    forced: true,
+                })
+            })
+            .unwrap();
+        assert_eq!(stop.kind, Kind::StoreError);
+        c.restarted(Duration::from_secs(3));
+        observe(&mut c, &s, 3);
+        assert!(c.next(Duration::from_secs(31)).is_none());
+        assert_eq!(
+            c.next(Duration::from_secs(32)).unwrap().kind,
+            Kind::CoreRestart
+        );
+        assert_eq!(c.finish(), Some(Target::Core));
+    }
+
     #[test]
     fn balloons_are_serialized_and_burst_data_never_becomes_user_text() {
         let mut c = Controller::default();
