@@ -489,6 +489,11 @@ async fn codex_http_workers_share_counts_but_cannot_replace_the_session_model() 
     for (n, (model, marker, expected)) in [
         ("main", None, "main"),
         (
+            "child-no-header",
+            Some(("x-openai-subagent", "collab_spawn")),
+            "main",
+        ),
+        (
             "worker",
             Some(("x-openai-subagent", "collab_spawn")),
             "main",
@@ -499,12 +504,15 @@ async fn codex_http_workers_share_counts_but_cannot_replace_the_session_model() 
             "main",
         ),
         ("next-main", None, "next-main"),
+        ("sk-private", None, "next-main"),
     ]
     .into_iter()
     .enumerate()
     {
         let mut reply = ScriptedResponse::json(StatusCode::OK, r#"{"output":[]}"#);
-        reply.headers.insert("openai-model", model.parse().unwrap());
+        if matches!(model, "worker" | "explorer") {
+            reply.headers.insert("openai-model", model.parse().unwrap());
+        }
         fake.state.push(reply);
         let mut request = h
             .client

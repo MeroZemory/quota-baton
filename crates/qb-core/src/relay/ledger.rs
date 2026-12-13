@@ -216,7 +216,16 @@ impl Completion {
         if !self.dashboard_child
             && let Some(key) = &self.dashboard_key
         {
-            self.observability.dashboard().response_model(key, value);
+            // Some Codex HTTP responses omit openai-model. Reuse the bounded
+            // request model in that case. The dashboard validates both sources.
+            let model = value.or_else(|| {
+                if self.record.family == "codex" && self.record.transport == "http" {
+                    self.accounting_model()
+                } else {
+                    None
+                }
+            });
+            self.observability.dashboard().response_model(key, model);
         }
     }
     pub fn elapsed_ms(&self) -> u64 {
@@ -261,7 +270,7 @@ impl Completion {
         self.binding = None;
     }
 
-    /// Bounded request metadata for accounting only: never changes routing/admission.
+    /// Bounded request metadata for accounting and display. Never changes routing or admission.
     pub fn accounting_http_model(&mut self, headers: &HeaderMap, prefix: &[u8]) {
         self.accounting_model_hint = (self.record.family == "codex"
             && self.record.transport == "http"
