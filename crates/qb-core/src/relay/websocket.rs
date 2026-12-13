@@ -246,7 +246,9 @@ async fn redial_same_account(
     {
         return Err(failure);
     }
-    if let Some(key) = context.session.key.as_deref() {
+    if !super::ledger::codex_child_request(&context.headers)
+        && let Some(key) = context.session.key.as_deref()
+    {
         relay.observability.dashboard().response_model(
             key,
             response
@@ -1243,12 +1245,14 @@ async fn upgrade_inner(
             .observability
             .dashboard()
             .evidence(key, &parts.headers, launcher_label);
-        state.observability.dashboard().response_model(
-            key,
-            upstream_headers
-                .get("openai-model")
-                .and_then(|v| v.to_str().ok()),
-        );
+        if !super::ledger::codex_child_request(&parts.headers) {
+            state.observability.dashboard().response_model(
+                key,
+                upstream_headers
+                    .get("openai-model")
+                    .and_then(|v| v.to_str().ok()),
+            );
+        }
     }
     let forwarded = headers::filtered(&upstream_headers, false);
     let close_after_response = {

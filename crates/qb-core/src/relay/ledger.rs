@@ -15,6 +15,12 @@ use crate::{
     session::Session,
 };
 
+// Codex can reuse the root session ID for worker requests. These markers
+// affect the displayed model only, never identity, placement or accounting.
+pub(super) fn codex_child_request(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-openai-subagent") || headers.contains_key("x-codex-parent-thread-id")
+}
+
 pub(in crate::relay) struct Completion {
     // Request-local advisory input only; never part of RequestRecord or identity.
     root_hint: Option<crate::boxes::RootHint>,
@@ -24,6 +30,7 @@ pub(in crate::relay) struct Completion {
     pub dashboard_enabled: bool,
     pub dashboard_label: Option<crate::dashboard::labels::MemoryLabel>,
     dashboard_key: Option<String>,
+    dashboard_child: bool,
     dashboard_client: crate::dashboard::ClientView,
     pub(super) dashboard_request: Option<crate::dashboard::runtime::RequestGuard>,
     pub burst_client: Option<crate::burst::Identity>,
@@ -69,6 +76,7 @@ impl Completion {
                 None
             },
             dashboard_key: None,
+            dashboard_child: provider == Provider::Codex && codex_child_request(headers),
             dashboard_client: crate::dashboard::ClientView::from_headers(
                 headers.get("originator").and_then(|v| v.to_str().ok()),
                 headers.get("user-agent").and_then(|v| v.to_str().ok()),
@@ -205,7 +213,9 @@ impl Completion {
         self.dashboard_request.as_ref().map(|guard| guard.pacing())
     }
     pub fn dashboard_model(&self, value: Option<&str>) {
-        if let Some(key) = &self.dashboard_key {
+        if !self.dashboard_child
+            && let Some(key) = &self.dashboard_key
+        {
             self.observability.dashboard().response_model(key, value);
         }
     }

@@ -483,6 +483,110 @@ async fn r7_http_authenticated_views_strip_private_label_and_preserve_upstream_b
 }
 
 #[tokio::test]
+async fn codex_http_workers_share_counts_but_cannot_replace_the_session_model() {
+    let fake = ScriptedUpstream::start().await.unwrap();
+    let h = Harness::new(&fake.url).await;
+    for (n, (model, marker, expected)) in [
+        ("main", None, "main"),
+        (
+            "worker",
+            Some(("x-openai-subagent", "collab_spawn")),
+            "main",
+        ),
+        (
+            "explorer",
+            Some(("x-codex-parent-thread-id", "parent")),
+            "main",
+        ),
+        ("next-main", None, "next-main"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut reply = ScriptedResponse::json(StatusCode::OK, r#"{"output":[]}"#);
+        reply.headers.insert("openai-model", model.parse().unwrap());
+        fake.state.push(reply);
+        let mut request = h
+            .client
+            .post(format!("http://{}/v1/responses", h.servers.data_addr))
+            .bearer_auth(CLIENT)
+            .header("session-id", SID);
+        if let Some((key, value)) = marker {
+            request = request.header(key, value);
+        }
+        let response = request
+            .json(&json!({"model":model,"input":[]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+        assert_eq!(h.settled(n as u64 + 1).await["model"], expected);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn codex_ws_worker_handshake_and_turn_cannot_replace_the_session_model() {
+    let fake = WebSocketUpstream::start().await.unwrap();
+    fake.state.set_echo(false);
+    let h = Harness::new(&fake.url).await;
+    for (n, model) in ["main", "worker"].into_iter().enumerate() {
+        let mut headers = HeaderMap::new();
+        headers.insert("openai-model", format!("{model}-header").parse().unwrap());
+        fake.state.set_success_headers(headers);
+        fake.state.push_reply([
+            Message::text(
+                r#"{"type":"response.created","response":{"id":"test","status":"in_progress"}}"#,
+            ),
+            Message::text(
+                r#"{"type":"response.completed","response":{"id":"test","status":"completed"}}"#,
+            ),
+        ]);
+        let mut request = format!("ws://{}/v1/responses", h.servers.data_addr)
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("authorization", format!("Bearer {CLIENT}").parse().unwrap());
+        headers.insert("session-id", SID.parse().unwrap());
+        if n == 1 {
+            headers.insert("x-openai-subagent", "collab_spawn".parse().unwrap());
+        }
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        if n == 1 {
+            assert_eq!(
+                h.get(&format!("sessions/{}", Harness::id())).await["model"],
+                "main"
+            );
+        }
+        socket
+            .send(Message::text(
+                json!({"type":"response.create","model":model,"input":[]}).to_string(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = socket.next().await {
+                if event
+                    .unwrap()
+                    .to_text()
+                    .unwrap()
+                    .contains("response.completed")
+                {
+                    return;
+                }
+            }
+            panic!("missing completion");
+        })
+        .await
+        .unwrap();
+        assert_eq!(h.settled(n as u64 + 1).await["model"], "main");
+        socket.close(None).await.unwrap();
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn r7_websocket_socket_is_not_request_and_duplicate_labels_never_reach_fake() {
     let fake = WebSocketUpstream::start().await.unwrap();
     fake.state.set_echo(false);
