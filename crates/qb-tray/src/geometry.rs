@@ -3130,11 +3130,6 @@ fn session(
         id: row.id.clone(),
         rect: r,
     });
-    b.tooltip(rect(r.left + 12., r.top, 16., 35.), row.dot.clone());
-    b.tooltip(
-        rect(r.left + 28., r.top, 268., 35.),
-        row.label_source.clone(),
-    );
     let key = format!("session:{}", row.id);
     if row.selected {
         b.fill(r, Color::Select, 0.);
@@ -3171,12 +3166,29 @@ fn session(
             rect: hit,
             target: Target::Session(row.id.clone()),
             enabled: true,
-            tooltip: Some(row.label_source.clone()),
+            tooltip: None,
         });
     }
     let mut x = r.left + 12.;
     for (key, _, cw) in columns {
         let cr = rect(x, r.top + 7., *cw, 20.);
+        // Use the same adaptive column widths as painting. The row target
+        // owns clicks only, and controls registered below override memo text.
+        let cell = rect(x, r.top, *cw, height(r));
+        let tip = match key {
+            SortKey::Status => row.dot.clone(),
+            SortKey::Session => row.label_source.clone(),
+            SortKey::Client => format!("{} · {}", row.client, row.short_id),
+            SortKey::Account => format!("{} · {}", row.account, row.account_provider),
+            SortKey::Model => row.model.clone(),
+            SortKey::Start => String::new(), // The compact date has its own tooltip.
+            SortKey::LastActivity => row.activity.clone(),
+            SortKey::Requests => row.requests.clone(),
+            SortKey::Memo => row.memo.clone(),
+        };
+        if !tip.is_empty() {
+            b.tooltip(cell, tip);
+        }
         match key {
             SortKey::Status => {
                 let dot = rect(x + 2., r.top + 13., 8., 8.);
@@ -3267,11 +3279,6 @@ fn session(
                 }
             }
             SortKey::Memo if row.routing.is_some() || row.quota_wait.is_some() => {
-                let cell = rect(cr.left, r.top, *cw, 35.);
-                if !row.memo.is_empty() {
-                    // Specific action explanations take precedence over the cell.
-                    b.tooltip(cell, row.memo.clone());
-                }
                 session_controls(b, row, cell, clock);
                 let used = session_control_layout(b, row, *cw, clock)
                     .last()
@@ -4273,6 +4280,62 @@ mod n5c_session_control_tests {
             id,
         )
     }
+    #[test]
+    fn session_tooltips_follow_visible_columns_without_changing_row_clicks() {
+        for lang in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
+            crate::i18n::with_language(lang, || {
+                for grouped in [true, false] {
+                    let (mut snapshot, mut state, clock, id) = fixture("recover");
+                    state.grouped = grouped;
+                    let session = &mut snapshot.sessions.sessions[0];
+                    session.routing = None;
+                    session.quota_wait = None;
+                    session.model = Some("gpt-6.3-astra-example-long-model-name".into());
+                    session.label.as_mut().unwrap().source = "codex_workspace".into();
+                    let view = m::project(&snapshot, &mut state, &clock);
+                    let row = &view.flat[0];
+                    for width in [1024., 1680.] {
+                        let scene = Scene::build(&view, &state, [width, 900.], &Metrics::default());
+                        let r = scene.session_rows.iter().find(|r| r.id == id).unwrap().rect;
+                        let y = r.top + 16.;
+                        let label_left = r.left + 12. + 20.;
+                        let tip = |x| scene.tooltip_at(x, y);
+                        assert_eq!(tip(label_left - 1.), Some(row.dot.as_str()));
+                        assert_eq!(tip(label_left), Some(row.label_source.as_str()));
+                        assert_eq!(tip(r.left + 1.), None);
+                        let mut saw_model = false;
+                        for draw in &scene.draw {
+                            let Draw::Text { rect, measure, .. } = draw else {
+                                continue;
+                            };
+                            if !contains(*rect, rect.left, y)
+                                || rect.left >= r.right
+                                || rect.left <= label_left
+                            {
+                                continue;
+                            }
+                            let x = rect.left + 1.;
+                            assert_ne!(tip(x), Some(row.label_source.as_str()));
+                            assert_eq!(scene.hit_test(x, y), Some(&Target::Session(id.clone())));
+                            if measure.text == row.model {
+                                saw_model = true;
+                                assert_eq!(tip(x), Some(row.model.as_str()));
+                            }
+                            if measure.text == row.client {
+                                assert!(tip(x).is_some_and(
+                                    |t| t.contains(&row.client) && t.contains(&row.short_id)
+                                ));
+                            }
+                        }
+                        if width == 1680. {
+                            assert!(saw_model);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn n5c_session_actions_share_whole_painted_hit_and_uia_rects_in_both_languages() {
         for lang in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
