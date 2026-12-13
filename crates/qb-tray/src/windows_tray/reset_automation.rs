@@ -263,7 +263,15 @@ impl Model {
     }
     fn clear(&self) {
         if !self.window.0.is_null() {
-            text(self.window, CONSENT, "");
+            // A deleted phrase can still be restored by Undo even when the
+            // edit is empty. Never carry its undo buffer to another setup.
+            unsafe {
+                use windows::Win32::UI::Controls::EM_EMPTYUNDOBUFFER;
+                let _ = SetDlgItemTextW(self.window, CONSENT, windows::core::w!(""));
+                if let Ok(edit) = GetDlgItem(Some(self.window), CONSENT) {
+                    SendMessageW(edit, EM_EMPTYUNDOBUFFER, None, None);
+                }
+            }
             enabled(self.window, ENABLE, false);
         }
     }
@@ -833,6 +841,69 @@ mod tests {
             assert!(slot.borrow().window.0.is_null());
             *slot.borrow_mut() = Model::default();
         });
+    }
+
+    #[test]
+    fn d38_native_deleted_consent_cannot_be_undone_across_accounts_or_history() {
+        use windows::Win32::UI::Controls::{EM_CANUNDO, EM_SETSEL};
+        open_with_client(None, Some(AdminClient::new(1, "fake-only").unwrap()));
+        let hwnd = MODEL.with(|slot| {
+            let mut m = slot.borrow_mut();
+            let mut s = status();
+            s.accounts.push(Account {
+                id: "cx-other".into(),
+                binding: "other-binding".into(),
+                label: "other@example.invalid".into(),
+                ..s.accounts[0].clone()
+            });
+            m.receiver = None;
+            m.status = Some(s);
+            m.received = Some(Instant::now());
+            m.selected = Some("cx-fake".into());
+            m.rebuild_accounts();
+            m.present();
+            m.window
+        });
+        unsafe {
+            let item = |id| GetDlgItem(Some(hwnd), id).unwrap();
+            let click = |id| {
+                SendMessageW(item(id), BM_CLICK, None, None);
+            };
+            let edit = item(CONSENT);
+            click(SETUP);
+            for history in [false, true] {
+                for c in phrase().encode_utf16() {
+                    SendMessageW(edit, WM_CHAR, Some(WPARAM(c as usize)), None);
+                }
+                assert!(IsWindowEnabled(item(ENABLE)).as_bool());
+                SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                SendMessageW(edit, WM_CLEAR, None, None);
+                assert!(read_consent(hwnd).is_empty());
+                assert_ne!(SendMessageW(edit, EM_CANUNDO, None, None).0, 0);
+                if history {
+                    click(HISTORY);
+                    click(HISTORY);
+                } else {
+                    let list = item(ACCOUNTS);
+                    SendMessageW(list, LB_SETCURSEL, Some(WPARAM(1)), None);
+                    SendMessageW(
+                        hwnd,
+                        WM_COMMAND,
+                        Some(WPARAM(ACCOUNTS as usize | ((LBN_SELCHANGE as usize) << 16))),
+                        Some(LPARAM(list.0 as isize)),
+                    );
+                }
+                assert_eq!(SendMessageW(edit, EM_CANUNDO, None, None).0, 0);
+                click(SETUP);
+                MODEL.with(|slot| assert_eq!(slot.borrow().selected.as_deref(), Some("cx-other")));
+                assert!(IsWindowVisible(edit).as_bool() && IsWindowEnabled(edit).as_bool());
+                SendMessageW(edit, WM_UNDO, None, None);
+                assert!(read_consent(hwnd).is_empty());
+                assert!(!IsWindowEnabled(item(ENABLE)).as_bool());
+            }
+        }
+        close();
+        MODEL.with(|slot| *slot.borrow_mut() = Model::default());
     }
 
     #[test]

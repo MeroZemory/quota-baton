@@ -122,7 +122,10 @@ pub(super) fn ask(owner: HWND, p: &ResetCreditPreview) -> Answer {
     Prompt {
         account: account.clone(),
         scope: format!("{scope} · {expires_label}"),
-        expires: expires.to_utc(),
+        // Retain the dialog's one-minute ceiling across shorter theme checks.
+        expires: expires
+            .to_utc()
+            .min(Utc::now() + chrono::Duration::minutes(1)),
         english: i18n::language() == i18n::UiLanguage::En,
         style: RefCell::default(),
     }
@@ -243,6 +246,16 @@ fn layout(hwnd: HWND, p: &Prompt) -> windows::core::Result<()> {
     Ok(())
 }
 
+fn arm_timer(hwnd: HWND, p: &Prompt) -> windows::core::Result<()> {
+    // The tray resolves its theme asynchronously after WM_SETTINGCHANGE. Check
+    // the cached palette while open, shortening the last tick to the deadline.
+    let wait = (p.expires - Utc::now()).num_milliseconds().clamp(1, 500) as u32;
+    if unsafe { SetTimer(Some(hwnd), 1, wait, None) } == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(())
+}
+
 fn initialize(hwnd: HWND, p: &Prompt) -> windows::core::Result<()> {
     layout(hwnd, p)?;
     unsafe {
@@ -251,12 +264,8 @@ fn initialize(hwnd: HWND, p: &Prompt) -> windows::core::Result<()> {
         SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(CANCEL as usize)), None);
         let edit = GetDlgItem(Some(hwnd), EDIT)?;
         SetWindowSubclass(edit, Some(edit_proc), 1, 0).ok()?;
-        let wait = (p.expires - Utc::now()).num_milliseconds().clamp(1, 60_000) as u32;
-        if SetTimer(Some(hwnd), 1, wait, None) == 0 {
-            return Err(windows::core::Error::from_thread());
-        }
     }
-    Ok(())
+    arm_timer(hwnd, p)
 }
 
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -273,10 +282,20 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         let Some(p) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Prompt).as_ref() else {
             return 0;
         };
+        let tick = msg == WM_TIMER && wp.0 == 1;
+        if (tick || msg == WM_COMMAND) && Utc::now() >= p.expires {
+            let _ = EndDialog(hwnd, EXPIRED);
+            return 1;
+        }
+        if tick && arm_timer(hwnd, p).is_err() {
+            let _ = EndDialog(hwnd, 0);
+            return 1;
+        }
         let current = p.style.borrow().clone();
         if let Some(s) = current {
             if msg == WM_DPICHANGED
-                || (matches!(msg, WM_THEMECHANGED | WM_SETTINGCHANGE) && s.p.dark != style::dark())
+                || ((tick || matches!(msg, WM_THEMECHANGED | WM_SETTINGCHANGE))
+                    && s.p.dark != style::dark())
             {
                 if layout(hwnd, p).is_err() {
                     let _ = EndDialog(hwnd, 0);
@@ -291,9 +310,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         let id = (wp.0 & 0xffff) as i32;
         let event = (wp.0 >> 16) as u32;
-        if (msg == WM_TIMER && wp.0 == 1) || (msg == WM_COMMAND && Utc::now() >= p.expires) {
-            let _ = EndDialog(hwnd, EXPIRED);
-        } else if msg == WM_CLOSE || (msg == WM_COMMAND && id == CANCEL) {
+        if msg == WM_CLOSE || (msg == WM_COMMAND && id == CANCEL) {
             let _ = EndDialog(hwnd, 0);
         } else if msg == WM_COMMAND && id == EDIT && event == EN_CHANGE {
             if let Ok(button) = GetDlgItem(Some(hwnd), USE) {
