@@ -553,10 +553,16 @@ mod r28_claude_reset_tests {
     }
 
     fn persisted_fence(f: &Fixture) -> Value {
-        let files = std::fs::read_dir(f.relay.quota.store.home().join("state/reset-credits"))
+        let dir = f.relay.quota.store.home().join("state/reset-credits");
+        // This global cooldown timestamp is independent of the per-account
+        // request journal. Require both and reject any other JSON file.
+        let stamp = dir.join("last-manual.json");
+        serde_json::from_slice::<chrono::DateTime<chrono::Utc>>(&std::fs::read(&stamp).unwrap())
+            .expect("manual dispatch must record a timestamp before the POST");
+        let files = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter(|path| path != &stamp && path.extension().is_some_and(|ext| ext == "json"))
             .collect::<Vec<_>>();
         assert_eq!(
             files.len(),
