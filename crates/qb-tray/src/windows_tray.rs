@@ -1,5 +1,7 @@
 #[path = "windows_tray/dpi.rs"]
 mod dpi;
+#[path = "windows_tray/reset_automation.rs"]
+mod reset_automation;
 #[path = "windows_tray/reset_confirm.rs"]
 mod reset_confirm;
 
@@ -2887,6 +2889,10 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
         },
         HitTarget::Menu { id, action } => match action {
             MenuAction::OpenDashboard => open_dashboard(hwnd),
+            MenuAction::OpenResetAutomation => {
+                set_view(None);
+                reset_automation::open(hwnd);
+            }
             MenuAction::OpenConfig => open_config(),
             MenuAction::OpenLogs => open_folder("logs"),
             MenuAction::AddClaude => launch_login(hwnd, "claude".into()),
@@ -4573,6 +4579,10 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_TIMER => {
+            if wparam.0 == 38 {
+                reset_automation::tick(hwnd);
+                return LRESULT(0);
+            }
             if wparam.0 == LOGIN_ANIMATION_TIMER {
                 let visible = IsWindowVisible(hwnd).as_bool();
                 sync_login_animation(hwnd, visible);
@@ -4634,6 +4644,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            reset_automation::close();
             let _ = dashboard_window::close_now_on_ui_thread();
             sync_login_animation(hwnd, false);
             if let Some(worker) = WORKER.get() {
@@ -4783,6 +4794,7 @@ pub fn run(
             }
         }
         refresh_theme(hwnd, true);
+        SetTimer(Some(hwnd), 38, 250, None);
         SetTimer(Some(hwnd), 3, 1_000, None);
         SetTimer(Some(hwnd), 1, 60_000, None);
         SetTimer(Some(hwnd), 2, 10_000, None);
@@ -4794,6 +4806,9 @@ pub fn run(
         }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            if reset_automation::preprocess(&message) {
+                continue;
+            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }

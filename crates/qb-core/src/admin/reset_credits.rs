@@ -119,3 +119,26 @@ pub(super) async fn commit(
         Err(value) => refused(value),
     }
 }
+
+pub(super) async fn automation(State(state): State<RuntimeAdmin>) -> Response {
+    match state.relay.quota.automation_status().await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => refused(error),
+    }
+}
+
+pub(super) async fn configure_automation(
+    State(state): State<RuntimeAdmin>,
+    request: Result<Json<qb_proto::reset_automation::Change>, JsonRejection>,
+) -> Response {
+    if state.relay.is_draining() {
+        return refused(Error::Unavailable);
+    }
+    let Ok(Json(change)) = request else {
+        return refused(Error::Stale);
+    };
+    match state.relay.quota.change_automation(change).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => refused(error),
+    }
+}

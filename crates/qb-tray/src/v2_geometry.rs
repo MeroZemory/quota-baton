@@ -167,6 +167,7 @@ pub enum MenuAction {
     Enable,
     Delete,
     OpenDashboard,
+    OpenResetAutomation,
     OpenConfig,
     OpenLogs,
     AddClaude,
@@ -1728,6 +1729,11 @@ fn menu_parts(view: &v2::View, p: &Presentation) -> Option<(f32, Vec<Part>)> {
                     true,
                 ),
                 item(
+                    crate::i18n::static_text("리셋권 자동 사용"),
+                    MenuAction::OpenResetAutomation,
+                    p.core_ok,
+                ),
+                item(
                     crate::i18n::static_text("설정 파일 열기"),
                     MenuAction::OpenConfig,
                     true,
@@ -3279,7 +3285,7 @@ mod tests {
     fn footer_popups_widths_item_sizes_and_anchors() {
         let v = ready_view();
         for (overlay, width, count, height) in [
-            (Overlay::Settings, 240., 3, 32.),
+            (Overlay::Settings, 240., 4, 32.),
             (Overlay::Quit, 300., 2, 52.),
             (Overlay::Add, 300., 3, 32.),
         ] {

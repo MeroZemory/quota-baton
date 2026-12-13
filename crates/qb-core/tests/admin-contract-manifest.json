@@ -368,6 +368,48 @@
       "coverage": "R26 reset-credit typed facts and explicit confirmation graph, entire production file; test-only items excluded. No native markers or blanket JSON/default exemptions."
     },
     {
+      "file": "crates/qb-proto/src/reset_automation.rs",
+      "json": true,
+      "defaults": true,
+      "coverage": "D38 typed opt-in and automatic reset authority. Cover the entire production file."
+    },
+    {
+      "file": "crates/qb-core/src/quota/reset_credits/automation.rs",
+      "json": true,
+      "defaults": true,
+      "coverage": "D38 typed opt-in and automatic reset authority. Cover the entire production file."
+    },
+    {
+      "file": "crates/qb-core/src/quota/reset_credits/automation/book.rs",
+      "json": true,
+      "defaults": true,
+      "coverage": "D38 typed opt-in and automatic reset authority. Cover the entire production file."
+    },
+    {
+      "file": "crates/qb-core/src/quota/reset_credits/automation/eligibility.rs",
+      "json": true,
+      "defaults": true,
+      "coverage": "D38 typed opt-in and automatic reset authority. Cover the entire production file."
+    },
+    {
+      "file": "crates/qb-core/src/quota/reset_credits/automation/schedule.rs",
+      "json": true,
+      "defaults": true,
+      "coverage": "D38 typed opt-in and automatic reset authority. Cover the entire production file."
+    },
+    {
+      "file": "crates/qb-tray/src/client/reset_automation.rs",
+      "json": true,
+      "defaults": true,
+      "coverage": "D38 typed opt-in and automatic reset authority. Cover the entire production file."
+    },
+    {
+      "file": "crates/qb-tray/src/windows_tray/reset_automation.rs",
+      "json": true,
+      "defaults": true,
+      "coverage": "D38 typed opt-in and automatic reset authority. Cover the entire production file."
+    },
+    {
       "file": "crates/qb-proto/src/reset_credit_action.rs",
       "json": true,
       "defaults": true,
@@ -746,7 +788,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 233,
+        "line": 238,
         "rule": "admin-json",
         "snippet": "json!({\"error\": {\r\n                    \"code\": error.code(), \"message\": error.message()\r\n                }})",
         "field": "",
@@ -760,7 +802,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 302,
+        "line": 307,
         "rule": "serde-default",
         "snippet": "default",
         "field": "inherit",
@@ -774,7 +816,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 377,
+        "line": 382,
         "rule": "serde-default",
         "snippet": "default = \"default_drain_timeout\"",
         "field": "drain_timeout_secs",
@@ -788,7 +830,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 613,
+        "line": 618,
         "rule": "admin-json",
         "snippet": "json!({\"changed\":[],\"removed\":[],\"resync\":true})",
         "field": "",
@@ -802,7 +844,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 700,
+        "line": 705,
         "rule": "serde-default",
         "snippet": "default",
         "field": "force",
@@ -830,7 +872,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/dashboard/runtime.rs",
-        "line": 286,
+        "line": 291,
         "rule": "admin-json",
         "snippet": "json!({\"event\":name,\"data\":data})",
         "field": "",
@@ -844,7 +886,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/dashboard/runtime.rs",
-        "line": 546,
+        "line": 551,
         "rule": "admin-json",
         "snippet": "json!({\"event\":event})",
         "field": "",
@@ -858,7 +900,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/dashboard/runtime.rs",
-        "line": 778,
+        "line": 783,
         "rule": "admin-json",
         "snippet": "json!({\"event\":event})",
         "field": "",
@@ -1432,7 +1474,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/lib.rs",
-        "line": 42,
+        "line": 43,
         "rule": "serde-default",
         "snippet": "default",
         "field": "session_key",
@@ -1446,7 +1488,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/lib.rs",
-        "line": 58,
+        "line": 59,
         "rule": "serde-default",
         "snippet": "default",
         "field": "dir",
@@ -1460,7 +1502,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/lib.rs",
-        "line": 60,
+        "line": 61,
         "rule": "serde-default",
         "snippet": "default",
         "field": "activate",
@@ -1474,7 +1516,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/lib.rs",
-        "line": 62,
+        "line": 63,
         "rule": "serde-default",
         "snippet": "default",
         "field": "dry_run",
@@ -1894,7 +1936,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/quota/reset_credits.rs",
-        "line": 848,
+        "line": 946,
         "rule": "serde-default",
         "snippet": "default",
         "field": "_windows_reset",
@@ -1922,7 +1964,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/quota/reset_credits.rs",
-        "line": 25,
+        "line": 35,
         "rule": "serde-default",
         "snippet": "default",
         "field": "claude",
@@ -1964,7 +2006,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/quota/reset_credits.rs",
-        "line": 540,
+        "line": 606,
         "rule": "admin-json",
         "snippet": "json!({\"program\":\"cedar_ember\",\"grant_id\":fence.grant,\"request_id\":fence.request})",
         "field": "",
@@ -1978,7 +2020,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 268,
+        "line": 273,
         "rule": "admin-json",
         "snippet": "json!({\"code\": error.code(), \"message\": error.message()})",
         "field": "",
@@ -1992,7 +2034,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 275,
+        "line": 280,
         "rule": "admin-json",
         "snippet": "json!(\"model_limited\")",
         "field": "",
@@ -2006,7 +2048,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 276,
+        "line": 281,
         "rule": "admin-json",
         "snippet": "json!(retry_after)",
         "field": "",
@@ -2020,7 +2062,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 277,
+        "line": 282,
         "rule": "admin-json",
         "snippet": "json!(earliest_account)",
         "field": "",
@@ -2034,7 +2076,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 278,
+        "line": 283,
         "rule": "admin-json",
         "snippet": "json!(reset_at)",
         "field": "",
@@ -2048,7 +2090,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 280,
+        "line": 285,
         "rule": "admin-json",
         "snippet": "json!({\"error\": detail})",
         "field": "",

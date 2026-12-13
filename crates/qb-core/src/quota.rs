@@ -75,6 +75,7 @@ pub struct UsagePoller {
     profile_semaphore: Semaphore,
     bindings: Mutex<Option<Weak<crate::bindings::BindingTable>>>,
     reset_credits: crate::reset_credits::ResetCredits,
+    automation: reset_credits::automation::Runtime,
 }
 
 pub(crate) struct EventGuard(Weak<UsagePoller>);
@@ -169,6 +170,7 @@ impl UsagePoller {
             profile_semaphore: Semaphore::new(1),
             bindings: Mutex::new(None),
             reset_credits: Default::default(),
+            automation: Default::default(),
         })
     }
     pub(crate) fn set_bindings(&self, bindings: &Arc<crate::bindings::BindingTable>) {
@@ -210,6 +212,7 @@ impl UsagePoller {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
         self.reset_credits.forget(id);
+        self.forget_automation(id);
     }
 
     #[cfg(test)]
@@ -817,14 +820,16 @@ impl UsagePoller {
     pub fn start(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         crate::boxes::spawn(async move {
-            loop {
-                let Some(poller) = weak.upgrade() else {
-                    return;
-                };
-                poller.tick().await;
-                drop(poller);
-                tokio::time::sleep(Duration::from_secs(15)).await;
-            }
+            let automation = Self::run_automation(weak.clone());
+            let polls = async move {
+                loop {
+                    let Some(poller) = weak.upgrade() else { return };
+                    poller.tick().await;
+                    drop(poller);
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+            };
+            tokio::join!(polls, automation);
         })
     }
     pub async fn before_unavailable(&self, provider: Provider) {
@@ -1496,6 +1501,7 @@ mod tests {
 
     include!("quota/profile_tests.rs");
     include!("quota/tests/reset_credit_tests.rs");
+    include!("quota/tests/reset_automation_tests.rs");
     include!("quota/tests/claude_reset_credit_tests.rs");
     include!("quota/tests/reset_credit_admin_tests.rs");
     mod r18_profile_tests;

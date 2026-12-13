@@ -7,7 +7,17 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+pub(super) mod automation;
 mod claude;
+
+struct Verified {
+    account: Account,
+    tokens: crate::accounts::Tokens,
+    inventory: ResetCreditInventory,
+    grant: ResetCreditGrant,
+    valid_until: DateTime<Utc>,
+    automatic: Option<automation::Ticket>,
+}
 
 const DETAILS: &str = "/backend-api/wham/rate-limit-reset-credits";
 const PREVIEW_SECONDS: i64 = 60;
@@ -229,6 +239,16 @@ impl UsagePoller {
         account: &Account,
         tokens: &crate::accounts::Tokens,
     ) -> Result<ResetCreditInventory, Error> {
+        self.reset_details_at(account, tokens, automation::Time::default())
+            .await
+    }
+
+    async fn reset_details_at(
+        &self,
+        account: &Account,
+        tokens: &crate::accounts::Tokens,
+        time: automation::Time,
+    ) -> Result<ResetCreditInventory, Error> {
         let response = self
             .reset_request(
                 account,
@@ -243,22 +263,25 @@ impl UsagePoller {
             .send()
             .await
             .map_err(|_| Error::Unavailable)?;
+        self.check_automation_date(time, &response, &account.id)
+            .await?;
         self.claude_read_status(account, tokens, &response).await?;
         let value = reset_body(response).await?;
         let mut inventory = if account.provider == Provider::Claude {
-            model::claude::parse_details(&value, Utc::now())
+            model::claude::parse_details(&value, time.now())
         } else {
-            model::parse_details(&value, Utc::now())
+            model::parse_details(&value, time.now())
         }
         .map_err(|_| Error::Unavailable)?;
         inventory.grants.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(inventory)
     }
 
-    async fn reset_windows(
+    async fn reset_usage_snapshot(
         &self,
         account: &Account,
         tokens: &crate::accounts::Tokens,
+        time: automation::Time,
     ) -> Result<Value, Error> {
         let response = self
             .reset_request(
@@ -270,11 +293,22 @@ impl UsagePoller {
             .send()
             .await
             .map_err(|_| Error::Unavailable)?;
+        self.check_automation_date(time, &response, &account.id)
+            .await?;
         self.claude_read_status(account, tokens, &response).await?;
         let body = reset_body(response).await?;
         let bytes = serde_json::to_vec(&body).map_err(|_| Error::Unavailable)?;
-        let snapshot = super::parse::snapshot(account.provider, &bytes, Utc::now())
-            .ok_or(Error::Unavailable)?;
+        super::parse::snapshot(account.provider, &bytes, time.now()).ok_or(Error::Unavailable)
+    }
+
+    async fn reset_windows(
+        &self,
+        account: &Account,
+        tokens: &crate::accounts::Tokens,
+    ) -> Result<Value, Error> {
+        let snapshot = self
+            .reset_usage_snapshot(account, tokens, automation::Time::default())
+            .await?;
         // Bind the affected window set, not utilization/receipt timestamps:
         // ordinary traffic cannot change what the user agreed to reset.
         let mut names: Vec<_> = snapshot["windows"]
@@ -520,6 +554,38 @@ impl UsagePoller {
         {
             return Err(Error::Stale);
         }
+        let grant = grant.clone();
+        self.redeem_verified(
+            &mut entry,
+            Verified {
+                account,
+                tokens,
+                inventory,
+                grant,
+                valid_until: valid_until.with_timezone(&Utc),
+                automatic: None,
+            },
+        )
+        .await
+    }
+
+    // Manual and automatic use share exactly one provider request, durable
+    // unknown-outcome fence and read-only reconciliation path.
+    async fn redeem_verified(
+        &self,
+        entry: &mut reset::Entry,
+        verified: Verified,
+    ) -> Result<ResetCreditResult, Error> {
+        let Verified {
+            account,
+            tokens,
+            inventory,
+            grant,
+            valid_until,
+            automatic,
+        } = verified;
+        let id = account.id.clone();
+        let time = automatic.as_ref().map(|a| a.time).unwrap_or_default();
         let selected_clears = inventory
             .claude
             .as_ref()
@@ -564,16 +630,45 @@ impl UsagePoller {
         let current = self.load(&id).await.map_err(|_| Error::Unknown)?;
         if !same_confirmation_account(&current, &account)
             || !reset_account_allowed(&current)
-            || Utc::now() >= valid_until
-            || claude::choose(&inventory, Some(&preview.wire.grant.id), Utc::now()).ok()
-                != Some(&preview.wire.grant)
+            || time.now() >= valid_until
+            || claude::choose(&inventory, Some(&grant.id), time.now()).ok() != Some(&grant)
         {
             fence.outcome = ResetCreditOutcome::NothingToReset;
             self.reset_fence(&id, Some(fence)).await?;
             return Err(Error::Stale);
         }
+        let approval = self
+            .authorize_reset_send(&account, automatic.as_ref(), valid_until)
+            .await;
+        let mut guard = match approval {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                // The HTTP future has not been constructed. There was no send.
+                fence.outcome = ResetCreditOutcome::NothingToReset;
+                self.reset_fence(&id, Some(fence)).await?;
+                return Err(e);
+            }
+        };
+        // A slow journal write or runtime suspension must not extend approval.
+        if self.store.writes_stopped() || time.now() >= valid_until {
+            drop(guard);
+            fence.outcome = ResetCreditOutcome::NothingToReset;
+            self.reset_fence(&id, Some(fence)).await?;
+            if let Some(ticket) = automatic.as_ref() {
+                self.finish_automatic(&id, ticket, ResetCreditOutcome::NothingToReset)
+                    .await?;
+            }
+            return Err(Error::Stale);
+        }
+        let mut future = std::pin::pin!(request.send());
+        let response = std::future::poll_fn(|cx| {
+            let result = future.as_mut().poll(cx);
+            drop(guard.take());
+            result
+        })
+        .await;
         let (outcome, claude_result) = if account.provider == Provider::Claude {
-            match request.send().await {
+            match response {
                 Ok(response) => {
                     self.claude_reset_response(&account, &tokens, response)
                         .await
@@ -581,7 +676,7 @@ impl UsagePoller {
                 Err(_) => (ResetCreditOutcome::Unknown, None),
             }
         } else {
-            let outcome = match request.send().await {
+            let outcome = match response {
                 Ok(response) => match reset_body(response).await {
                     Ok(value) => serde_json::from_value::<Redemption>(value)
                         .map(|reply| {
@@ -602,6 +697,9 @@ impl UsagePoller {
         // If terminal persistence fails the durable pre-send Unknown remains.
         if self.reset_fence(&id, Some(fence)).await.is_err() {
             return Err(Error::Unknown);
+        }
+        if let Some(ticket) = automatic.as_ref() {
+            self.finish_automatic(&id, ticket, outcome).await?;
         }
         let refreshed = if claude_result
             .as_ref()

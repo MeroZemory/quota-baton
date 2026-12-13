@@ -186,6 +186,11 @@ fn runtime_router(state: RuntimeAdmin) -> Router {
             .route("/admin/v1/events", axum::routing::get(runtime_events))
             .route("/admin/v1/accounts/{id}/{action}", post(account_action))
             .route(
+                "/admin/v1/reset-credits/automation",
+                axum::routing::get(reset_credits::automation)
+                    .post(reset_credits::configure_automation),
+            )
+            .route(
                 "/admin/v1/accounts/{id}/reset-credits",
                 axum::routing::get(reset_credits::cached),
             )

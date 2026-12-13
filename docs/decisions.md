@@ -1054,3 +1054,10 @@ A user starting several moves should not have to restart a valid operation just 
 **Emergency stop (user direction, design choice A).** Stop discretionary switches for healthy sessions. Continue same-account traffic. Allow individually proven necessary recoveries one at a time, subject to the existing hard policy, eligibility and incident checks. Protect forced recovery from optimizer starvation. The operator controls resumption after a manual stop.
 
 **Scope.** This changes the design goal for quota optimization. The [proposed mechanism](account-routing-design.md#auto) still needs validation. The current [routing contract](contract.md#c72-explicit-root-session-routing-intent) retains D20 permissions and observation-only forecasting. No reset-credit redemption, additional paid usage, or change of model or effort is authorized by this decision.
+
+<a id="d38"></a>
+## D38. Expiring reset credits with standing per-account consent (2026-12-13)
+
+A user missed an early morning expiry. Allow a user to protect future expiring grants on selected accounts while keeping manual inspection read-only. The user chose a single tray settings view for all accounts, default off, warnings, typed consent, a ten-minute notice and a five-minute recheck. A second attempted use in quick succession must be blocked, disable automation and warn the user.
+
+The initial engineering thresholds are 5% used in at least one affected window that resets after expiry, and a rolling hour across accounts. A nearly full short window can coexist with substantial weekly usage. A regular reset before the grant expires cannot by itself justify spending it. These are conservative product choices. Provider billing, grant effects and future work cannot be inferred from a meter. [C9.1](contract.md#reset-credits) defines eligibility, identity, timing and recovery. The [settings guide](user-guide.md) gives examples.

@@ -18,6 +18,9 @@ pub mod login;
 #[path = "client/reset_credits.rs"]
 pub mod reset_credits;
 
+#[path = "client/reset_automation.rs"]
+pub mod reset_automation;
+
 #[path = "client/history.rs"]
 mod history;
 

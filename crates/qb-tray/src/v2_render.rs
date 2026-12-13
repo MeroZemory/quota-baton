@@ -1753,6 +1753,7 @@ fn menu_glyph(action: &g::MenuAction) -> &'static str {
         g::MenuAction::Enable => "\u{e8fb}",
         g::MenuAction::Delete => "\u{e74d}",
         g::MenuAction::OpenDashboard => "\u{e9d9}",
+        g::MenuAction::OpenResetAutomation => "\u{e787}",
         g::MenuAction::OpenConfig => "\u{e8a5}",
         g::MenuAction::OpenLogs => "\u{e838}",
         g::MenuAction::AddClaude | g::MenuAction::AddCodex => "\u{e710}",
