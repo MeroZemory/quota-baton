@@ -5,7 +5,11 @@ pub(super) mod style;
 use chrono::{DateTime, Utc};
 use qb_proto::{reset_credit_action::ResetCreditPreview, reset_credits::ResetCreditType};
 use qb_tray::{client::reset_credits::claude_label, i18n};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use style::{Font, Style};
 use windows::{
     Win32::{
@@ -41,10 +45,42 @@ pub(super) enum Answer {
     Use,
 }
 
+struct Deadline {
+    utc: DateTime<Utc>,
+    monotonic: Instant,
+}
+
+impl Deadline {
+    fn new(expires: DateTime<Utc>) -> Self {
+        Self::at(expires, Instant::now(), Utc::now())
+    }
+
+    // Fix the maximum lifetime once. A clock rollback or a timer rearm must
+    // never extend the initial preview lifetime or the one-minute ceiling.
+    fn at(expires: DateTime<Utc>, start: Instant, now: DateTime<Utc>) -> Self {
+        let utc = expires.min(now + chrono::Duration::minutes(1));
+        Self {
+            utc,
+            monotonic: start + (utc - now).to_std().unwrap_or_default(),
+        }
+    }
+
+    fn remaining_at(&self, now: DateTime<Utc>, instant: Instant) -> Duration {
+        (self.utc - now)
+            .to_std()
+            .unwrap_or_default()
+            .min(self.monotonic.saturating_duration_since(instant))
+    }
+
+    fn remaining(&self) -> Duration {
+        self.remaining_at(Utc::now(), Instant::now())
+    }
+}
+
 struct Prompt {
     account: String,
     scope: String,
-    expires: DateTime<Utc>,
+    deadline: Deadline,
     english: bool,
     style: RefCell<Option<Rc<Style>>>,
 }
@@ -69,8 +105,7 @@ impl Prompt {
     }
 
     fn show(&self, owner: Option<HWND>) -> Answer {
-        let left = self.expires - Utc::now();
-        if left.num_milliseconds() <= 0 {
+        if self.deadline.remaining().as_millis() == 0 {
             return Answer::Expired;
         }
         // SAFETY: DialogBox runs synchronously on this thread. The
@@ -86,7 +121,7 @@ impl Prompt {
         };
         match result {
             EXPIRED => Answer::Expired,
-            n if n == USE as isize && self.expires > Utc::now() => Answer::Use,
+            n if n == USE as isize && !self.deadline.remaining().is_zero() => Answer::Use,
             _ => Answer::Cancel,
         }
     }
@@ -122,10 +157,7 @@ pub(super) fn ask(owner: HWND, p: &ResetCreditPreview) -> Answer {
     Prompt {
         account: account.clone(),
         scope: format!("{scope} · {expires_label}"),
-        // Retain the dialog's one-minute ceiling across shorter theme checks.
-        expires: expires
-            .to_utc()
-            .min(Utc::now() + chrono::Duration::minutes(1)),
+        deadline: Deadline::new(expires.to_utc()),
         english: i18n::language() == i18n::UiLanguage::En,
         style: RefCell::default(),
     }
@@ -249,7 +281,7 @@ fn layout(hwnd: HWND, p: &Prompt) -> windows::core::Result<()> {
 fn arm_timer(hwnd: HWND, p: &Prompt) -> windows::core::Result<()> {
     // The tray resolves its theme asynchronously after WM_SETTINGCHANGE. Check
     // the cached palette while open, shortening the last tick to the deadline.
-    let wait = (p.expires - Utc::now()).num_milliseconds().clamp(1, 500) as u32;
+    let wait = p.deadline.remaining().as_millis().clamp(1, 500) as u32;
     if unsafe { SetTimer(Some(hwnd), 1, wait, None) } == 0 {
         return Err(windows::core::Error::from_thread());
     }
@@ -283,7 +315,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return 0;
         };
         let tick = msg == WM_TIMER && wp.0 == 1;
-        if (tick || msg == WM_COMMAND) && Utc::now() >= p.expires {
+        if (tick || msg == WM_COMMAND) && p.deadline.remaining().is_zero() {
             let _ = EndDialog(hwnd, EXPIRED);
             return 1;
         }
@@ -334,6 +366,22 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 mod tests {
     use super::*;
 
+    #[test]
+    fn clock_rollback_cannot_extend_confirmation() {
+        let start = Instant::now();
+        let now = DateTime::<Utc>::UNIX_EPOCH;
+        let earlier = now - chrono::Duration::hours(1);
+        for (preview, limit) in [(7, 7), (120, 60)] {
+            let expires = now + chrono::Duration::seconds(preview);
+            let deadline = Deadline::at(expires, start, now);
+            let end = start + Duration::from_secs(limit);
+            let last = Duration::from_millis(1);
+            assert_eq!(deadline.remaining_at(earlier, end - last), last);
+            assert!(deadline.remaining_at(earlier, end).is_zero());
+            assert!(deadline.remaining_at(expires, start).is_zero());
+        }
+    }
+
     // Isolated native UI probe: no account client, preview token or commit path.
     #[test]
     #[ignore = "driven by the synthetic Windows dialog check"]
@@ -351,7 +399,9 @@ mod tests {
             } else {
                 "Codex · 만료: 12/13 07:20 (7시간 후)".into()
             },
-            expires: Utc::now() + chrono::Duration::seconds(if mode == "expiry" { 2 } else { 30 }),
+            deadline: Deadline::new(
+                Utc::now() + chrono::Duration::seconds(if mode == "expiry" { 2 } else { 30 }),
+            ),
             style: RefCell::default(),
         };
         let expected = match mode.as_str() {
