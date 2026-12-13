@@ -1,31 +1,50 @@
-// Standard dialog units. Captions are populated in the current UI language.
-// WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT
-260 DIALOG 0, 0, 284, 139
-STYLE 0x80C808C0
+// Manual one-credit confirmation. Layout is measured after localization.
+// Keep the instruction immediately before the native edit for accessibility.
+260 DIALOG 0, 0, 272, 158
+STYLE 0x82C808C0
 CAPTION "quota-baton"
 FONT 10, "Segoe UI"
 BEGIN
-    LTEXT "", 101, 12, 10, 260, 25, 0x00000080
-    LTEXT "", 102, 12, 38, 260, 27, 0x00000080
-    LTEXT "", 104, 12, 67, 260, 12, 0x00000080
-    EDITTEXT 103, 12, 82, 260, 17, 0x00810080
-    PUSHBUTTON "", 105, 76, 108, 118, 21, 0x08010000
-    DEFPUSHBUTTON "", 2, 200, 108, 72, 21, 0x00010000
+    LTEXT "", 101, 0, 0, 1, 1, 0x00002080
+    LTEXT "", 106, 0, 0, 1, 1, 0x00002080
+    LTEXT "", 102, 0, 0, 1, 1, 0x00002080
+    LTEXT "", 107, 0, 0, 1, 1, 0x00002080
+    LTEXT "", 104, 0, 0, 1, 1, 0x00002080
+    CONTROL "", 103, "Edit", 0x00010080, 0, 0, 1, 1
+    CONTROL "", 2, "Button", 0x0001000B, 0, 0, 1, 1
+    CONTROL "", 105, "Button", 0x0801000B, 0, 0, 1, 1
 END
-// D38: modeless all-account automation settings. Consent edit has no default submit.
-262 DIALOG 0, 0, 420, 306
-STYLE 0x80C808C0
+// Modeless settings. Runtime layout uses device-independent pixels. Native
+// list strings expose the same identity and state as the owner-drawn rows.
+262 DIALOG 0, 0, 390, 275
+STYLE 0x82C808C0
 CAPTION "quota-baton"
 FONT 10, "Segoe UI"
 BEGIN
-    LTEXT "", 401, 12, 10, 396, 40, 0x00000080
-    LISTBOX 402, 12, 52, 396, 57, 0x00A10001
-    EDITTEXT 403, 12, 114, 396, 88, 0x00A10844
-    LTEXT "", 404, 12, 209, 396, 15, 0x00000080
-    EDITTEXT 405, 12, 227, 180, 18, 0x00810080
-    PUSHBUTTON "", 406, 200, 226, 208, 21, 0x08010000
-    PUSHBUTTON "", 407, 12, 252, 118, 21, 0x00010000
-    PUSHBUTTON "", 408, 138, 252, 130, 21, 0x00010000
-    PUSHBUTTON "", 409, 276, 252, 132, 21, 0x00010000
-    DEFPUSHBUTTON "", 2, 326, 278, 82, 21, 0x00010000
+    LTEXT "", 415, 0, 0, 1, 1, 0x00000080
+    LTEXT "", 401, 0, 0, 1, 1, 0x00000080
+    CONTROL "", 408, "Button", 0x0001000B, 0, 0, 1, 1
+    LTEXT "", 416, 0, 0, 1, 1, 0x00000080
+    CONTROL "", 409, "Button", 0x0001000B, 0, 0, 1, 1
+    CONTROL "", 402, "ListBox", 0x00210151, 0, 0, 1, 1
+    CONTROL "", 418, "Static", 0x0000000D, 0, 0, 1, 1
+    LTEXT "", 417, 0, 0, 1, 1, 0x00000080
+    LTEXT "", 420, 0, 0, 1, 1, 0x00000080
+    LTEXT "", 421, 0, 0, 1, 1, 0x00000080
+    LTEXT "", 422, 0, 0, 1, 1, 0x00000080
+    LTEXT "", 423, 0, 0, 1, 1, 0x00000080
+    LTEXT "", 424, 0, 0, 1, 1, 0x00000080
+    LTEXT "", 425, 0, 0, 1, 1, 0x00000080
+    CONTROL "", 403, "Edit", 0x00210844, 0, 0, 1, 1
+    CONTROL "", 410, "Button", 0x0001000B, 0, 0, 1, 1
+    CONTROL "", 407, "Button", 0x0001000B, 0, 0, 1, 1
+    LTEXT "", 404, 0, 0, 1, 1, 0x00000080
+    CONTROL "", 405, "Edit", 0x08010080, 0, 0, 1, 1
+    CONTROL "", 411, "Button", 0x0001000B, 0, 0, 1, 1
+    CONTROL "", 406, "Button", 0x0801000B, 0, 0, 1, 1
+    CONTROL "", 419, "Static", 0x0000000D, 0, 0, 1, 1
+    CONTROL "", 413, "Button", 0x0001000B, 0, 0, 1, 1
+    CONTROL "", 414, "Button", 0x0001000B, 0, 0, 1, 1
+    CONTROL "", 412, "Button", 0x0001000B, 0, 0, 1, 1
+    CONTROL "", 2, "Button", 0x0001000B, 0, 0, 1, 1
 END

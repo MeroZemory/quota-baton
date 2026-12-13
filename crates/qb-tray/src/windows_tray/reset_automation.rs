@@ -1,7 +1,9 @@
-//! Native future automation controls. IO stays off the UI thread; the monitor
+//! Native settings. IO stays off the UI thread; the monitor
 //! continues when the dialog is closed. Enabling never invokes manual redemption.
+#[path = "reset_automation/view.rs"]
+mod view;
 use chrono::{DateTime, Local, Utc};
-use qb_proto::reset_automation::{Action, Change, Kind, Status};
+use qb_proto::reset_automation::{Account, Action, Change, Kind, Status};
 use qb_tray::{
     client::{AdminClient, reset_automation::Alerts},
     i18n,
@@ -17,7 +19,7 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::EnableWindow,
+            Input::KeyboardAndMouse::{EnableWindow, SetFocus},
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -34,6 +36,20 @@ const ENABLE: i32 = 406;
 const DISABLE: i32 = 407;
 const STOP: i32 = 408;
 const REFRESH: i32 = 409;
+const SETUP: i32 = 410;
+const CANCEL_SETUP: i32 = 411;
+const HISTORY: i32 = 412;
+const CONFIG: i32 = 413;
+const LOGS: i32 = 414;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Panel {
+    #[default]
+    Account,
+    Consent,
+    History,
+}
+
 thread_local! { static MODEL: RefCell<Model> = RefCell::new(Model::default()); }
 struct Model {
     window: HWND,
@@ -42,6 +58,7 @@ struct Model {
     last_request: Option<Instant>,
     received: Option<Instant>,
     selected: Option<String>,
+    panel: Panel,
     alerts: Alerts,
     client: Option<AdminClient>,
     stop_pending: bool,
@@ -57,6 +74,7 @@ impl Default for Model {
             last_request: None,
             received: None,
             selected: None,
+            panel: Panel::Account,
             alerts: Alerts::default(),
             client: None,
             stop_pending: false,
@@ -78,6 +96,12 @@ fn provider(value: &str) -> &str {
         "claude" => "Claude",
         other => other,
     }
+}
+fn eligible(a: &Account) -> bool {
+    a.allowed
+        && !a.binding.is_empty()
+        && !a.label.trim().is_empty()
+        && matches!(a.provider.as_str(), "codex" | "claude")
 }
 fn phrase() -> &'static str {
     tr("동의합니다", "I agree")
@@ -118,7 +142,7 @@ fn at(value: &str) -> String {
         })
         .unwrap_or_else(|_| tr("시각 확인 필요", "Time unavailable").into())
 }
-fn account_label(status: &Status, account: &qb_proto::reset_automation::Account) -> String {
+fn account_label(status: &Status, account: &Account) -> String {
     if status.accounts.iter().any(|other| {
         other.id != account.id && other.provider == account.provider && other.label == account.label
     }) {
@@ -218,22 +242,24 @@ impl Model {
                 .received
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
     }
+    fn account(&self) -> Option<&Account> {
+        let id = self.selected.as_ref()?;
+        self.status.as_ref()?.accounts.iter().find(|a| &a.id == id)
+    }
+    fn blocked_until(&self) -> Option<&str> {
+        self.status
+            .as_ref()?
+            .blocked_until
+            .as_deref()
+            .filter(|v| DateTime::parse_from_rfc3339(v).map_or(true, |at| at > Utc::now()))
+    }
     fn can_enable(&self) -> bool {
         self.fresh()
-            && self.status.as_ref().is_some_and(|s| {
-                let blocked = s.blocked_until.as_deref().is_some_and(|v| {
-                    DateTime::parse_from_rfc3339(v).map_or(true, |at| at > Utc::now())
-                });
-                !blocked
-                    && s.accounts.iter().any(|a| {
-                        Some(&a.id) == self.selected.as_ref()
-                            && a.allowed
-                            && !a.enabled
-                            && !a.binding.is_empty()
-                            && !a.label.trim().is_empty()
-                            && matches!(a.provider.as_str(), "codex" | "claude")
-                    })
-            })
+            && self.blocked_until().is_none()
+            && self.account().is_some_and(|a| eligible(a) && !a.enabled)
+    }
+    fn consent_open(&self) -> bool {
+        self.panel == Panel::Consent && self.can_enable()
     }
     fn clear(&self) {
         if !self.window.0.is_null() {
@@ -241,18 +267,27 @@ impl Model {
             enabled(self.window, ENABLE, false);
         }
     }
+    fn cancel_setup(&mut self) {
+        self.clear();
+        if self.panel == Panel::Consent {
+            self.panel = Panel::Account;
+        }
+    }
     fn request(&mut self, action: Option<Action>) {
         // Stop is queued behind an in-flight mutation/read, never lost or gated by freshness.
         if self.receiver.is_some() {
             if matches!(action, Some(Action::StopAll)) {
                 self.stop_pending = true;
-                self.clear();
+                self.cancel_setup();
+                self.present();
             }
             return;
         }
         if action.is_some() && !matches!(action, Some(Action::StopAll)) && !self.fresh() {
             self.status = None;
-            self.clear();
+            self.cancel_setup();
+            self.rebuild_accounts();
+            self.present();
             self.request(None);
             return;
         }
@@ -261,13 +296,16 @@ impl Model {
             action,
         });
         if change.is_some() {
-            self.clear();
+            self.cancel_setup();
         }
         self.last_request = Some(Instant::now());
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         if !self.window.0.is_null() {
-            for id in [ENABLE, DISABLE, REFRESH] {
+            if change.is_some() {
+                self.present();
+            }
+            for id in [ENABLE, DISABLE, SETUP, REFRESH] {
                 enabled(self.window, id, false);
             }
         }
@@ -298,152 +336,30 @@ impl Model {
         if hwnd.0.is_null() {
             return;
         }
-        let Some(status) = &self.status else {
-            text(
-                hwnd,
-                SUMMARY,
-                tr(
-                    "상태 확인 불가 · 새로고침이 필요합니다",
-                    "Status unavailable · refresh required",
-                ),
-            );
-            text(
-                hwnd,
-                DETAIL,
-                tr(
-                    "변경 결과를 확인하기 전에는 켤 수 없습니다. 모두 중지는 계속 사용할 수 있습니다.",
-                    "Enabling is unavailable until the current state is confirmed. Stop all remains available.",
-                ),
-            );
-            for id in [CONSENT, ENABLE, DISABLE] {
-                enabled(hwnd, id, false);
-            }
-            return;
-        };
-        let warning = status.warning.map(kind).unwrap_or(tr(
-            "기본은 꺼짐 · PC가 깨어 있고 코어가 실행 중이어야 합니다.",
-            "Off by default. The PC must be awake and the core must be running.",
-        ));
-        text(
-            hwnd,
-            SUMMARY,
-            &format!(
-                "{warning}\r\n{}",
-                tr(
-                    "만료 10분 전에 알리고 5분 전에 재확인합니다. 사용한 리셋권은 복구할 수 없습니다.\r\n수동·자동 사용 요청 후 1시간 안에 자동 사용을 시도하면 차단하고 모든 계정에서 끕니다.",
-                    "Notice 10 minutes before expiry. Recheck at 5 minutes. Credit use is irreversible.\r\nAn automatic attempt within an hour of any use request stops all automatic use."
-                )
-            ),
-        );
-        let mut detail = String::new();
-        if let Some(account) = status
-            .accounts
-            .iter()
-            .find(|a| Some(&a.id) == self.selected.as_ref())
-        {
-            detail.push_str(&format!(
-                "{} · {}\r\n{}  {}\r\n",
-                provider(&account.provider),
-                account_label(status, account),
-                tr("자동 사용", "Automatic use"),
-                if account.enabled {
-                    tr("켜짐", "On")
-                } else {
-                    tr("꺼짐", "Off")
-                }
-            ));
-            if !account.allowed {
-                detail.push_str(tr(
-                    "이 계정은 현재 지원 또는 사용 조건을 충족하지 않습니다.\r\n",
-                    "This account does not currently meet support or eligibility conditions.\r\n",
-                ));
-            }
-            if let Some(expiry) = &account.expires_at {
-                detail.push_str(&format!(
-                    "{}: {}\r\n",
-                    tr("리셋권 만료 예정", "Observed expiry"),
-                    at(expiry)
-                ));
-            }
-        }
-        detail.push_str(tr(
-            "\r\n만료 후 정기 초기화되는 한도 중 하나라도 5% 이상 썼을 때만 1개를 사용합니다.\r\n트레이 알림을 꺼도 자동 사용은 계속됩니다. 강제 중지되면 다시 동의해야 합니다.\r\n",
-            "\r\nOne credit is used only if a limit that resets after expiry is at least 5% used.\r\nWorks even with notifications off. A safety stop requires fresh consent.\r\n",
-        ));
-        if let Some(until) = &status.blocked_until {
-            detail.push_str(&format!(
-                "{}: {}\r\n",
-                tr("자동 사용 재설정 가능 시각", "Can enable again after"),
-                at(until)
-            ));
-        }
-        detail.push_str(tr(
-            "\r\n최근 기록 (최신순)\r\n",
-            "\r\nRecent events (newest first)\r\n",
-        ));
-        for event in status.events.iter().take(32) {
-            let label = event_label(status, &event.account);
-            detail.push_str(&format!(
-                "{} · {}\r\n{}\r\n",
-                at(&event.at),
-                label,
-                kind(event.kind)
-            ));
-        }
-        if status.events.is_empty() {
-            detail.push_str(tr("기록 없음", "No events"));
-        }
-        text(hwnd, DETAIL, &detail);
-        enabled(hwnd, CONSENT, self.can_enable());
+        view::present(self);
+        enabled(hwnd, CONSENT, self.consent_open());
         enabled(
             hwnd,
             ENABLE,
-            self.can_enable() && read_consent(hwnd) == phrase(),
+            self.consent_open() && read_consent(hwnd) == phrase(),
+        );
+        enabled(
+            hwnd,
+            SETUP,
+            self.panel == Panel::Account && self.can_enable(),
         );
         enabled(
             hwnd,
             DISABLE,
-            self.fresh()
-                && status
-                    .accounts
-                    .iter()
-                    .any(|a| Some(&a.id) == self.selected.as_ref() && a.enabled),
+            self.panel == Panel::Account
+                && self.fresh()
+                && self.account().is_some_and(|a| a.enabled),
         );
+        enabled(hwnd, REFRESH, self.receiver.is_none());
     }
-    fn rebuild_accounts(&mut self) {
-        let hwnd = self.window;
-        if hwnd.0.is_null() {
-            return;
-        }
-        unsafe {
-            if let Ok(list) = GetDlgItem(Some(hwnd), ACCOUNTS) {
-                SendMessageW(list, LB_RESETCONTENT, None, None);
-                if let Some(status) = &self.status {
-                    for (index, a) in status.accounts.iter().enumerate() {
-                        let label = format!(
-                            "{} · {} · {}",
-                            if a.enabled {
-                                tr("켜짐", "On")
-                            } else {
-                                tr("꺼짐", "Off")
-                            },
-                            provider(&a.provider),
-                            account_label(status, a)
-                        );
-                        SendMessageW(
-                            list,
-                            LB_ADDSTRING,
-                            None,
-                            Some(LPARAM(wide(&label).as_ptr() as isize)),
-                        );
-                        if Some(&a.id) == self.selected.as_ref() {
-                            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(index)), None);
-                        }
-                    }
-                }
-                // Full identities remain horizontally scrollable, and selected identity is wrapped below.
-                SendMessageW(list, LB_SETHORIZONTALEXTENT, Some(WPARAM(1600)), None);
-            }
+    fn rebuild_accounts(&self) {
+        if !self.window.0.is_null() {
+            view::rebuild(self);
         }
     }
 }
@@ -466,7 +382,7 @@ fn tick_model() -> Option<(String, bool)> {
                         old.revision != status.revision || old.accounts != status.accounts
                     });
                     if changed {
-                        m.clear();
+                        m.cancel_setup();
                     }
                     for event in m.alerts.fresh(&status, Utc::now()) {
                         let label = event_label(&status, &event.account);
@@ -475,20 +391,20 @@ fn tick_model() -> Option<(String, bool)> {
                     m.status = Some(status);
                     m.received = Some(Instant::now());
                     if changed {
+                        if m.account().is_none() {
+                            m.selected = None;
+                        }
                         m.rebuild_accounts();
                     }
                 }
                 Err(()) => {
-                    m.clear();
+                    m.cancel_setup();
                     m.status = None;
                     m.received = None;
                     m.rebuild_accounts();
                 }
             }
             m.present();
-            if !m.window.0.is_null() {
-                enabled(m.window, REFRESH, true);
-            }
         }
         if m.stop_pending && m.receiver.is_none() {
             m.stop_pending = false;
@@ -500,9 +416,14 @@ fn tick_model() -> Option<(String, bool)> {
             m.request(None);
         }
         if m.received
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(30))
         {
-            m.clear();
+            m.cancel_setup();
+            m.received = None;
+            m.present();
+        }
+        if !m.window.0.is_null() && view::theme_changed() {
+            view::restyle(&m);
         }
         m.notices.extend(notices);
         if m.last_notice
@@ -616,28 +537,9 @@ unsafe extern "system" fn edit_proc(
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     unsafe {
         if msg == WM_INITDIALOG {
-            let _ = SetWindowTextW(
-                hwnd,
-                PCWSTR(wide(tr("리셋권 자동 사용", "Automatic reset credit use")).as_ptr()),
-            );
-            for (id, label) in [
-                (
-                    PROMPT,
-                    tr(
-                        "앞으로 받는 리셋권에도 적용됩니다. 켜려면 ‘동의합니다’를 직접 입력하세요.",
-                        "Applies to future credits. Type ‘I agree’ to enable automatic use.",
-                    ),
-                ),
-                (
-                    ENABLE,
-                    tr("이 계정에서 자동 사용 켜기", "Enable automatic use"),
-                ),
-                (DISABLE, tr("자동 사용 끄기", "Disable automatic use")),
-                (STOP, tr("자동 사용 모두 중지", "Stop all automatic use")),
-                (REFRESH, tr("새로고침", "Refresh")),
-                (2, tr("닫기", "Close")),
-            ] {
-                text(hwnd, id, label);
+            if view::install(hwnd).is_err() {
+                let _ = DestroyWindow(hwnd);
+                return 1;
             }
             if GetDlgItem(Some(hwnd), CONSENT).is_err()
                 || GetDlgItem(Some(hwnd), CONSENT)
@@ -650,20 +552,35 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let mut m = slot.borrow_mut();
                 m.window = hwnd;
                 m.selected = None;
+                m.panel = Panel::Account;
                 m.clear();
                 m.rebuild_accounts();
-                m.present();
                 m.request(None);
+                m.present();
             });
-            return 1;
+            // The destructive global stop must never receive initial focus.
+            let _ = SetFocus(GetDlgItem(Some(hwnd), ACCOUNTS).ok());
+            return 0;
         }
         if msg == WM_NCDESTROY {
+            view::remove();
             MODEL.with(|slot| {
                 let mut m = slot.borrow_mut();
                 m.window = HWND(std::ptr::null_mut());
                 m.selected = None;
             });
             return 0;
+        }
+        if msg == WM_DPICHANGED {
+            MODEL.with(|slot| {
+                if let Ok(m) = slot.try_borrow() {
+                    view::restyle(&m);
+                }
+            });
+            return 1;
+        }
+        if let Some(result) = view::message(msg, wp, lp) {
+            return result;
         }
         let id = (wp.0 & 0xffff) as i32;
         let event = (wp.0 >> 16) as u32;
@@ -682,7 +599,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     enabled(
                         hwnd,
                         ENABLE,
-                        m.can_enable() && read_consent(hwnd) == phrase(),
+                        m.consent_open() && read_consent(hwnd) == phrase(),
                     );
                 }
             });
@@ -699,6 +616,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     .as_ref()
                     .and_then(|s| s.accounts.get(index as usize))
                     .map(|a| a.id.clone());
+                m.panel = Panel::Account;
                 m.clear();
                 m.present();
             });
@@ -712,31 +630,46 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         MODEL.with(|slot| {
             let mut m = slot.borrow_mut();
             match id {
-                REFRESH => {
+                CONFIG => super::open_config(),
+                LOGS => super::open_folder("logs"),
+                HISTORY => {
                     m.clear();
+                    m.panel = if m.panel == Panel::History {
+                        Panel::Account
+                    } else {
+                        Panel::History
+                    };
+                    m.present();
+                }
+                SETUP if m.panel == Panel::Account && m.can_enable() => {
+                    m.clear();
+                    m.panel = Panel::Consent;
+                    m.present();
+                    let _ = SetFocus(GetDlgItem(Some(hwnd), CONSENT).ok());
+                }
+                CANCEL_SETUP if m.panel == Panel::Consent => {
+                    m.cancel_setup();
+                    m.present();
+                    let _ = SetFocus(GetDlgItem(Some(hwnd), SETUP).ok());
+                }
+                REFRESH => {
+                    m.cancel_setup();
+                    m.present();
                     m.request(None);
                 }
                 STOP => {
-                    m.clear();
                     m.request(Some(Action::StopAll));
                 }
-                DISABLE => {
-                    if let Some(account) = m.selected.clone() {
+                DISABLE if m.panel == Panel::Account => {
+                    if let Some(a) = m.account().filter(|a| a.enabled) {
+                        let account = a.id.clone();
                         m.request(Some(Action::Disable { account }));
                     }
                 }
                 ENABLE => {
-                    if m.can_enable()
+                    if m.consent_open()
                         && read_consent(hwnd) == phrase()
-                        && let Some(account) = m
-                            .status
-                            .as_ref()
-                            .and_then(|s| {
-                                s.accounts
-                                    .iter()
-                                    .find(|a| Some(&a.id) == m.selected.as_ref())
-                            })
-                            .cloned()
+                        && let Some(account) = m.account().cloned()
                     {
                         m.request(Some(Action::Enable {
                             account: account.id,
@@ -812,7 +745,23 @@ mod tests {
         });
         assert!(!hwnd.0.is_null());
         unsafe {
+            let click = |id| {
+                SendMessageW(GetDlgItem(Some(hwnd), id).unwrap(), BM_CLICK, None, None);
+            };
             let edit = GetDlgItem(Some(hwnd), CONSENT).unwrap();
+            let stop = GetDlgItem(Some(hwnd), STOP).unwrap();
+            assert!(!IsWindowVisible(edit).as_bool());
+            assert!(!IsWindowEnabled(edit).as_bool());
+            assert!(IsWindowVisible(stop).as_bool());
+            assert!(IsWindowEnabled(stop).as_bool());
+            click(SETUP);
+            assert!(IsWindowVisible(edit).as_bool());
+            assert!(IsWindowEnabled(edit).as_bool());
+            SendMessageW(edit, WM_CHAR, Some(WPARAM('a' as usize)), None);
+            click(CANCEL_SETUP);
+            assert!(read_consent(hwnd).is_empty());
+            assert!(!IsWindowVisible(edit).as_bool());
+            click(SETUP);
             for c in phrase().encode_utf16() {
                 SendMessageW(edit, WM_CHAR, Some(WPARAM(c as usize)), None);
             }
@@ -830,9 +779,12 @@ mod tests {
                 Some(LPARAM(GetDlgItem(Some(hwnd), ACCOUNTS).unwrap().0 as isize)),
             );
             assert!(read_consent(hwnd).is_empty());
+            assert!(!IsWindowVisible(edit).as_bool());
+            click(SETUP);
             for c in phrase().encode_utf16() {
                 SendMessageW(edit, WM_CHAR, Some(WPARAM(c as usize)), None);
             }
+            assert!(IsWindowEnabled(GetDlgItem(Some(hwnd), ENABLE).unwrap()).as_bool());
             let mut changed = status();
             changed.revision += 1;
             let (tx, rx) = mpsc::channel();
@@ -840,7 +792,32 @@ mod tests {
             MODEL.with(|slot| slot.borrow_mut().receiver = Some(rx));
             tick_model();
             assert!(read_consent(hwnd).is_empty());
+            assert!(!IsWindowVisible(edit).as_bool());
             assert!(!IsWindowEnabled(GetDlgItem(Some(hwnd), ENABLE).unwrap()).as_bool());
+            click(SETUP);
+            SendMessageW(edit, WM_CHAR, Some(WPARAM('a' as usize)), None);
+            MODEL.with(|slot| {
+                let mut m = slot.borrow_mut();
+                m.status.as_mut().unwrap().events = (1..=32)
+                    .rev()
+                    .map(|sequence| qb_proto::reset_automation::Event {
+                        sequence,
+                        at: Utc::now().to_rfc3339(),
+                        account: "cx-fake".into(),
+                        expires_at: None,
+                        kind: Kind::Changed,
+                    })
+                    .collect();
+            });
+            click(HISTORY);
+            assert!(read_consent(hwnd).is_empty());
+            assert!(IsWindowVisible(stop).as_bool());
+            assert!(!IsWindowVisible(edit).as_bool());
+            let details = GetDlgItem(Some(hwnd), DETAIL).unwrap();
+            assert_ne!(GetWindowLongW(details, GWL_STYLE) as u32 & WS_VSCROLL.0, 0);
+            MODEL.with(|slot| assert!(slot.borrow().panel == Panel::History));
+            click(HISTORY);
+            assert!(IsWindowVisible(GetDlgItem(Some(hwnd), SETUP).unwrap()).as_bool());
             let mut stopped = status();
             stopped.warning = Some(Kind::StorageStop);
             let (tx, rx) = mpsc::channel();
