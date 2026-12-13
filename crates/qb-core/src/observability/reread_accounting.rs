@@ -63,6 +63,18 @@ pub enum Completion {
     Stale,
 }
 
+/// Finite diagnostics only; never includes request, account or model identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum UnknownReason {
+    CompletionNotObserved,
+    MissingModel,
+    MissingUsage,
+    InvalidUsage,
+    MissingBaseline,
+    ModelMismatch,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Aggregate {
     pub tokens: u64,
@@ -90,6 +102,7 @@ struct Move {
     baseline: Option<u64>,
     // Kept separately when a handshake cannot yet name the destination model.
     baseline_model: Option<u64>,
+    model_mismatch: bool,
     cost: Option<u64>,
     claimed: bool,
 }
@@ -226,6 +239,12 @@ impl Accounting {
             return self.reject(Error::Capacity);
         }
         let id = self.id()?;
+        let model_mismatch = self.sessions.get(&session).is_some_and(|s| {
+            s.regime.provider == target.provider
+                && s.regime.model != 0
+                && target.model != 0
+                && s.regime.model != target.model
+        });
         let (baseline, baseline_model) = self.sessions.get(&session).map_or((None, None), |s| {
             if s.regime.model != 0
                 && s.regime.provider == target.provider
@@ -250,6 +269,7 @@ impl Accounting {
                 at: now,
                 baseline,
                 baseline_model,
+                model_mismatch,
                 cost: None,
                 claimed: false,
             },
@@ -328,6 +348,17 @@ impl Accounting {
         usage: Usage,
         now: DateTime<Utc>,
     ) -> Result<Completion, Error> {
+        self.finish_with_reason(ticket, success, usage, now)
+            .map(|(completion, _)| completion)
+    }
+
+    fn finish_with_reason(
+        &mut self,
+        ticket: RequestTicket,
+        success: bool,
+        usage: Usage,
+        now: DateTime<Utc>,
+    ) -> Result<(Completion, Option<UnknownReason>), Error> {
         if ticket.owner != self.owner {
             return Err(Error::WrongOwner);
         }
@@ -337,10 +368,10 @@ impl Accounting {
             .remove(&ticket.id)
             .ok_or(Error::UnknownTicket)?;
         let Some(s) = self.sessions.get_mut(&r.session) else {
-            return Ok(Completion::Stale);
+            return Ok((Completion::Stale, None));
         };
         if s.epoch != r.epoch || s.regime != r.regime {
-            return Ok(Completion::Stale);
+            return Ok((Completion::Stale, None));
         }
         s.touched = now;
         let value = (success && r.regime.model != 0)
@@ -348,18 +379,45 @@ impl Accounting {
             .flatten();
         if let Some(id) = r.move_id {
             let Some(m) = self.moves.get_mut(&id) else {
-                return Ok(Completion::Stale);
+                return Ok((Completion::Stale, None));
             };
             debug_assert!(m.claimed && m.session == r.session);
             m.cost = value
                 .zip(m.baseline)
                 .filter(|_| m.baseline_model == Some(r.regime.model))
                 .map(|(v, baseline)| v.saturating_sub(baseline));
+            // Report the first failed prerequisite, preserving the calculation above.
+            let reason = if m.cost.is_some() {
+                None
+            } else if !success {
+                Some(UnknownReason::CompletionNotObserved)
+            } else if r.regime.model == 0 {
+                Some(UnknownReason::MissingModel)
+            } else if usage.input_tokens.is_none()
+                || match r.regime.provider {
+                    Provider::Codex => usage.cached_tokens.is_none(),
+                    Provider::Claude => usage.cache_creation_input_tokens.is_none(),
+                }
+            {
+                Some(UnknownReason::MissingUsage)
+            } else if value.is_none() {
+                Some(UnknownReason::InvalidUsage)
+            } else if m.model_mismatch
+                || m.baseline_model
+                    .is_some_and(|model| model != r.regime.model)
+            {
+                Some(UnknownReason::ModelMismatch)
+            } else {
+                Some(UnknownReason::MissingBaseline)
+            };
             s.cold = false;
-            Ok(Completion::Move {
-                id,
-                reread_tokens: m.cost,
-            })
+            Ok((
+                Completion::Move {
+                    id,
+                    reread_tokens: m.cost,
+                },
+                reason,
+            ))
         } else {
             if r.normal
                 && let Some(v) = value
@@ -369,7 +427,7 @@ impl Accounting {
                 }
                 s.baseline.push_back(v);
             }
-            Ok(Completion::Normal)
+            Ok((Completion::Normal, None))
         }
     }
 
@@ -541,6 +599,7 @@ impl Registry {
         let (session, regime) = self.identity(provider, key, account, model, now)?;
         self.core.begin(session, regime, now)
     }
+    #[cfg(test)]
     pub(super) fn finish(
         &mut self,
         ticket: RequestTicket,
@@ -548,9 +607,19 @@ impl Registry {
         usage: Option<&Usage>,
         now: DateTime<Utc>,
     ) -> Result<Completion, Error> {
+        self.finish_with_reason(ticket, success, usage, now)
+            .map(|(completion, _)| completion)
+    }
+    pub(super) fn finish_with_reason(
+        &mut self,
+        ticket: RequestTicket,
+        success: bool,
+        usage: Option<&Usage>,
+        now: DateTime<Utc>,
+    ) -> Result<(Completion, Option<UnknownReason>), Error> {
         let now = self.clock(now);
         self.core
-            .finish(ticket, success, usage.copied().unwrap_or_default(), now)
+            .finish_with_reason(ticket, success, usage.copied().unwrap_or_default(), now)
     }
     pub(super) fn snapshot(&mut self, now: DateTime<Utc>) -> Snapshot {
         let now = self.clock(now);
@@ -634,6 +703,161 @@ mod tests {
             a.finish(ticket, true, usage(value), t(at)).unwrap(),
             Completion::Normal
         );
+    }
+    #[test]
+    fn move_unknown_reasons_preserve_cost_and_completion_contract() {
+        for (success, model, baseline, actual_model, measured, expected) in [
+            (
+                false,
+                1,
+                true,
+                1,
+                usage(100),
+                Some(UnknownReason::CompletionNotObserved),
+            ),
+            (
+                true,
+                0,
+                true,
+                0,
+                usage(100),
+                Some(UnknownReason::MissingModel),
+            ),
+            (
+                true,
+                1,
+                true,
+                1,
+                Usage::default(),
+                Some(UnknownReason::MissingUsage),
+            ),
+            (
+                true,
+                1,
+                true,
+                1,
+                Usage {
+                    input_tokens: Some(1),
+                    cached_tokens: Some(2),
+                    ..Usage::default()
+                },
+                Some(UnknownReason::InvalidUsage),
+            ),
+            (
+                true,
+                1,
+                false,
+                1,
+                usage(100),
+                Some(UnknownReason::MissingBaseline),
+            ),
+            (
+                true,
+                2,
+                true,
+                2,
+                usage(100),
+                Some(UnknownReason::ModelMismatch),
+            ),
+            (
+                true,
+                0,
+                true,
+                2,
+                usage(100),
+                Some(UnknownReason::ModelMismatch),
+            ),
+            (true, 1, true, 1, usage(100), None),
+            (true, 1, true, 1, usage(5), None),
+        ] {
+            let mut a = Accounting::new(1, t(0));
+            if baseline {
+                normal(&mut a, 10, 0);
+            }
+            let target = Regime { model, ..regime(2) };
+            let id = a.moved(1, target, t(1)).unwrap();
+            let ticket = a
+                .begin(
+                    1,
+                    Regime {
+                        model: actual_model,
+                        ..target
+                    },
+                    t(2),
+                )
+                .unwrap();
+            let (completion, reason) = a
+                .finish_with_reason(ticket, success, measured, t(3))
+                .unwrap();
+            assert_eq!(reason, expected);
+            let cost = expected
+                .is_none()
+                .then(|| measured.input_tokens.unwrap().saturating_sub(10));
+            assert_eq!(
+                completion,
+                Completion::Move {
+                    id,
+                    reread_tokens: cost
+                }
+            );
+            let totals = a.totals(t(3)).unwrap().0;
+            assert_eq!(
+                (totals.known_count, totals.unknown_count),
+                if cost.is_some() { (1, 0) } else { (0, 1) }
+            );
+            // An unknown first turn still consumes the claim.
+            let next = a
+                .begin(
+                    1,
+                    Regime {
+                        model: actual_model,
+                        ..target
+                    },
+                    t(4),
+                )
+                .unwrap();
+            assert_eq!(
+                a.finish_with_reason(next, true, usage(10), t(5)).unwrap(),
+                (Completion::Normal, None)
+            );
+        }
+    }
+    #[test]
+    fn claude_move_reason_requires_creation_and_checks_addition() {
+        for (creation, expected) in [
+            (None, UnknownReason::MissingUsage),
+            (Some(1), UnknownReason::InvalidUsage),
+        ] {
+            let mut a = Accounting::new(1, t(0));
+            let target = Regime {
+                provider: Provider::Claude,
+                ..regime(2)
+            };
+            let id = a.moved(1, target, t(1)).unwrap();
+            let ticket = a.begin(1, target, t(2)).unwrap();
+            let result = a
+                .finish_with_reason(
+                    ticket,
+                    true,
+                    Usage {
+                        input_tokens: Some(u64::MAX),
+                        cached_tokens: None,
+                        cache_creation_input_tokens: creation,
+                    },
+                    t(3),
+                )
+                .unwrap();
+            assert_eq!(
+                result,
+                (
+                    Completion::Move {
+                        id,
+                        reread_tokens: None,
+                    },
+                    Some(expected),
+                )
+            );
+        }
     }
     #[test]
     fn provider_arithmetic_is_explicit_and_checked() {

@@ -542,6 +542,8 @@ The move guard is separate from the C7.1 discretionary limits. A first placement
 - **Global.** Default to six incidents per rolling ten minutes. A known shared failure of one source with the same observed unusability evidence counts once. Healthy-source moves and moves without sufficient evidence count separately. An attempt to add a seventh distinct incident trips the guard for 240 seconds by default. While tripped, neither a shared failure nor an emergency return can override it. Expiry or authenticated `POST /admin/v1/routing/move-guard/clear` clears the global trip and global history, preserving session limits and return evidence.
 - **Observation.** Report refusals and issue a warning on trip. For the first destination turn compare uncached input with the median of up to eight comparable prior samples for that session. Count only the nonnegative excess. Missing evidence is unknown. Report rolling one-hour and 24-hour totals with measured and unknown counts and the observation start. Crossing the measured hourly threshold (default 100,000 extra tokens) raises a warning. This is a retrospective estimate, with no spending authority or automatic cost cutoff.
 
+For a completed move with an unknown reread cost, the local ledger records one bounded reason. Completion, model, usage or a comparable baseline may be missing. Usage can also be invalid or the models may differ. Pending and measured rows omit the reason. A missing completion signal alone cannot establish why delivery ended.
+
 [D37](decisions.md#d37) describes a planned preference and additional protections. It adds no move reason to the current C7 rules.
 
 ## C8. Session keys and the allowed body peek

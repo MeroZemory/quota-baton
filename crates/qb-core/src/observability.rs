@@ -659,17 +659,19 @@ impl Observability {
         usage: Option<&CacheUsage>,
         at: DateTime<Utc>,
     ) -> Result<reread_accounting::Completion, reread_accounting::Error> {
-        let result = self
+        let (result, reason) = self
             .accounting
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .finish(ticket, success, usage, at)?;
+            .finish_with_reason(ticket, success, usage, at)?;
         if let reread_accounting::Completion::Move { id, reread_tokens } = result {
-            self.enqueue(Command::Ledger(
-                serde_json::json!({"ts":at, "event":"binding_move_cost",
+            let mut row = serde_json::json!({"ts":at, "event":"binding_move_cost",
                 "move_id":id, "reread_tokens":reread_tokens,
-                "measurement":if reread_tokens.is_some() { "known" } else { "unknown" }}),
-            ));
+                "measurement":if reread_tokens.is_some() { "known" } else { "unknown" }});
+            if let Some(reason) = reason {
+                row["reason"] = serde_json::json!(reason);
+            }
+            self.enqueue(Command::Ledger(row));
         }
         let snapshot = self.accounting_snapshot(at);
         let above = snapshot.hour.tokens >= self.reread_notice_tokens.load(Ordering::Acquire);
@@ -3007,6 +3009,56 @@ mod tests {
         assert!(!text.contains("private-canonical-key") && !text.contains("private-alias-key"));
         assert_eq!(text.matches("binding_move_cost").count(), 2);
         assert!(text.contains("\"reread_tokens\":90"));
+        assert!(!text.contains("\"reason\""));
+    }
+
+    #[test]
+    fn accounting_unknown_move_ledger_has_only_finite_reason() {
+        let dir = directory();
+        let obs = Observability::new(dir.path(), None).unwrap();
+        let at = Utc::now();
+        for (key, success, expected) in [
+            ("private-no-completion", false, "completion_not_observed"),
+            ("private-no-usage", true, "missing_usage"),
+        ] {
+            obs.committed_move(
+                Provider::Codex,
+                key,
+                "private-account",
+                Some("private-model"),
+                at,
+            )
+            .unwrap();
+            let ticket = obs
+                .accounting_begin(
+                    Provider::Codex,
+                    key,
+                    "private-account",
+                    Some("private-model"),
+                    at,
+                )
+                .unwrap();
+            obs.accounting_end(ticket, success, None, at).unwrap();
+            obs.flush().unwrap();
+            let text = fs::read_dir(dir.path().join("ledger"))
+                .unwrap()
+                .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+                .collect::<String>();
+            let rows: Vec<serde_json::Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert!(rows.iter().any(|row| row["event"] == "binding_move_cost"
+                && row["measurement"] == "unknown"
+                && row["reread_tokens"].is_null()
+                && row["reason"] == expected));
+            assert!(
+                rows.iter()
+                    .filter(|row| row["measurement"] == "pending")
+                    .all(|row| row.get("reason").is_none())
+            );
+            assert!(!text.contains("private-"));
+        }
     }
 
     pub(super) fn directory() -> tempfile::TempDir {
