@@ -1814,34 +1814,24 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
             )
         }
         "credits_stopped" => {
-            tag = crate::i18n::static_text("초기화");
+            tag = crate::i18n::static_text("크레딧");
             category = EventFilter::Credits;
-            let mut text =
-                crate::i18n::static_text("크레딧 대신 구독 한도로 다시 처리합니다.").to_string();
-            if let Some(spent) = d
+            let spent = d
                 .credits_used
                 .as_ref()
                 .and_then(|n| n.as_f64())
                 .filter(|n| n.is_finite() && *n >= 0.)
-            {
-                text.push_str(&crate::i18n::format(
-                    " 크레딧으로 처리한 동안 {0} 크레딧을 썼습니다.",
-                    &[(v2::group_number(&format!("{:.0}", spent.floor()))).to_string()],
-                ));
-            } else if let (Some(start), Some(stop)) = (&d.balance_start, &d.balance_stop)
-                && let Some(spent) = decimal_spent(start, stop)
-            {
-                text.push_str(&crate::i18n::format(
-                    " 크레딧으로 처리한 동안 {0} 크레딧을 썼습니다.",
-                    &[spent.to_string()],
-                ));
-            }
+                .map(|n| v2::group_number(&format!("{:.0}", n.floor())))
+                .or_else(|| decimal_spent(d.balance_start.as_ref()?, d.balance_stop.as_ref()?));
             (
                 crate::i18n::format(
-                    "{0} {1} · {2} 한도 초기화",
-                    &[p.to_string(), a.to_string(), win.to_string()],
+                    "{0} {1} · 크레딧 사용 종료",
+                    &[p.to_string(), a.to_string()],
                 ),
-                text,
+                match spent {
+                    Some(amount) => crate::i18n::format("사용한 크레딧 · {0}", &[amount]),
+                    None => crate::i18n::static_text("크레딧 사용량을 확인할 수 없습니다.").into(),
+                },
             )
         }
         "quota_reset" => {
@@ -2092,13 +2082,13 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
                 "credits_on" => (
                     crate::i18n::static_text("유료 크레딧 사용 허용 켜짐"),
                     crate::i18n::static_text(
-                        "한도에 도달하면 유료 크레딧으로 계속 처리할 수 있습니다.",
+                        "구독 한도에 도달해도 유료 크레딧이 있으면 계속 처리할 수 있습니다.",
                     ),
                 ),
                 "allow_credits" if d.allow_credits => (
                     crate::i18n::static_text("유료 크레딧 사용 허용 켜짐"),
                     crate::i18n::static_text(
-                        "한도에 도달하면 유료 크레딧으로 계속 처리할 수 있습니다.",
+                        "구독 한도에 도달해도 유료 크레딧이 있으면 계속 처리할 수 있습니다.",
                     ),
                 ),
                 "allow_credits" | "credits_off" => (

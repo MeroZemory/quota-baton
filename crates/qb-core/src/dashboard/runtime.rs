@@ -19,6 +19,7 @@ struct State {
     usage_forecasts: crate::usage_forecast::Forecasts,
     accounts: BTreeMap<AccountId, AccountFacts>,
     credits: BTreeMap<AccountId, bool>,
+    credit_releases: BTreeMap<AccountId, CreditRelease>,
     incomplete: BTreeSet<SessionId>,
     membership_generation: u64,
     routing_revision: Option<u64>,
@@ -31,8 +32,53 @@ struct AccountFacts {
     user: crate::accounts::UserState,
     drain: bool,
     credits: bool,
+    credit_hold: bool,
     quota_cooling: Option<crate::accounts::QuotaCooling>,
 }
+// A paid release makes the account usable before the subscription renews.
+// Keep the old window until a later observation actually confirms renewal.
+struct CreditRelease {
+    window: WindowName,
+    at: DateTime<Utc>,
+    due: DateTime<Utc>,
+}
+
+impl CreditRelease {
+    fn track(pending: &mut BTreeMap<AccountId, Self>, event: &DiskActivityEvent) {
+        let Some(id) = &event.account else { return };
+        match event.kind {
+            ActivityKind::AccountChanged if event.data.action == Some(SettingAction::CreditsOn) => {
+                if let (Some(window), Some(due)) = (&event.data.window, event.data.reset_at)
+                    && (pending.len() < 128 || pending.contains_key(id))
+                {
+                    pending.insert(
+                        id.clone(),
+                        Self {
+                            window: window.clone(),
+                            at: event.ts,
+                            due,
+                        },
+                    );
+                }
+            }
+            ActivityKind::QuotaReached | ActivityKind::QuotaReset => {
+                pending.remove(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn renewed(&self, w: &WindowObservation, at: DateTime<Utc>) -> bool {
+        w.scope == WindowScope::Account
+            && self.window == w.name
+            && at > self.at
+            && w.used_pct.is_some_and(|pct| {
+                pct == 0.0
+                    || (pct < 100.0 && at >= self.due && w.reset_at.is_some_and(|next| next > at))
+            })
+    }
+}
+
 struct Lookup {
     id: SessionId,
     sid: String,
@@ -188,6 +234,7 @@ impl Runtime {
                 usage_forecasts: crate::usage_forecast::Forecasts::default(),
                 accounts: BTreeMap::new(),
                 credits: BTreeMap::new(),
+                credit_releases: BTreeMap::new(),
                 incomplete: BTreeSet::new(),
                 membership_generation: 0,
                 routing_revision: None,
@@ -544,9 +591,15 @@ impl Runtime {
         if self.frozen.load(Ordering::Acquire) {
             return;
         }
-        let event = self
-            .writable()
-            .and_then(|mut state| state.activity.push(input, Utc::now()).ok().flatten());
+        let event = self.writable().and_then(|mut state| {
+            let event = state.activity.push(input, Utc::now()).ok().flatten()?;
+            CreditRelease::track(&mut state.credit_releases, &event);
+            Some(event)
+        });
+        self.emit_activity(event);
+    }
+
+    fn emit_activity(&self, event: Option<DiskActivityEvent>) {
         if let Some(event) = event {
             self.emit("activity", serde_json::json!({"event":event}));
         }
@@ -580,6 +633,9 @@ impl Runtime {
         state.usage.retain_accounts(known);
         state.usage_forecasts.retain_accounts(known);
         state.accounts.retain(|id, _| known.contains(id.as_str()));
+        state
+            .credit_releases
+            .retain(|id, _| known.contains(id.as_str()));
         state.credits.retain(|id, _| known.contains(id.as_str()));
         state.usage.revision() != usage_revision
     }
@@ -601,6 +657,7 @@ impl Runtime {
                 user: account.user_state,
                 drain: account.drain,
                 credits: account.allow_credits,
+                credit_hold: account.quota_credit_releasable,
                 quota_cooling: account.quota_cooling.clone(),
             });
         }
@@ -616,6 +673,7 @@ impl Runtime {
             user: account.user_state,
             drain: account.drain,
             credits: account.allow_credits,
+            credit_hold: account.quota_credit_releasable,
             quota_cooling: account.quota_cooling.clone(),
         };
         let previous = {
@@ -656,6 +714,12 @@ impl Runtime {
             });
         }
         for action in actions {
+            let release = old.quota_cooling.as_ref().filter(|q| {
+                action == SettingAction::CreditsOn
+                    && old.credit_hold
+                    && q.reset_at > Utc::now()
+                    && matches!(account.health, crate::accounts::Health::Ready)
+            });
             self.activity(ActivityInput {
                 ts: Utc::now(),
                 kind: ActivityKind::AccountChanged,
@@ -665,6 +729,8 @@ impl Runtime {
                 notable: true,
                 data: ActivityData {
                     action: Some(action),
+                    window: release.and_then(|q| q.window.clone().try_into().ok()),
+                    reset_at: release.map(|q| q.reset_at),
                     ..Default::default()
                 },
             });
@@ -678,9 +744,28 @@ impl Runtime {
         // The callback precedes account_changed; facts retain the old C5
         // evidence after expiry/early recovery clears the account's evidence.
         let evidence = if matches!(account.health, crate::accounts::Health::Ready) {
-            AccountId::try_from(account.id.clone())
+            let previous = AccountId::try_from(account.id.clone())
                 .ok()
-                .and_then(|id| self.writable()?.accounts.get(&id)?.quota_cooling.clone())
+                .and_then(|id| self.writable()?.accounts.get(&id).cloned());
+            let now = Utc::now();
+            if account.allow_credits
+                && previous.as_ref().is_some_and(|old| {
+                    !old.credits
+                        && old.credit_hold
+                        && old.quota_cooling.as_ref().is_none_or(|q| q.reset_at > now)
+                })
+                && matches!(
+                    from,
+                    crate::accounts::Health::Cooling {
+                        reason: crate::accounts::HealthReason::Quota,
+                        until, scope
+                    } if scope == "account" && *until > now
+                )
+            {
+                // account_changed emits CreditsOn for this same transaction.
+                return;
+            }
+            previous.and_then(|old| old.quota_cooling)
         } else {
             account.quota_cooling.clone()
         };
@@ -846,21 +931,56 @@ impl Runtime {
         let id = input.account.clone();
         let serving = input.credits.as_ref().map(|c| c.serving);
         let at = input.observed_at;
-        let transition = {
+        let (transition, renewal) = {
             let Some(mut state) = self.writable() else {
                 return;
             };
+            let renewed = input.window.as_ref().is_some_and(|w| {
+                state
+                    .credit_releases
+                    .get(&id)
+                    .is_some_and(|r| r.renewed(w, at))
+                    && state
+                        .usage
+                        .last_window_observation(&id, &w.name)
+                        .is_none_or(|prev| at > prev)
+            });
             let Ok(spent) = state.usage.observe(input, Utc::now()) else {
                 return;
             };
-            serving.and_then(|serving| {
+            let renewal = if renewed {
+                let r = &state.credit_releases[&id];
+                let reset = ActivityInput {
+                    ts: at,
+                    kind: ActivityKind::QuotaReset,
+                    provider: Provider::Codex,
+                    account: Some(id.clone()),
+                    account_to: None,
+                    notable: true,
+                    data: ActivityData {
+                        window: Some(r.window.clone()),
+                        reset_at: Some(at),
+                        ..Default::default()
+                    },
+                };
+                let event = state.activity.push(reset, Utc::now()).ok().flatten();
+                if event.is_some() {
+                    state.credit_releases.remove(&id);
+                }
+                event
+            } else {
+                None
+            };
+            let transition = serving.and_then(|serving| {
                 if state.credits.len() >= 128 && !state.credits.contains_key(&id) {
                     return None;
                 }
                 let old = state.credits.insert(id.clone(), serving);
                 (old != Some(serving) && (old.is_some() || serving)).then_some((serving, spent))
-            })
+            });
+            (transition, renewal)
         };
+        self.emit_activity(renewal);
         if let Some((serving, spent)) = transition {
             self.activity(ActivityInput {
                 ts: at,
@@ -1114,6 +1234,10 @@ impl Runtime {
     }
     pub(crate) fn restore(&self, activity: ActivityLog, usage: UsageHistory) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.credit_releases.clear();
+        for event in activity.retained_events() {
+            CreditRelease::track(&mut state.credit_releases, event);
+        }
         state.activity = activity;
         state.usage = usage;
     }
@@ -1347,6 +1471,144 @@ mod tests {
         );
     }
     use super::*;
+    fn release_with_credits(reset: DateTime<Utc>) -> (Arc<Runtime>, AccountId) {
+        use crate::accounts::{Health, HealthReason, QuotaCooling};
+        let runtime = Runtime::new();
+        let mut account = crate::accounts::health::tests::fixture();
+        let now = Utc::now();
+        account.allow_credits = false;
+        account.quota_credit_releasable = true;
+        account.health = Health::Cooling {
+            reason: HealthReason::Quota,
+            until: reset,
+            scope: "account".into(),
+        };
+        account.quota_cooling = Some(QuotaCooling {
+            window: "7d".into(),
+            reset_at: reset,
+            started_at: now - chrono::Duration::days(7),
+        });
+        runtime.baseline_accounts(&[account.clone()]);
+        let old = account.health.clone();
+        account.allow_credits = true;
+        account.health = Health::Ready;
+        account.quota_cooling = None;
+        account.quota_credit_releasable = false;
+        runtime.account_health(&account, &old);
+        runtime.account_changed(&account);
+        (runtime, account.id.try_into().unwrap())
+    }
+
+    #[test]
+    fn credits_on_after_expiry_keeps_the_scheduled_reset() {
+        let (runtime, _) = release_with_credits(Utc::now() - chrono::Duration::minutes(1));
+        let events = runtime.activity_page(None, 100, 1).unwrap().events;
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().any(|e| e.kind == ActivityKind::QuotaReset));
+        assert!(runtime.state.lock().unwrap().credit_releases.is_empty());
+    }
+
+    #[test]
+    fn credits_on_releases_hold_without_reset_until_a_fresh_window() {
+        let reset = Utc::now() + chrono::Duration::days(6);
+        let (runtime, id) = release_with_credits(reset);
+        let events = || runtime.activity_page(None, 100, 1).unwrap().events;
+        assert_eq!(events().len(), 1);
+        assert_eq!(events()[0].data.action, Some(SettingAction::CreditsOn));
+        let observe = |name: &str, pct, at| {
+            runtime.usage(UsageObservation {
+                account: id.clone(),
+                observed_at: Utc::now(),
+                window: Some(WindowObservation {
+                    name: name.to_owned().try_into().unwrap(),
+                    scope: WindowScope::Account,
+                    used_pct: pct,
+                    reset_at: at,
+                }),
+                credits: None,
+            })
+        };
+        observe("7d", Some(99.0), Some(reset));
+        observe("5h", Some(0.0), Some(reset));
+        observe("7d", None, Some(reset));
+        assert_eq!(events().len(), 1);
+        // An explicitly reset weekly limit can fall before the previous deadline.
+        observe("7d", Some(0.0), Some(reset));
+        observe("7d", Some(0.0), Some(reset));
+        let all = events();
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all.iter()
+                .filter(|e| e.kind == ActivityKind::QuotaReset)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn restored_credit_release_waits_for_newer_evidence_of_scheduled_renewal() {
+        let runtime = Runtime::new();
+        let id = AccountId::try_from(crate::accounts::health::tests::fixture().id).unwrap();
+        let now = Utc::now();
+        let due = now - chrono::Duration::minutes(2);
+        let window = WindowName::try_from("7d".to_owned()).unwrap();
+        runtime.activity(ActivityInput {
+            ts: due - chrono::Duration::minutes(5),
+            kind: ActivityKind::AccountChanged,
+            provider: Provider::Codex,
+            account: Some(id.clone()),
+            account_to: None,
+            notable: true,
+            data: ActivityData {
+                action: Some(SettingAction::CreditsOn),
+                window: Some(window.clone()),
+                reset_at: Some(due),
+                ..Default::default()
+            },
+        });
+        let observe = |observed_at, pct, reset_at| UsageObservation {
+            account: id.clone(),
+            observed_at,
+            window: Some(WindowObservation {
+                name: window.clone(),
+                scope: WindowScope::Account,
+                used_pct: Some(pct),
+                reset_at: Some(reset_at),
+            }),
+            credits: None,
+        };
+        let last = now - chrono::Duration::minutes(1);
+        runtime.usage(observe(last, 100.0, due));
+        let (activity, usage) = {
+            let state = runtime.state.lock().unwrap();
+            (
+                state.activity.compact_jsonl().unwrap(),
+                state.usage.snapshot_json().unwrap(),
+            )
+        };
+        let restored = Runtime::new();
+        restored.restore(
+            ActivityLog::restore_jsonl(&activity, now).unwrap(),
+            UsageHistory::restore_json(&usage, now).unwrap(),
+        );
+        let next = due + chrono::Duration::days(7);
+        restored.usage(observe(due, 0.0, next));
+        restored.usage(observe(last, 0.0, next));
+        assert_eq!(
+            restored.activity_page(None, 100, 1).unwrap().events.len(),
+            1
+        );
+        restored.usage(observe(now, 99.5, next));
+        let events = restored.activity_page(None, 100, 1).unwrap().events;
+        assert_eq!(events.len(), 2);
+        let reset = events
+            .iter()
+            .find(|e| e.kind == ActivityKind::QuotaReset)
+            .unwrap();
+        assert_eq!(reset.data.window.as_ref(), Some(&window));
+        assert_eq!(reset.ts, now);
+    }
+
     #[test]
     fn r101_activity_carries_c5_window_through_reached_extension_and_reset() {
         use crate::accounts::{Health, HealthReason, QuotaCooling};

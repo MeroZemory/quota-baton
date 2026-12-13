@@ -269,6 +269,10 @@ impl Default for ActivityLog {
     }
 }
 impl ActivityLog {
+    pub(super) fn retained_events(&self) -> impl Iterator<Item = &DiskActivityEvent> {
+        self.events.iter()
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -658,6 +662,14 @@ impl WriteBehind {
     }
 }
 impl UsageHistory {
+    pub(super) fn last_window_observation(
+        &self,
+        id: &AccountId,
+        name: &WindowName,
+    ) -> Option<DateTime<Utc>> {
+        self.accounts.get(id)?.windows.get(name)?.last_observed
+    }
+
     pub(crate) fn retain_accounts(&mut self, known: &std::collections::BTreeSet<String>) {
         let before = self.accounts.len();
         self.accounts.retain(|id, _| known.contains(id.as_str()));

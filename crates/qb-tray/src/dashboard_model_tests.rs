@@ -690,6 +690,85 @@ fn r7_all_event_wording_variants_keep_semantic_tags_and_no_raw_errors() {
     }
 }
 #[test]
+fn credits_stopped_reports_only_usage_and_keeps_quota_reset_separate_in_both_languages() {
+    use crate::i18n::{UiLanguage, with_language};
+    let data = snapshot();
+    for (language, tag, title, unknown, used, reset_tag, reset_title) in [
+        (
+            UiLanguage::Ko,
+            "크레딧",
+            "크레딧 사용 종료",
+            "크레딧 사용량을 확인할 수 없습니다.",
+            "사용한 크레딧",
+            "초기화",
+            "한도 초기화",
+        ),
+        (
+            UiLanguage::En,
+            "Credits",
+            "Stopped using credits",
+            "Credit usage is unknown.",
+            "Credits used",
+            "Reset",
+            "limit reset",
+        ),
+    ] {
+        with_language(language, || {
+            let mut event = ActivityEvent {
+                kind: "credits_stopped".into(),
+                provider: "codex".into(),
+                account: Some("cx-a".into()),
+                ..Default::default()
+            };
+            let row = event_row(&event, &data.accounts, &clock()).unwrap();
+            assert_eq!(row.tag, tag);
+            assert_eq!(row.category, EventFilter::Credits);
+            assert!(row.title.ends_with(&format!(" · {title}")));
+            assert_eq!(row.body, unknown);
+
+            event.data.window = Some("5h".into());
+            event.data.balance_start = Some(10.into());
+            event.data.balance_stop = Some(7.into());
+            let row = event_row(&event, &data.accounts, &clock()).unwrap();
+            assert!(row.title.ends_with(&format!(" · {title}")));
+            assert_eq!(row.body, format!("{used} · 3"));
+            event.data.credits_used = Some(serde_json::from_str("1234.9").unwrap());
+            let row = event_row(&event, &data.accounts, &clock()).unwrap();
+            assert_eq!(row.body, format!("{used} · 1,234"));
+
+            event.kind = "quota_reset".into();
+            let reset = event_row(&event, &data.accounts, &clock()).unwrap();
+            assert_eq!(reset.tag, reset_tag);
+            assert!(reset.title.ends_with(reset_title));
+            assert_ne!(reset.category, EventFilter::Credits);
+        });
+    }
+}
+
+#[test]
+fn credits_on_requires_available_credits_in_both_languages() {
+    use crate::i18n::{UiLanguage, with_language};
+    let data = snapshot();
+    for (language, condition) in [
+        (UiLanguage::Ko, "유료 크레딧이 있으면"),
+        (UiLanguage::En, "if available"),
+    ] {
+        with_language(language, || {
+            for action in ["credits_on", "allow_credits"] {
+                let mut event = ActivityEvent {
+                    kind: "account_changed".into(),
+                    ..Default::default()
+                };
+                event.data.action = Some(action.into());
+                event.data.allow_credits = action == "allow_credits";
+                let row = event_row(&event, &data.accounts, &clock()).unwrap();
+                assert!(row.body.contains(condition), "{}", row.body);
+            }
+        });
+    }
+}
+
+#[test]
 fn r7_exact_decimal_credit_delta_floor_omits_unknown_and_never_negative() {
     let start = serde_json::from_str::<serde_json::Number>("10000000000000.23").unwrap();
     let stop = serde_json::from_str::<serde_json::Number>("9999999999999.24").unwrap();

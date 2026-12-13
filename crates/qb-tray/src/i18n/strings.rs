@@ -92,10 +92,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (" 외 {}번", " and {} more"),
     (" 초기화", " reset"),
     (
-        " 크레딧으로 처리한 동안 {0} 크레딧을 썼습니다.",
-        " Used {0} credits while serving with credits.",
-    ),
-    (
         " 크레딧으로 처리한 동안 {spent} 크레딧을 썼습니다.",
         " Used {spent} credits while serving with credits.",
     ),
@@ -177,6 +173,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "{0} {1} · 속도 제한을 기다려서 처리",
         "{0} {1} · Completed after waiting for rate limits",
+    ),
+    (
+        "{0} {1} · 크레딧 사용 종료",
+        "{0} {1} · Stopped using credits",
     ),
     (
         "{0} {1} · 크레딧으로 처리 시작",
@@ -1284,9 +1284,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("크레딧 {0} · {1}", "Credits {0} · {1}"),
     ("크레딧 {amount} · {}", "Credits {amount} · {}"),
     ("크레딧 {}", "Credits {}"),
+    ("사용한 크레딧 · {0}", "Credits used · {0}"),
     (
-        "크레딧 대신 구독 한도로 다시 처리합니다.",
-        "Serving with subscription allowance again instead of credits.",
+        "크레딧 사용량을 확인할 수 없습니다.",
+        "Credit usage is unknown.",
     ),
     ("크레딧 사용", "Use credits"),
     ("크레딧 사용 끄기", "Disable credits"),
@@ -1378,8 +1379,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("한도 해제 후 다시 시도", "Retry after the limit clears"),
     ("한도·계정 전환", "Limits · Account switches"),
     (
-        "한도에 도달하면 유료 크레딧으로 계속 처리할 수 있습니다.",
-        "Paid credits can keep requests running after the limit is reached.",
+        "구독 한도에 도달해도 유료 크레딧이 있으면 계속 처리할 수 있습니다.",
+        "After the subscription limit is reached, paid credits may be used if available.",
     ),
     (
         "한도에 도달했습니다. 초기화 시간을 확인하고 있습니다.",

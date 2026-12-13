@@ -872,7 +872,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/dashboard/runtime.rs",
-        "line": 291,
+        "line": 338,
         "rule": "admin-json",
         "snippet": "json!({\"event\":name,\"data\":data})",
         "field": "",
@@ -886,7 +886,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/dashboard/runtime.rs",
-        "line": 551,
+        "line": 604,
         "rule": "admin-json",
         "snippet": "json!({\"event\":event})",
         "field": "",
@@ -895,12 +895,12 @@
         "attribute": ""
       },
       "count": 1,
-      "reason": "Existing dashboard runtime SSE event envelopes and activity projections; actual sessions/detail/activity/usage producer helper; reviewed occurrence in activity."
+      "reason": "Existing dashboard runtime SSE event envelopes and activity projections; actual sessions/detail/activity/usage producer helper; reviewed occurrence in emit_activity."
     },
     {
       "key": {
         "file": "crates/qb-core/src/dashboard/runtime.rs",
-        "line": 783,
+        "line": 868,
         "rule": "admin-json",
         "snippet": "json!({\"event\":event})",
         "field": "",
