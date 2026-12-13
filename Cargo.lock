@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "qb-core"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "qb-proto"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "chrono",
  "serde",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "qb-testkit"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-stream",
  "axum",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "qb-tray"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "quota-baton"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-stream",
