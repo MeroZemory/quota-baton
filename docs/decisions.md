@@ -696,7 +696,7 @@ New Qi sessions passed a real built-in image generation and a local PNG edit thr
 2. **The recent rate** is the change in used percent over the **last 30 minutes** of wall-clock time, divided by 30 minutes. The start value is the sample at or interpolated just before now − 30 min.
    - 30 minutes is 10% of a 5h window and covers at least 6 polls.
    - Shorter spans are dominated by the whole-percent steps. Longer spans react too slowly when qb moves sessions between accounts.
-   - Inside the first 30 minutes of a window, or after a restart, the span starts at the first sample instead. It needs at least 10 minutes and a change of at least 2 steps; until then the value is "측정 중".
+   - Inside the first 30 minutes of a window the span starts at the first sample. On restart, recover recent display samples from the private, atomically replaced `state/usage-forecast-v1.json` checkpoint. The existing writer saves changes once per minute and flushes before handover or shutdown. Missing, invalid or expired samples start cold. This cache never establishes paid serving or routing eligibility. It needs at least 10 minutes and a change of at least 2 steps; until then the value is "측정 중".
 3. **The window average** is used percent divided by the time elapsed since the window started (reset time − window length). It needs no history.
 4. **Which basis gives the projection.**
    - **5h windows** project with the recent rate. The window average is a fallback only while the recent rate is unavailable.

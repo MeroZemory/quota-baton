@@ -1000,7 +1000,7 @@ impl Observability {
             snapshot.signals.merge(Signals::default());
         }
         let dashboard = crate::dashboard::runtime::Runtime::new();
-        restore_dashboard(home, &dashboard);
+        restore_dashboard(home, &dashboard, &state);
         let worker_dashboard = dashboard.clone();
         // 요청 경로에서는 큐가 가득 차도 디스크나 작성자를 기다리지 않는다.
         let (tx, rx) = mpsc::sync_channel(256);
@@ -2336,6 +2336,7 @@ struct Writer {
     dashboard: Option<Arc<crate::dashboard::runtime::Runtime>>,
     activity_plan: crate::dashboard::history::WriteBehind,
     usage_plan: crate::dashboard::history::WriteBehind,
+    forecast_plan: crate::dashboard::history::WriteBehind,
     dashboard_clock: Instant,
 
     home: PathBuf,
@@ -2358,6 +2359,7 @@ impl Writer {
             dashboard: None,
             activity_plan: Default::default(),
             usage_plan: Default::default(),
+            forecast_plan: Default::default(),
             dashboard_clock: now,
             home,
             state,
@@ -2418,7 +2420,21 @@ impl Writer {
             return Ok(());
         };
         let now = u64::try_from(self.dashboard_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (activity_revision, usage_revision) = runtime.revisions();
+        let (activity_revision, usage_revision, forecast_revision) = runtime.revisions();
+        // The predecessor flushes before handing off ownership. Never retry even
+        // a failed cache write after the successor is allowed to publish.
+        if !self.quota_frozen
+            && let Some(revision) = self.forecast_plan.offer(forecast_revision, now, force)
+        {
+            let written = runtime
+                .forecast_snapshot()
+                .checkpoint(Utc::now())
+                .is_some_and(|bytes| atomic_write(&self.home.join(FORECAST_FILE), &bytes).is_ok());
+            self.forecast_plan.complete(revision, written, now);
+            if !written {
+                tracing::warn!("Display forecast checkpoint unavailable; will retry");
+            }
+        }
         let activity = self.activity_plan.offer(activity_revision, now, true);
         let usage = self.usage_plan.offer(usage_revision, now, force);
         if activity.is_none() && usage.is_none() {
@@ -2660,6 +2676,81 @@ mod r7_archive_tests {
         assert!(refresh.notable);
     }
     #[test]
+    fn forecast_checkpoint_survives_freeze_and_ignores_retired_writer() {
+        use crate::dashboard::runtime::Runtime;
+        let temp = qb_testkit::fixture::tempdir_in(
+            std::env::current_exe()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .parent()
+                .unwrap(),
+        )
+        .unwrap();
+        let home = temp.path();
+        crate::platform::create_private_directory_new(&home.join("state")).unwrap();
+        let path = home.join(FORECAST_FILE);
+        let runtime = Runtime::new();
+        let mut writer = Writer::new(home.to_owned(), QuotaState::default());
+        writer.dashboard = Some(runtime.clone());
+        let id = "cx-123abc";
+        let now = Utc::now();
+        for (minutes, used) in [(12, 10.), (6, 11.), (0, 12.)] {
+            let at = now - Duration::minutes(minutes);
+            runtime.observe_credit_forecast(id, 100. - used, at);
+            runtime.observe_usage_forecast(id, "5h", used, Some(now + Duration::hours(1)), at);
+            writer.dashboard_persist(false).unwrap();
+        }
+        let before = runtime.usage_forecast(id, now, None);
+        assert_eq!(
+            before.credit.as_ref().unwrap().recent_credits_per_hour,
+            Some(10.)
+        );
+        assert_eq!(before.windows[0].recent_pct_per_hour, Some(10.));
+        runtime.freeze();
+        writer.flush().unwrap();
+        let next = Runtime::new();
+        restore_dashboard(home, &next, &QuotaState::default());
+        assert_eq!(before, next.usage_forecast(id, now, None));
+        assert!(next.usage_forecast("cx-234abc", now, None).credit.is_none());
+
+        // A bad destination is a cache miss, never a failed takeover.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let mut successor = Writer::new(home.to_owned(), QuotaState::default());
+        successor.dashboard = Some(next.clone());
+        next.observe_credit_forecast(id, 87., Utc::now());
+        successor.flush().unwrap();
+        assert!(successor.forecast_plan.dirty(next.revisions().2));
+        fs::remove_dir(&path).unwrap();
+        successor.quota_frozen = true;
+        successor.flush().unwrap();
+        assert!(!path.exists());
+        successor.quota_frozen = false;
+        successor.flush().unwrap();
+        assert!(!successor.forecast_plan.dirty(next.revisions().2));
+        let latest = Runtime::new();
+        restore_dashboard(home, &latest, &QuotaState::default());
+        assert_eq!(
+            latest
+                .usage_forecast(id, Utc::now(), None)
+                .credit
+                .unwrap()
+                .balance,
+            87.
+        );
+        assert!(next.retain_accounts(&Default::default()));
+        next.observe_credit_forecast(id, 50., Utc::now());
+        assert!(next.usage_forecast(id, Utc::now(), None).credit.is_none());
+        successor.flush().unwrap();
+        let empty = Runtime::new();
+        restore_dashboard(home, &empty, &QuotaState::default());
+        assert!(empty.usage_forecast(id, now, None).credit.is_none());
+        fs::write(path, b"{").unwrap();
+        restore_dashboard(home, &Runtime::new(), &QuotaState::default());
+    }
+
+    #[test]
     fn r7_archive_failed_atomic_write_retries_latest_revision_and_freeze_blocks_late_changes() {
         let temp = qb_testkit::fixture::tempdir_in(
             std::env::current_exe()
@@ -2719,7 +2810,7 @@ mod r7_archive_tests {
         assert!(!writer.activity_plan.dirty(revisions.0));
         assert!(!writer.usage_plan.dirty(revisions.1));
         let restored = crate::dashboard::runtime::Runtime::new();
-        restore_dashboard(home, &restored);
+        restore_dashboard(home, &restored, &QuotaState::default());
         let events = restored.activity_page(None, 200, 7).unwrap().events;
         assert_eq!(events.len(), 2);
         assert!(events.iter().any(|event| event.data.recovered));
@@ -2756,7 +2847,13 @@ fn provider_for(id: &str) -> Provider {
         Provider::Codex
     }
 }
-fn restore_dashboard(home: &Path, dashboard: &crate::dashboard::runtime::Runtime) {
+const FORECAST_FILE: &str = "state/usage-forecast-v1.json";
+
+fn restore_dashboard(
+    home: &Path,
+    dashboard: &crate::dashboard::runtime::Runtime,
+    quota: &QuotaState,
+) {
     use crate::dashboard::history::{ActivityLog, INPUT_BYTES, UsageHistory};
     fn bounded(path: &Path) -> Option<Vec<u8>> {
         use std::io::Read;
@@ -2778,6 +2875,30 @@ fn restore_dashboard(home: &Path, dashboard: &crate::dashboard::runtime::Runtime
         .and_then(|bytes| UsageHistory::restore_json(&bytes, now).ok())
         .unwrap_or_default();
     dashboard.restore(activity, usage);
+    let path = home.join(FORECAST_FILE);
+    #[cfg(unix)]
+    let snapshot = crate::platform::read_private_bytes(&path, INPUT_BYTES).ok();
+    #[cfg(windows)]
+    let snapshot = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.is_file() && !crate::platform::metadata_is_reparse(m))
+        .and_then(|_| bounded(&path));
+    if let Some(bytes) = snapshot
+        && let Some(mut forecasts) = crate::usage_forecast::Forecasts::restore(&bytes, now)
+    {
+        for (id, snapshot) in &quota.accounts {
+            for w in &snapshot.windows {
+                forecasts.check_period(
+                    id,
+                    &w.name,
+                    w.observed_at.unwrap_or(snapshot.observed_at),
+                    w.reset_at,
+                    w.used_pct,
+                );
+            }
+        }
+        dashboard.restore_forecasts(forecasts);
+    }
 }
 
 fn prune(dir: &Path) {
@@ -2869,7 +2990,7 @@ mod tests {
     }
 
     #[test]
-    fn r13_forecast_observation_uses_fresh_values_and_stays_cold_after_restore() {
+    fn r13_forecast_observation_restores_only_real_samples_without_replaying_cached_quota() {
         let dir = directory();
         let obs = Observability::new(dir.path(), None).unwrap();
         let now = Utc::now();
@@ -2886,12 +3007,9 @@ mod tests {
         assert_eq!(window.recent_pct_per_hour, Some(12.));
         obs.flush().unwrap();
         let restored = Observability::new(dir.path(), None).unwrap();
-        assert!(
-            restored
-                .dashboard()
-                .usage_forecast("cx-123abc", now, None)
-                .windows
-                .is_empty()
+        assert_eq!(
+            restored.dashboard().usage_forecast("cx-123abc", now, None),
+            forecast
         );
     }
 

@@ -855,6 +855,8 @@ It is written behind, at most 60 s late, and flushed on drain and exit. It holds
 
 `state/activity.jsonl` holds bounded, compacted 7-day typed activity. `state/usage-history.json` holds bounded 48-hour account-window observations, reset markers and credit spans. Both use atomic replacement and write-behind no more than 60 s late. Retention bounds account counts, points and physical allocations as well as time. Restart cannot reconstruct volatile counters; views mark that evidence unknown.
 
+The same writer saves recent display samples separately in `state/usage-forecast-v1.json`. It atomically replaces this optional file at most once per minute during normal operation and flushes pending changes before shutdown or handover. A crash can lose the latest batch. Only recognized accounts and usable samples from the current 30-minute interval (including an interpolation predecessor) can resume a speed estimate. A missing, oversized, stale or corrupt cache never blocks requests. Restored values cannot establish paid serving, account eligibility or a quota reset.
+
 The activity archive also retains a typed sequence checkpoint when all events have expired. New activity after restart must have a sequence greater than every previously issued cursor; the checkpoint is not an activity event and is not returned in queries.
 
 The tray writes `state/ui.json` atomically with schema and geometry only: position, size, DPI and maximized state. It never writes search text, selected session, filters, labels, charts or detail payloads. Dashboard data routes require the same authentication and Host/Origin checks as all other admin routes.

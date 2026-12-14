@@ -17,6 +17,8 @@ struct State {
     activity: ActivityLog,
     usage: UsageHistory,
     usage_forecasts: crate::usage_forecast::Forecasts,
+    forecast_revision: u64,
+    forecast_members: Option<BTreeSet<String>>,
     accounts: BTreeMap<AccountId, AccountFacts>,
     credits: BTreeMap<AccountId, bool>,
     credit_releases: BTreeMap<AccountId, CreditRelease>,
@@ -232,6 +234,8 @@ impl Runtime {
                 activity: ActivityLog::default(),
                 usage: UsageHistory::default(),
                 usage_forecasts: crate::usage_forecast::Forecasts::default(),
+                forecast_revision: 0,
+                forecast_members: None,
                 accounts: BTreeMap::new(),
                 credits: BTreeMap::new(),
                 credit_releases: BTreeMap::new(),
@@ -631,13 +635,17 @@ impl Runtime {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let usage_revision = state.usage.revision();
         state.usage.retain_accounts(known);
-        state.usage_forecasts.retain_accounts(known);
+        state.forecast_members = Some(known.clone());
+        let removed = state.usage_forecasts.retain_accounts(known);
+        if removed {
+            state.forecast_revision += 1;
+        }
         state.accounts.retain(|id, _| known.contains(id.as_str()));
         state
             .credit_releases
             .retain(|id, _| known.contains(id.as_str()));
         state.credits.retain(|id, _| known.contains(id.as_str()));
-        state.usage.revision() != usage_revision
+        removed || state.usage.revision() != usage_revision
     }
 
     /// Called under the account store transaction before enabling its observer.
@@ -682,6 +690,9 @@ impl Runtime {
             };
             if state.accounts.len() >= 128 && !state.accounts.contains_key(&id) {
                 return;
+            }
+            if let Some(known) = &mut state.forecast_members {
+                known.insert(account.id.clone());
             }
             state.accounts.insert(id.clone(), facts.clone())
         };
@@ -880,7 +891,13 @@ impl Runtime {
         if observed_at > Utc::now() || AccountId::try_from(id.to_owned()).is_err() {
             return;
         }
-        if let Some(mut state) = self.writable() {
+        if let Some(mut state) = self.writable()
+            && state
+                .forecast_members
+                .as_ref()
+                .is_none_or(|known| known.contains(id))
+        {
+            state.forecast_revision += 1;
             state
                 .usage_forecasts
                 .observe(id, name, used_pct, reset_at, observed_at);
@@ -908,7 +925,13 @@ impl Runtime {
         if observed_at > Utc::now() || AccountId::try_from(id.to_owned()).is_err() {
             return;
         }
-        if let Some(mut state) = self.writable() {
+        if let Some(mut state) = self.writable()
+            && state
+                .forecast_members
+                .as_ref()
+                .is_none_or(|known| known.contains(id))
+        {
+            state.forecast_revision += 1;
             state
                 .usage_forecasts
                 .observe_reset(id, name, reset_at, observed_at);
@@ -918,7 +941,13 @@ impl Runtime {
         if observed_at > Utc::now() || AccountId::try_from(id.to_owned()).is_err() {
             return;
         }
-        if let Some(mut state) = self.writable() {
+        if let Some(mut state) = self.writable()
+            && state
+                .forecast_members
+                .as_ref()
+                .is_none_or(|known| known.contains(id))
+        {
+            state.forecast_revision += 1;
             state
                 .usage_forecasts
                 .observe_credit(id, balance, observed_at);
@@ -1221,9 +1250,26 @@ impl Runtime {
             }
         }
     }
-    pub(crate) fn revisions(&self) -> (u64, u64) {
+    pub(crate) fn restore_forecasts(&self, forecasts: crate::usage_forecast::Forecasts) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.usage_forecasts = forecasts;
+        // Rewrite after validation so stale or removed entries disappear on disk.
+        state.forecast_revision += 1;
+    }
+    pub(crate) fn forecast_snapshot(&self) -> crate::usage_forecast::Forecasts {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usage_forecasts
+            .clone()
+    }
+    pub(crate) fn revisions(&self) -> (u64, u64, u64) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (state.activity.revision(), state.usage.revision())
+        (
+            state.activity.revision(),
+            state.usage.revision(),
+            state.forecast_revision,
+        )
     }
     pub(crate) fn archive(&self, activity: bool, usage: bool) -> Archive {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());

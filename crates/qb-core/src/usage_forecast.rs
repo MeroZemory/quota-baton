@@ -1,4 +1,4 @@
-//! Display-only, restart-cold usage estimates from actual reported observations.
+//! Display-only usage estimates from actual reported observations.
 //!
 //! Two observed steps conservatively means two positive usage increments (or
 //! credit decreases), not two polls. Equal values contribute wall-clock coverage
@@ -10,6 +10,8 @@
 //! This display-only tolerance never suppresses a value drop or a passed reset.
 
 use std::collections::{BTreeMap, VecDeque};
+
+mod checkpoint;
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -28,13 +30,15 @@ pub type WindowUsageForecast = qb_proto::admin_account::WindowUsageForecast<Date
 pub type CreditUsageForecast = qb_proto::admin_account::CreditUsageForecast<DateTime<Utc>>;
 pub type AccountUsageForecast = qb_proto::admin_account::AccountUsageForecast<DateTime<Utc>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Sample {
     at: DateTime<Utc>,
     value: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Track {
     samples: VecDeque<Sample>,
     // Eligibility is based on actual observations, never coalesced point pairs.
@@ -136,7 +140,8 @@ impl Track {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WindowState {
     window_seconds: i64,
     reset_at: Option<DateTime<Utc>>,
@@ -146,7 +151,8 @@ struct WindowState {
     track: Option<Track>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AccountState {
     windows: BTreeMap<String, WindowState>,
     credit: Option<Track>,
@@ -181,8 +187,10 @@ pub struct Forecasts {
 }
 
 impl Forecasts {
-    pub(crate) fn retain_accounts(&mut self, known: &std::collections::BTreeSet<String>) {
+    pub(crate) fn retain_accounts(&mut self, known: &std::collections::BTreeSet<String>) -> bool {
+        let before = self.accounts.len();
         self.accounts.retain(|id, _| known.contains(id));
+        before != self.accounts.len()
     }
 
     pub fn observe(
