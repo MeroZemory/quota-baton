@@ -1378,6 +1378,9 @@ impl Readset {
             }
             ("date", [Shape::JsonScalar]) => Scalar.optional(),
             ("group", [Scalar]) => Scalar,
+            ("quota_cooling_for", [Object("Window"), Scalar, Scalar]) if self.native => {
+                Object("QuotaCooling").optional()
+            }
             ("timestamp", [Shape::JsonScalar]) if self.native => Scalar.optional(),
             (
                 "claude_window_applies_to_model",
@@ -1463,8 +1466,10 @@ impl Readset {
             ("values", Shape::Map(s), []) => (*s.clone()).rows(),
             ("iter", Shape::Rows(_), []) => base,
             ("as_bytes", Scalar, []) if self.native => Scalar.rows(),
-            ("all", Shape::Rows(item), [_]) if self.native && **item == Scalar => {
-                if self.callback(&call.args[0], &[Scalar]) == Scalar {
+            ("all", Shape::Rows(item), [_])
+                if self.native && matches!(**item, Scalar | Object("Window")) =>
+            {
+                if self.callback(&call.args[0], &[*item.clone()]) == Scalar {
                     Scalar
                 } else {
                     self.reject("non-scalar all predicate")
@@ -1567,6 +1572,7 @@ impl Readset {
             ("cool", Object("Account"), [Scalar, Scalar, Scalar]) if self.native => Scalar,
             ("applies_to", Object("UnusableEvidence"), [Scalar, Scalar]) => Scalar,
             ("bounded", Object("Limits"), []) => base,
+            ("is_null", JsonScalar, []) if self.native => Scalar,
             ("as_str" | "as_bool" | "as_f64", JsonScalar, []) => Scalar.optional(),
             ("as_str", Scalar, []) => Scalar,
             ("split", Scalar, [Scalar]) if self.native => Scalar.rows(),
@@ -1655,6 +1661,11 @@ fn kernel_readset(source: &str, permit: bool) -> Vec<String> {
 // Adding a call requires an argument/receiver rule AND a checked root here.
 // Unselected HealthSignal arms are outside this UsageSnapshot-only boundary.
 const HEALTH_ROOTS: &[(&str, &str, &str)] = &[
+    (
+        "",
+        "quota_cooling_for",
+        "fn quota_cooling_for(w: &serde_json::Value, reset_at: DateTime<Utc>, started_at: DateTime<Utc>,) -> Option<QuotaCooling>",
+    ),
     (
         "",
         "claude_window_applies_to_model",
@@ -1767,6 +1778,11 @@ fn native_bindings(owner: &'static str, name: &str) -> Vec<(&'static str, Shape)
         vec![("self", Object(owner))]
     };
     let mut args = match name {
+        "quota_cooling_for" => vec![
+            ("w", Object("Window")),
+            ("reset_at", Scalar),
+            ("started_at", Scalar),
+        ],
         "claude_window_applies_to_model" => {
             vec![("window", Scalar.optional()), ("model", Scalar.optional())]
         }
@@ -2326,6 +2342,25 @@ fn raw_quota_keys_dynamic_probes_and_wrong_levels_are_closed() {
             native_readset(&fixture, CREDITS_SOURCE, HISTORY_SOURCE),
             planted,
         );
+    }
+}
+
+#[test]
+fn native_window_predicate_and_cooling_helper_reject_unknown_fields() {
+    for needle in [
+        r#"fresh.iter().all(|w| match w["name"]"#,
+        r#"w["name"].as_str().map(|name| QuotaCooling"#,
+        r#"snapshot["signals"]["active_limit"].is_null()"#,
+    ] {
+        let changed = HEALTH_SOURCE.replacen(
+            needle,
+            &needle
+                .replace("\"name\"", "\"unknown\"")
+                .replace("\"active_limit\"", "\"unknown\""),
+            1,
+        );
+        assert_ne!(changed, HEALTH_SOURCE);
+        assert!(!native_readset(&changed, CREDITS_SOURCE, HISTORY_SOURCE).is_empty());
     }
 }
 
