@@ -95,6 +95,7 @@ async fn takeover(
             source_last_refresh: None,
             source_mtime: Some("2026-01-01T00:00:00Z".into()),
             owner_alive: false,
+            owner_unknown: false,
             existing_id: None,
             inspect_digest: DIGEST.into(),
         })

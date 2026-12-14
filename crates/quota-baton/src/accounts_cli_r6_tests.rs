@@ -26,6 +26,7 @@ fn metadata() -> Value {
         source_last_refresh: None,
         source_mtime: Some("2026-01-01T00:00:00Z".into()),
         owner_alive: false,
+        owner_unknown: false,
         existing_id: None,
         inspect_digest: "synthetic-digest".into(),
     })
@@ -175,8 +176,55 @@ async fn missing_digest_prevents_commit_even_with_yes() {
 }
 
 #[tokio::test]
-async fn claude_default_flags_are_forwarded_without_local_source_access() {
-    let f = fixture(metadata(), None, StatusCode::OK).await;
+async fn unknown_owner_never_suggests_yes_or_commits_even_with_yes() {
+    for (language, yes, alive) in [
+        (qb_core::config::UiLanguage::Ko, false, true),
+        (qb_core::config::UiLanguage::En, true, false),
+    ] {
+        let mut value = metadata();
+        value["owner_alive"] = json!(alive);
+        value["owner_unknown"] = json!(true);
+        let english = language == qb_core::config::UiLanguage::En;
+        let lines =
+            takeover_inspect_lines(&value, LoginProvider::Claude, false, english).join("\n");
+        assert!(!lines.contains("계속 진행") && !lines.contains("You can continue"));
+        assert!(!lines.contains("열어 두어도") && !lines.contains("can stay open"));
+        let mut f = fixture(value, None, StatusCode::OK).await;
+        f.config.ui.language = language;
+        let error = takeover(
+            f.home.path(),
+            &f.config,
+            LoginProvider::Claude,
+            PathBuf::from("synthetic/missing-claude-home"),
+            false,
+            false,
+            yes,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.downcast_ref::<TakeoverInspectOnly>().is_some(), !yes);
+        let message = if yes {
+            crate::friendly_error(&error)
+        } else {
+            error.to_string()
+        };
+        assert!(!message.contains("--yes"));
+        assert!(message.contains(if english {
+            "Could not check whether the original app is running. Inspect again."
+        } else {
+            "원래 앱이 실행 중인지 확인하지 못했습니다. 다시 검사하세요."
+        }));
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["phase"], "inspect");
+    }
+}
+
+#[tokio::test]
+async fn claude_default_flags_commit_with_a_running_owner_without_local_source_access() {
+    let mut value = metadata();
+    value["owner_alive"] = json!(true);
+    let f = fixture(value, None, StatusCode::OK).await;
     tokio::time::timeout(
         Duration::from_secs(3),
         takeover(
@@ -194,6 +242,9 @@ async fn claude_default_flags_are_forwarded_without_local_source_access() {
     .unwrap();
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["phase"], "inspect");
+    assert_eq!(requests[1]["phase"], "commit");
+    assert_eq!(requests[1]["inspect_digest"], "synthetic-digest");
     for request in requests.iter() {
         assert_eq!(request["provider"], "claude");
         assert_eq!(request["replace"], false);
@@ -281,14 +332,14 @@ fn warnings_and_results_only_render_allowlisted_scalar_fields() {
     let mut hostile = metadata();
     hostile["access_token"] = json!("synthetic-secret");
     hostile["unexpected"] = json!({"refresh_token":"synthetic-secret"});
-    let normal = takeover_inspect_lines(&hostile, false).join("\n");
+    let normal = takeover_inspect_lines(&hostile, LoginProvider::Codex, false, false).join("\n");
     assert!(normal.contains("원래 앱"));
     assert!(normal.contains("synthetic@example.invalid"));
     assert!(normal.contains("원본 수정 시각"));
     assert!(normal.contains("원래 앱 실행 중: 감지되지 않음 (최선의 확인)"));
     assert!(!normal.contains("synthetic-secret"));
     assert!(!normal.contains("synthetic-digest"));
-    let stronger = takeover_inspect_lines(&hostile, true).join("\n");
+    let stronger = takeover_inspect_lines(&hostile, LoginProvider::Codex, true, false).join("\n");
     assert!(stronger.contains("전체 토큰 계열이 폐기"));
     let result = takeover_result_line(
         &json!({"id":"cx-synthetic", "refresh":{"ok":false}, "access_token":"synthetic-secret"}),
@@ -301,6 +352,41 @@ fn warnings_and_results_only_render_allowlisted_scalar_fields() {
             .chars()
             .any(char::is_control)
     );
+}
+
+#[test]
+fn only_full_claude_transfer_allows_open_sessions_and_warns_about_reauthentication() {
+    let mut value = metadata();
+    value["owner_alive"] = json!(true);
+    let render = |provider, keep_source, english| {
+        takeover_inspect_lines(&value, provider, keep_source, english).join("\n")
+    };
+    let ko = render(LoginProvider::Claude, false, false);
+    for message in [
+        "토큰 관리 권한을 넘겨받아 즉시 토큰을 갱신",
+        "기존 Claude 세션은 열어 두어도 됩니다",
+        "인증이 만료되면 해당 세션에서 다시 로그인해야 할 수 있습니다",
+        "감지됨 · 계속 진행할 수 있습니다",
+    ] {
+        assert!(ko.contains(message));
+    }
+    assert!(!ko.contains("종료"));
+    let en = render(LoginProvider::Claude, false, true);
+    for message in [
+        "takes over token management and immediately refreshes the credentials",
+        "Existing Claude sessions can stay open",
+        "If their authentication expires, you may need to sign in again",
+        "Detected · You can continue",
+    ] {
+        assert!(en.contains(message));
+    }
+    for provider in [LoginProvider::Claude, LoginProvider::Codex] {
+        let keep = render(provider, true, false);
+        assert!(keep.contains("감지됨 · 먼저 종료하세요"));
+        assert!(keep.contains("전체 토큰 계열이 폐기"));
+        assert!(!keep.contains("열어 두어도"));
+    }
+    assert!(render(LoginProvider::Codex, false, false).contains("감지됨 · 먼저 종료하세요"));
 }
 
 #[test]

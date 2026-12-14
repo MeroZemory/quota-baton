@@ -18,6 +18,8 @@ pub struct TakeoverInspect {
     #[serde(deserialize_with = "required_nullable")]
     pub source_mtime: Option<String>,
     pub owner_alive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_unknown: bool,
     #[serde(deserialize_with = "required_nullable")]
     pub existing_id: Option<String>,
     pub inspect_digest: String,

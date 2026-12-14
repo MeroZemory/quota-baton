@@ -209,28 +209,59 @@ pub(crate) async fn run_accounts(
     }
     Ok(())
 }
-fn takeover_inspect_lines(value: &serde_json::Value, keep_source: bool) -> Vec<String> {
-    let mut lines = vec![format!(
-        "가져오면 quota-baton이 이 계정의 토큰을 관리합니다. 원래 앱({})은 로그아웃되며, 다시 쓰려면 그 앱에서 새로 로그인해야 합니다. 원래 앱이 켜져 있으면 먼저 종료하세요.",
-        cell(&value["source_path"])
-    )];
+fn takeover_inspect_lines(
+    value: &serde_json::Value,
+    provider: LoginProvider,
+    keep_source: bool,
+    english: bool,
+) -> Vec<String> {
+    let claude_transfer = matches!(provider, LoginProvider::Claude) && !keep_source;
+    let owner_unknown = value["owner_unknown"] == true;
+    let english = (claude_transfer || owner_unknown) && english;
+    let mut lines = if owner_unknown {
+        Vec::new()
+    } else if claude_transfer {
+        vec![if english {
+            "When you transfer this account, quota-baton takes over token management and immediately refreshes the credentials. Existing Claude sessions can stay open. If their authentication expires, you may need to sign in again.".into()
+        } else {
+            "계정을 가져오면 quota-baton이 토큰 관리 권한을 넘겨받아 즉시 토큰을 갱신합니다. 기존 Claude 세션은 열어 두어도 됩니다. 인증이 만료되면 해당 세션에서 다시 로그인해야 할 수 있습니다.".into()
+        }]
+    } else {
+        vec![format!(
+            "가져오면 quota-baton이 이 계정의 토큰을 관리합니다. 원래 앱({})은 로그아웃되며, 다시 쓰려면 그 앱에서 새로 로그인해야 합니다. 원래 앱이 켜져 있으면 먼저 종료하세요.",
+            cell(&value["source_path"])
+        )]
+    };
     if keep_source {
         lines.push("강한 경고: --keep-source는 원본 토큰 파일을 남깁니다. 원래 앱이 이 토큰을 다시 갱신하면 전체 토큰 계열이 폐기되어 양쪽 모두 다시 로그인해야 할 수 있습니다. 원래 앱을 실행하지 마세요.".into());
     }
-    for (key, label) in [
-        ("email", "이메일"),
-        ("plan", "요금제"),
-        ("provider_account_id", "제공자 계정 ID"),
-        ("source_path", "원본 경로"),
-        ("source_last_refresh", "원본 최근 갱신"),
-        ("source_mtime", "원본 수정 시각"),
-        ("owner_alive", "원래 앱 실행 중"),
-        ("existing_id", "기존 계정 ID"),
+    for (key, ko, en) in [
+        ("email", "이메일", "Email"),
+        ("plan", "요금제", "Plan"),
+        (
+            "provider_account_id",
+            "제공자 계정 ID",
+            "Provider account ID",
+        ),
+        ("source_path", "원본 경로", "Source path"),
+        (
+            "source_last_refresh",
+            "원본 최근 갱신",
+            "Last source refresh",
+        ),
+        ("source_mtime", "원본 수정 시각", "File modified"),
+        ("owner_alive", "원래 앱 실행 중", "Original app running"),
+        ("existing_id", "기존 계정 ID", "Existing account ID"),
     ] {
+        let label = if english { en } else { ko };
         let display = if key == "owner_alive" {
-            match value[key].as_bool() {
+            match value[key].as_bool().filter(|_| !owner_unknown) {
+                Some(true) if english => "Detected · You can continue".into(),
+                Some(true) if claude_transfer => "감지됨 · 계속 진행할 수 있습니다".into(),
                 Some(true) => "감지됨 · 먼저 종료하세요".into(),
+                Some(false) if english => "Not detected (best effort)".into(),
                 Some(false) => "감지되지 않음 (최선의 확인)".into(),
+                None if english => "Unknown".into(),
                 None => "알 수 없음".into(),
             }
         } else {
@@ -308,8 +339,21 @@ async fn takeover(
         .await?,
     )
     .await?;
-    for line in takeover_inspect_lines(&inspect, keep_source) {
+    let english = config.ui.language == qb_core::config::UiLanguage::En;
+    for line in takeover_inspect_lines(&inspect, provider, keep_source, english) {
         println_utf8!("{line}");
+    }
+    if inspect["owner_unknown"] == true {
+        let message = if english {
+            "Could not check whether the original app is running. Inspect again."
+        } else {
+            "원래 앱이 실행 중인지 확인하지 못했습니다. 다시 검사하세요."
+        };
+        return Err(if yes {
+            account_error(message)
+        } else {
+            anyhow::Error::new(TakeoverInspectOnly).context(message)
+        });
     }
     if !yes {
         return Err(TakeoverInspectOnly.into());

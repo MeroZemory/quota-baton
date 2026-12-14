@@ -67,6 +67,8 @@ pub struct Journal {
     pub schema: u8,
     pub operation: String,
     pub inspect_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
     pub provider: Provider,
     pub requested_path: PathBuf,
     pub source: SourceProof,
@@ -103,6 +105,15 @@ impl Journal {
             .and_then(|v| v.to_str())
             .and_then(|v| v.strip_prefix(&prefix));
         if self.schema != 1
+            || self.retry_of.as_ref().is_some_and(|parent| {
+                self.provider != Provider::Claude
+                    || self.keep_source
+                    || !self.replace
+                    || self.expected.is_none()
+                    || parent == &self.operation
+                    || parent.len() != 64
+                    || !parent.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             || self.inspect_digest.len() != 64
             || !self.inspect_digest.bytes().all(|b| b.is_ascii_hexdigit())
             || self.source.sha256.len() != 64
@@ -111,7 +122,22 @@ impl Journal {
             || !self.source.path.is_absolute()
             || self.source.path.file_name().is_none_or(|n| n != filename)
             || self.destination.parent() != self.source.path.parent()
-            || suffix.is_none_or(|s| s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()))
+            || suffix.is_none_or(|s| {
+                let date = if let Some((date, tag)) = s.split_once("-retry-") {
+                    if self.provider != Provider::Claude
+                        || self.keep_source
+                        || !self.replace
+                        || self.expected.is_none()
+                        || self.operation.get(..16) != Some(tag)
+                    {
+                        return true;
+                    }
+                    date
+                } else {
+                    s
+                };
+                date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit())
+            })
             || self.account.provider != self.provider
             || self.account.id != self.account.identity.id()
             || self.account.identity.provider() != self.provider

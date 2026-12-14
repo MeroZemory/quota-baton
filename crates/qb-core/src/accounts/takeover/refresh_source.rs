@@ -1,5 +1,5 @@
 //! State used only by the selected CPA workflow and explicit injected testkit.
-use super::{Dependencies, Journal, Owner};
+use super::{Dependencies, Journal, owner_permits_transfer};
 use std::{io, sync::Arc};
 use tokio::sync::Mutex;
 
@@ -28,8 +28,18 @@ impl RefreshSourceContext {
     pub fn verify_retired_source(&self, journal: &Journal) -> io::Result<()> {
         let unavailable = || io::Error::other("native takeover source unavailable");
         let deps = self.dependencies.as_ref().ok_or_else(unavailable)?;
-        if deps.source.owner(journal.provider, &journal.source) != Owner::Stopped {
+        if !owner_permits_transfer(
+            journal.provider,
+            journal.keep_source,
+            deps.source.owner(journal.provider, &journal.source),
+        ) {
             return Err(unavailable());
+        }
+        if journal.provider == super::Provider::Claude && !journal.keep_source {
+            return deps
+                .source
+                .verify_retired_claude(&journal.source, &journal.destination)
+                .map_err(|_| unavailable());
         }
         deps.source
             .retire(

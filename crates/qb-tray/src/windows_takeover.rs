@@ -56,21 +56,21 @@ pub(super) fn card(state: &str) -> Overlay {
     let body = if confirming {
         format!(
             "{}{}\n\n{}",
-            data.inspect.warning(),
+            data.inspect.warning(&data.provider),
             if data.inspect.existing_id.is_some() {
                 i18n::static_text("\n기존 계정을 교체합니다. 계정 ID, 연결 및 기록은 유지됩니다.")
             } else {
                 ""
             },
-            data.inspect.identity(v2::provider_label(&data.provider))
+            data.inspect.identity(&data.provider)
         )
     } else {
-        data.inspect.identity(v2::provider_label(&data.provider))
+        data.inspect.identity(&data.provider)
     };
     Overlay::TakeoverCard {
         body,
         confirming,
-        ready: data.inspect.can_confirm() && state != "takeover-pending",
+        ready: data.inspect.can_confirm(&data.provider) && state != "takeover-pending",
         replace: data.inspect.existing_id.is_some(),
     }
 }
@@ -239,7 +239,7 @@ fn advance_owned(
     Some(inspected.clone())
 }
 fn accepts(owner: usize, state: Option<&str>, expected: &str, data: &Inspected) -> bool {
-    owner == data.ticket && state == Some(expected) && data.inspect.can_confirm()
+    owner == data.ticket && state == Some(expected) && data.inspect.can_confirm(&data.provider)
 }
 pub(super) fn next() {
     if advance("takeover-inspected", "takeover-confirm").is_none() {
@@ -308,6 +308,33 @@ pub(super) fn commit(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn r6_running_owner_only_allows_claude_to_advance_and_commit() {
+        for provider in ["claude", "codex"] {
+            let mut view = view_ownership::ViewOwnership::default();
+            let ticket = view.set(Some("takeover-inspected".into()));
+            let mut data = Some(Inspected {
+                ticket,
+                provider: provider.into(),
+                path: "C:/synthetic/home".into(),
+                inspect: serde_json::from_value(serde_json::json!({
+                    "source_path":"C:/synthetic/home", "owner_alive":true, "inspect_digest":"digest"
+                }))
+                .unwrap(),
+            });
+            let confirmed = advance_owned(
+                &mut view,
+                &mut data,
+                "takeover-inspected",
+                "takeover-confirm",
+            );
+            assert_eq!(confirmed.is_some(), provider == "claude");
+            let pending =
+                advance_owned(&mut view, &mut data, "takeover-confirm", "takeover-pending");
+            assert_eq!(pending.is_some(), provider == "claude");
+        }
+    }
+
     #[test]
     fn r6_atomic_transition_keeps_pending_identity_and_rejects_duplicate_commit() {
         let mut view = view_ownership::ViewOwnership::default();

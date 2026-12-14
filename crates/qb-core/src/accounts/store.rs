@@ -1506,6 +1506,12 @@ macro_rules! takeover_store_api {
         let tokens = self.protector.decrypt(&record.account.id, &record.secret_dpapi_b64)?;
         let mut account = record.account;
         account.token_meta.refresh_uncertain = false;
+        // A completed receipt suppresses duplicate POSTs. It does not prove
+        // that the original Claude credentials were successfully rotated.
+        let terminal = terminal.or_else(|| {
+            (!result.ok && account.provider == super::Provider::Claude)
+                .then(|| "takeover_unverified".to_owned())
+        });
         if let Some(reason) = terminal {
             account.apply_health_signal(super::HealthSignal::TerminalRefresh { reason }, chrono::Utc::now());
         }
@@ -1536,6 +1542,7 @@ macro_rules! takeover_store_api {
             let mut old_account = old.account.clone();
             old_account.generation = journal.account.generation;
             if old.inspect_digest != journal.inspect_digest || old.source != journal.source
+                || old.retry_of != journal.retry_of
                 || old.account.id != journal.account.id || old.provider != journal.provider
                 || old.operation != journal.operation || old.expected != journal.expected
                 || old_account != journal.account
@@ -2496,6 +2503,7 @@ mod tests {
         let journal = Journal {
             schema: 0,
             operation: "invalid-synthetic-operation".into(),
+            retry_of: None,
             inspect_digest: String::new(),
             provider: account.provider,
             requested_path: store.home().join("synthetic-source/auth.json"),

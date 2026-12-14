@@ -251,6 +251,27 @@ impl SourceAccess for NativeSource {
         }
         owner(provider, proof)
     }
+    fn verify_retired_claude(
+        &self,
+        proof: &SourceProof,
+        destination: &Path,
+    ) -> Result<(), TakeoverError> {
+        if !retirement_evidence(proof, destination)? {
+            return Err(TakeoverError::Conflict);
+        }
+        // A hard link back to the retired object is not a new credential.
+        match fs::symlink_metadata(&proof.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(TakeoverError::Unavailable),
+            Ok(_) => {
+                let current = snapshot(&mut held(&proof.path, false)?, &proof.path)?.proof;
+                if (current.volume, current.index) == (proof.volume, proof.index) {
+                    return Err(TakeoverError::Conflict);
+                }
+                Ok(())
+            }
+        }
+    }
     fn now(&self) -> DateTime<Utc> {
         Utc::now()
     }
@@ -425,7 +446,7 @@ fn owner(provider: Provider, proof: &SourceProof) -> Owner {
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
         if orca_home && name.starts_with("orca") {
-            return Owner::Running;
+            return Owner::Unknown;
         }
         let native = name == format!("{}.exe", provider.as_str());
         if native || name == "node.exe" {
@@ -623,6 +644,37 @@ mod tests {
         ));
         assert_eq!(fs::read(source).unwrap(), before.bytes.as_slice());
         assert_eq!(fs::read(destination).unwrap(), b"unrelated destination");
+    }
+
+    #[test]
+    fn live_claude_verifies_retired_object_without_touching_a_new_login() {
+        let (_home, source, before) = fixture();
+        let destination = before.proof.path.with_file_name("original-retired");
+        NativeSource
+            .retire(Provider::Claude, &before.proof, &destination, false)
+            .unwrap();
+        NativeSource
+            .verify_retired_claude(&before.proof, &destination)
+            .unwrap();
+        fs::hard_link(&destination, &source).unwrap();
+        assert!(
+            NativeSource
+                .verify_retired_claude(&before.proof, &destination)
+                .is_err()
+        );
+        fs::remove_file(&source).unwrap();
+        fs::write(&source, b"new independent login").unwrap();
+        NativeSource
+            .verify_retired_claude(&before.proof, &destination)
+            .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"new independent login");
+        fs::remove_file(&destination).unwrap();
+        assert!(
+            NativeSource
+                .verify_retired_claude(&before.proof, &destination)
+                .is_err()
+        );
+        assert!(source.exists());
     }
 
     #[test]

@@ -77,6 +77,333 @@ struct EngineFixture {
     path: std::path::PathBuf,
     _root: tempfile::TempDir,
 }
+
+// Models Claude recreating its source after the first rename. Retirement of
+// each exact proof is idempotent, including the verification before refresh.
+struct RecreatedSource {
+    original: SourceSnapshot,
+    fresh: SourceSnapshot,
+    now: chrono::DateTime<chrono::Utc>,
+    stage: std::sync::atomic::AtomicUsize,
+    fresh_owner: Owner,
+}
+impl SourceAccess for RecreatedSource {
+    fn snapshot(&self, _: Provider, _: &std::path::Path) -> Result<SourceSnapshot, TakeoverError> {
+        let source = match self.stage.load(Ordering::SeqCst) {
+            0 => &self.original,
+            1 => &self.fresh,
+            _ => return Err(TakeoverError::Unavailable),
+        };
+        Ok(SourceSnapshot {
+            proof: source.proof.clone(),
+            bytes: zeroize::Zeroizing::new(source.bytes.to_vec()),
+        })
+    }
+    fn owner(&self, _: Provider, proof: &SourceProof) -> Owner {
+        if proof == &self.fresh.proof {
+            self.fresh_owner
+        } else {
+            Owner::Running
+        }
+    }
+    fn retire(
+        &self,
+        _: Provider,
+        proof: &SourceProof,
+        _: &std::path::Path,
+        _: bool,
+    ) -> Result<(), TakeoverError> {
+        let stage = self.stage.load(Ordering::SeqCst);
+        if proof == &self.original.proof && stage == 0 {
+            self.stage.store(1, Ordering::SeqCst);
+        } else if proof == &self.fresh.proof && stage == 1 {
+            self.stage.store(2, Ordering::SeqCst);
+        } else if !(proof == &self.original.proof && stage >= 1
+            || proof == &self.fresh.proof && stage == 2)
+        {
+            return Err(TakeoverError::Conflict);
+        }
+        Ok(())
+    }
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.now
+    }
+}
+
+struct ChangedIdentityProfile;
+impl ProfileResolver for ChangedIdentityProfile {
+    fn endpoint(&self) -> &str {
+        "http://127.0.0.1:23456/api/oauth/profile"
+    }
+    fn claude<'a>(&'a self, access: &'a str) -> AsyncResult<'a, ProfileIdentity> {
+        Box::pin(async move {
+            let account_uuid = if access == "synthetic-fresh-access" {
+                "other-user"
+            } else {
+                "engine-user"
+            };
+            Ok(ProfileIdentity {
+                identity: crate::accounts::Identity::Claude {
+                    account_uuid: account_uuid.into(),
+                    organization_uuid: Some("engine-org".into()),
+                    email: "engine@example.invalid".into(),
+                },
+                email: "engine@example.invalid".into(),
+                plan: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn claude_recreated_source_retries_only_definitive_rejection_with_new_refresh_token() {
+    use sha2::Digest;
+    let oversized_401 = format!(
+        r#"{{"error":"invalid_grant","padding":"{}"}}"#,
+        "x".repeat(65536)
+    );
+    for (status, body, new_token, fresh_owner, other_identity, expected_posts, success) in [
+        (
+            401,
+            r#"{"error":"invalid_grant"}"#,
+            true,
+            Owner::Stopped,
+            false,
+            2,
+            true,
+        ),
+        (
+            401,
+            r#"{"error":"refresh_token_expired"}"#,
+            true,
+            Owner::Running,
+            false,
+            2,
+            true,
+        ),
+        (
+            401,
+            r#"{"error":{"code":"invalid_grant"}}"#,
+            true,
+            Owner::Stopped,
+            false,
+            2,
+            true,
+        ),
+        (
+            401,
+            r#"{"error":{"type":"refresh_token_expired"}}"#,
+            true,
+            Owner::Stopped,
+            false,
+            2,
+            true,
+        ),
+        (
+            401,
+            r#"{"code":"invalid_grant"}"#,
+            true,
+            Owner::Stopped,
+            false,
+            2,
+            true,
+        ),
+        (
+            401,
+            r#"{"error":"invalid_grant"}"#,
+            false,
+            Owner::Stopped,
+            false,
+            1,
+            false,
+        ),
+        (
+            401,
+            r#"{"error":"invalid_grant"}"#,
+            true,
+            Owner::Unknown,
+            false,
+            1,
+            false,
+        ),
+        (
+            401,
+            r#"{"error":"invalid_grant"}"#,
+            true,
+            Owner::Stopped,
+            true,
+            1,
+            false,
+        ),
+        (
+            401,
+            r#"{"error":"unknown"}"#,
+            true,
+            Owner::Stopped,
+            false,
+            1,
+            false,
+        ),
+        (
+            401,
+            r#"{"error":"refresh_token_revoked"}"#,
+            true,
+            Owner::Stopped,
+            false,
+            1,
+            false,
+        ),
+        (401, "invalid json", true, Owner::Stopped, false, 1, false),
+        (
+            401,
+            oversized_401.as_str(),
+            true,
+            Owner::Stopped,
+            false,
+            1,
+            false,
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant"}"#,
+            true,
+            Owner::Stopped,
+            false,
+            2,
+            true,
+        ),
+        (
+            400,
+            r#"{"error":"refresh_token_expired"}"#,
+            true,
+            Owner::Running,
+            false,
+            2,
+            true,
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant"}"#,
+            false,
+            Owner::Stopped,
+            false,
+            1,
+            false,
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant"}"#,
+            true,
+            Owner::Unknown,
+            false,
+            1,
+            false,
+        ),
+        (
+            400,
+            r#"{"error":"invalid_grant"}"#,
+            true,
+            Owner::Stopped,
+            true,
+            1,
+            false,
+        ),
+        (401, r#"{}"#, true, Owner::Stopped, false, 1, false),
+        (500, r#"{}"#, true, Owner::Stopped, false, 1, false),
+        (
+            500,
+            r#"{"error":"invalid_grant"}"#,
+            true,
+            Owner::Running,
+            false,
+            1,
+            false,
+        ),
+    ] {
+        let f = EngineFixture::new();
+        let original = f.deps.source.snapshot(Provider::Claude, &f.path).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&original.bytes).unwrap();
+        json["claudeAiOauth"]["accessToken"] = "synthetic-fresh-access".into();
+        if new_token {
+            json["claudeAiOauth"]["refreshToken"] = "synthetic-fresh-refresh".into();
+        }
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let mut proof = original.proof.clone();
+        proof.index += 1;
+        proof.modified = chrono::Utc::now();
+        proof.sha256 = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let deps = Dependencies {
+            source: Arc::new(RecreatedSource {
+                original,
+                fresh: SourceSnapshot {
+                    proof,
+                    bytes: zeroize::Zeroizing::new(bytes),
+                },
+                now: chrono::Utc::now(),
+                stage: std::sync::atomic::AtomicUsize::new(0),
+                fresh_owner,
+            }),
+            profile: if other_identity {
+                Arc::new(ChangedIdentityProfile)
+            } else {
+                f.profile.clone()
+            },
+        };
+        let fake = qb_testkit::ScriptedUpstream::start().await.unwrap();
+        fake.state.push(qb_testkit::ScriptedResponse::json(
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            body.to_owned(),
+        ));
+        fake.state.push(qb_testkit::ScriptedResponse::json(axum::http::StatusCode::OK,
+            r#"{"access_token":"synthetic-result","refresh_token":"synthetic-rotated","expires_in":3600}"#));
+        let gates = f
+            .gates
+            .clone()
+            .with_token_endpoint(Provider::Claude, fake.url.clone());
+        let inspect = gates
+            .takeover(
+                f.store.clone(),
+                f.obs.clone(),
+                f.request(Phase::Inspect, None),
+                deps.clone(),
+            )
+            .await
+            .unwrap();
+        let request = f.request(
+            Phase::Commit,
+            Some(inspect["inspect_digest"].as_str().unwrap().into()),
+        );
+        let result = gates
+            .takeover(
+                f.store.clone(),
+                f.obs.clone(),
+                request.clone(),
+                deps.clone(),
+            )
+            .await;
+        if status == 500 {
+            assert!(matches!(result, Err(TakeoverError::Uncertain)));
+        } else {
+            assert_eq!(result.unwrap()["refresh"]["ok"], success);
+        }
+        assert_eq!(fake.state.requests().len(), expected_posts);
+        let replay = gates
+            .takeover(f.store.clone(), f.obs.clone(), request, deps)
+            .await;
+        if status != 500 {
+            assert_eq!(replay.unwrap()["refresh"]["ok"], success);
+        }
+        assert_eq!(
+            fake.state.requests().len(),
+            expected_posts,
+            "replay must not retry"
+        );
+        gates.shutdown_refreshes().await.unwrap();
+    }
+}
 impl EngineFixture {
     fn new() -> Self {
         Self::with_expiry(2)

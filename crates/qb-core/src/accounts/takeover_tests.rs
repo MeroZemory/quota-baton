@@ -22,6 +22,45 @@ async fn reserve_claude_takeover_protects_first_publication_and_retirement() {
 }
 
 #[tokio::test]
+async fn live_claude_handoff_keeps_age_identity_and_retirement_guards() {
+    let f = Fixture::new();
+    f.source.running.store(true, Ordering::SeqCst);
+    let plan = f.plan().await;
+    for (provider, keep) in [
+        (Provider::Claude, true),
+        (Provider::Codex, false),
+        (Provider::Codex, true),
+    ] {
+        assert!(validate_source(&f.deps, provider, &plan.source, keep, None).is_err());
+    }
+    let mut recent = plan.source.clone();
+    recent.modified = f.source.now;
+    assert!(validate_source(&f.deps, Provider::Claude, &recent, false, None).is_err());
+    assert!(
+        validate_source(
+            &f.deps,
+            Provider::Claude,
+            &recent,
+            false,
+            Some(&plan.source)
+        )
+        .is_err()
+    );
+    let mut changed = plan.clone();
+    changed.source.index += 1;
+    assert!(install(&f.store, &f.deps, changed).is_err());
+    assert!(f.store.list().unwrap().is_empty());
+    let journal = install(&f.store, &f.deps, plan).unwrap();
+    assert!(journal.retired);
+    assert_eq!(f.source.mutations.load(Ordering::SeqCst), 1);
+    assert!(f.store.takeover_fenced(&journal.account.id).unwrap());
+    let verifier = RefreshSourceContext::default().with_dependencies(f.deps.clone());
+    verifier.verify_retired_source(&journal).unwrap();
+    f.source.unknown.store(true, Ordering::SeqCst);
+    assert!(verifier.verify_retired_source(&journal).is_err());
+}
+
+#[tokio::test]
 async fn r10_new_takeover_leaves_label_unset() {
     let f = Fixture::new();
     let plan = f.plan().await;
@@ -35,7 +74,7 @@ async fn r6_installed_retry_rechecks_owner_before_any_retirement_side_effect() {
     let f = Fixture::new();
     let plan = f.plan().await;
     let installed = f.store.publish_takeover(&plan).unwrap();
-    f.source.running.store(true, Ordering::SeqCst);
+    f.source.unknown.store(true, Ordering::SeqCst);
     assert!(matches!(
         install(&f.store, &f.deps, plan.clone()),
         Err(TakeoverError::Conflict)
@@ -52,7 +91,7 @@ async fn r6_installed_retry_rechecks_owner_before_any_retirement_side_effect() {
         f.store.load(&installed.id).unwrap().generation,
         installed.generation
     );
-    f.source.running.store(false, Ordering::SeqCst);
+    f.source.unknown.store(false, Ordering::SeqCst);
     let resumed = install(&f.store, &f.deps, plan).unwrap();
     assert_eq!(resumed.account.id, installed.id);
     assert_eq!(f.source.mutations.load(Ordering::SeqCst), 1);
@@ -96,7 +135,7 @@ impl SourceAccess for FakeSource {
     ) -> Result<(), TakeoverError> {
         if self.fail_retire.load(Ordering::SeqCst)
             || proof != &self.proof
-            || self.owner(provider, proof) != Owner::Stopped
+            || !owner_permits_transfer(provider, keep, self.owner(provider, proof))
         {
             return Err(TakeoverError::Conflict);
         }
@@ -370,7 +409,7 @@ async fn r6_owner_and_digest_races_refuse_before_any_journal_or_retirement() {
             .await
             .is_err()
     );
-    f.source.running.store(true, Ordering::SeqCst);
+    f.source.unknown.store(true, Ordering::SeqCst);
     let Preparation::Inspect(value) = prepare(
         f.store.clone(),
         f.deps.clone(),
@@ -922,6 +961,10 @@ async fn r6_not_sent_receipt_and_private_field_survive_metadata_without_pretendi
         .unwrap();
     assert!(!account.token_meta.refresh_uncertain);
     assert!(!f.store.takeover_fenced(&account.id).unwrap());
+    assert!(!account.eligible(None));
+    assert!(
+        matches!(&account.health, super::super::Health::NeedsRelogin { reason, .. } if reason == "takeover_unverified")
+    );
     assert_eq!(finalize(&f.store, journal).unwrap()["refresh"]["ok"], false);
 }
 

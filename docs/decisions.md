@@ -336,12 +336,12 @@ The design was independently reviewed (`.sandbox/reviews/D17-review.md`); all si
 
   The user confirms each takeover (`--yes` on the CLI, a confirm dialog in the tray).
 - **Guards.**
-  - Refuse while the source owner looks alive. Examples: an Orca process is running for an Orca home; a `codex` process runs with that `CODEX_HOME`, best effort by command line; the file changed in the last 120 s.
+  - Refuse an unknown owner, an active Orca home, or an initial file changed in the last 120 seconds. An active source blocks Codex and `--keep-source`. For full Claude transfers the user accepts that existing sessions may lose authentication when quota-baton rotates the token immediately (2026-12-14).
   - Re-read the file just before commit. Refuse if its bytes changed after the warning was shown.
   - Refuse an identity that is already in the store, unless `--replace` (same rule as `--replace-linked`). The existing `id`, bindings and history are kept.
   - Refuse API-key auth (D16).
 - **Retire the source by default.** After a successful takeover, rename the source file to `<name>.taken-over-by-quota-baton-<date>` so the source app cannot present the consumed token again. It then shows "not logged in" rather than revoking the family. `--keep-source` skips the rename and gets a second, stronger warning. Renaming another app's file is a user decision under D9, made per takeover by the confirmation above.
-- **Then verify.** Run one manual refresh (D17 gate) right after the takeover and report it, so a dead refresh token is found at once and not at expiry.
+- **Then verify.** Immediately refresh under the D17 gate. On definitive Claude expiry or invalid grant, another session may have written a replacement. Only a full transfer may retry once with a different refresh token verified against the same account, path, source proof and unchanged target generation. The fresh proof replaces the initial age check for this one retry. Keep both retired files and link the second receipt to the first. An ambiguous result never triggers a retry.
 - **Not covered.** Reverse hand-back to the source app. To use the source app again, the user logs in there afresh.
 
 **Evidence (2026-10-19).**

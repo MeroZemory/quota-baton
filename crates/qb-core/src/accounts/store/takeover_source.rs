@@ -27,6 +27,7 @@ impl AccountStore {
         &self,
         supplied: &crate::accounts::takeover::Journal,
         deps: &crate::accounts::takeover::Dependencies,
+        retry: Option<&crate::accounts::takeover::SourceProof>,
     ) -> Result<crate::accounts::takeover::Journal, crate::accounts::takeover::TakeoverError> {
         use crate::accounts::takeover::{Receipt, ReceiptState, TakeoverError};
         let _guard = self.transaction()?;
@@ -56,7 +57,13 @@ impl AccountStore {
             if receipt.state != ReceiptState::Installed {
                 return Err(TakeoverError::Invalid);
             }
-            crate::accounts::takeover::validate_source(deps, journal.provider, &journal.source)?;
+            crate::accounts::takeover::validate_source(
+                deps,
+                journal.provider,
+                &journal.source,
+                journal.keep_source,
+                retry,
+            )?;
             journal.retirement_started = true;
             self.write_takeover_journal_unlocked(&journal)?;
             deps.source.retire(

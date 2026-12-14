@@ -829,7 +829,7 @@ async fn r15_takeover_actual_body_through_real_tray_inspect_commit_and_replay() 
                 serde_json::to_vec(&inspect).unwrap() == raw,
                 "real tray inspect changed consumed bytes"
             );
-            assert!(inspect.can_confirm());
+            assert!(inspect.can_confirm("codex"));
             assert!(h.store.list().unwrap().is_empty());
             assert!(
                 fs::read(&source).unwrap() == original,

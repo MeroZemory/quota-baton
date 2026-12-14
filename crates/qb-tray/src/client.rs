@@ -1300,12 +1300,17 @@ pub struct TakeoverInspect {
     pub source_last_refresh: Option<String>,
     pub source_mtime: Option<String>,
     pub owner_alive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_unknown: bool,
     pub existing_id: Option<String>,
     pub inspect_digest: String,
 }
 impl TakeoverInspect {
-    pub fn can_confirm(&self) -> bool {
-        !self.owner_alive
+    pub fn can_confirm(&self, provider: &str) -> bool {
+        // The tray always retires the source. Only a full Claude transfer may
+        // proceed with an active owner.
+        !self.owner_unknown
+            && (!self.owner_alive || provider == "claude")
             && !self.inspect_digest.trim().is_empty()
             && !self.source_path.trim().is_empty()
             && self
@@ -1335,17 +1340,18 @@ impl TakeoverInspect {
         qb_tray::i18n::format(
             "제공자: {}\n이메일: {}\n요금제: {}\n제공자 계정 ID: {}\n원본 경로: {}\n마지막 갱신: {}\n파일 수정 시각: {}\n원래 앱 실행 중: {}{}",
             &[
-                field(Some(provider)),
+                field(Some(qb_tray::v2::provider_label(provider))),
                 field(self.email.as_deref()),
                 field(self.plan.as_deref()),
                 field(self.provider_account_id.as_deref()),
                 field(Some(&self.source_path)),
                 field(self.source_last_refresh.as_deref()),
                 field(self.source_mtime.as_deref()),
-                qb_tray::i18n::text(if self.owner_alive {
-                    "예 · 먼저 종료하고 다시 검사하세요"
-                } else {
-                    "감지되지 않음 (최선의 확인)"
+                qb_tray::i18n::text(match (self.owner_alive, provider) {
+                    _ if self.owner_unknown => "확인하지 못했습니다. 다시 검사하세요.",
+                    (true, "claude") => "예 · 계속 진행할 수 있습니다",
+                    (true, _) => "예 · 먼저 종료하고 다시 검사하세요",
+                    (false, _) => "감지되지 않음 (최선의 확인)",
                 })
                 .into_owned(),
                 self.existing_id
@@ -1360,7 +1366,13 @@ impl TakeoverInspect {
             ],
         )
     }
-    pub fn warning(&self) -> String {
+    pub fn warning(&self, provider: &str) -> String {
+        if provider == "claude" {
+            return qb_tray::i18n::text(
+                "계정을 가져오면 quota-baton이 토큰 관리 권한을 넘겨받아 즉시 토큰을 갱신합니다. 기존 Claude 세션은 열어 두어도 됩니다. 인증이 만료되면 해당 세션에서 다시 로그인해야 할 수 있습니다.",
+            )
+            .into_owned();
+        }
         // D18 exact Korean wording. No CLI keep-source option is exposed here.
         qb_tray::i18n::format(
             "가져오면 quota-baton이 이 계정의 토큰을 관리합니다. 원래 앱({})은 로그아웃되며, 다시 쓰려면 그 앱에서 새로 로그인해야 합니다. 원래 앱이 켜져 있으면 먼저 종료하세요.",
@@ -1408,6 +1420,71 @@ mod r6_takeover_tests {
         .unwrap()
     }
     #[test]
+    fn r6_unknown_owner_blocks_confirmation_in_both_languages() {
+        use qb_tray::i18n::{UiLanguage, with_language};
+
+        let mut wire = serde_json::to_value(inspect()).unwrap();
+        assert!(wire.get("owner_unknown").is_none());
+        wire["owner_unknown"] = serde_json::json!(true);
+        for alive in [false, true] {
+            wire["owner_alive"] = serde_json::json!(alive);
+            let value: TakeoverInspect = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&value).unwrap(), wire);
+            for provider in ["claude", "codex"] {
+                assert!(!value.can_confirm(provider));
+                with_language(UiLanguage::Ko, || {
+                    let identity = value.identity(provider);
+                    assert!(identity.contains("확인하지 못했습니다. 다시 검사하세요."));
+                    assert!(!identity.contains("계속 진행"));
+                });
+                with_language(UiLanguage::En, || {
+                    let identity = value.identity(provider);
+                    assert!(identity.contains("Could not check. Inspect again."));
+                    assert!(!identity.contains("You can continue"));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn r6_open_claude_sessions_allow_confirmation_with_a_localized_warning() {
+        use qb_tray::i18n::{UiLanguage, with_language};
+
+        let mut value = inspect();
+        value.owner_alive = true;
+        assert!(value.can_confirm("claude"));
+        assert!(!value.can_confirm("codex"));
+        with_language(UiLanguage::Ko, || {
+            let identity = value.identity("claude");
+            assert!(identity.contains("제공자: Claude"));
+            assert!(identity.contains("예 · 계속 진행할 수 있습니다"));
+            assert!(value.identity("codex").contains("먼저 종료하고 다시 검사"));
+            let warning = value.warning("claude");
+            assert!(warning.contains("토큰 관리 권한을 넘겨받아 즉시 토큰을 갱신"));
+            assert!(warning.contains("기존 Claude 세션은 열어 두어도 됩니다"));
+            assert!(
+                warning.contains("인증이 만료되면 해당 세션에서 다시 로그인해야 할 수 있습니다")
+            );
+            assert!(!warning.contains("종료"));
+        });
+        with_language(UiLanguage::En, || {
+            let identity = value.identity("claude");
+            assert!(identity.contains("Provider: Claude"));
+            assert!(identity.contains("Yes · You can continue"));
+            assert!(value.identity("codex").contains("Close it and check again"));
+            let warning = value.warning("claude");
+            assert!(warning.contains("takes over token management and immediately refreshes"));
+            assert!(warning.contains("Existing Claude sessions can stay open"));
+            assert!(
+                warning.contains("If their authentication expires, you may need to sign in again")
+            );
+            assert!(!warning.contains("Close"));
+        });
+        value.inspect_digest.clear();
+        assert!(!value.can_confirm("claude"));
+    }
+
+    #[test]
     fn r6_spoofed_or_incomplete_inspect_cannot_authorize_commit() {
         for c in [
             '\0', '\n', '\r', '\t', '\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}',
@@ -1426,9 +1503,11 @@ mod r6_takeover_tests {
                 let mut value = serde_json::json!({"source_path":"C:/synthetic/home", "owner_alive":false,"inspect_digest":"digest"});
                 value[field] = format!("before{c}after").into();
                 let unsafe_inspect: TakeoverInspect = serde_json::from_value(value).unwrap();
-                assert!(!unsafe_inspect.can_confirm(), "{field}: {c:?}");
-                assert!(!unsafe_inspect.warning().contains(c));
-                assert!(!unsafe_inspect.identity("Codex").contains(c) || c == '\n');
+                for provider in ["codex", "claude"] {
+                    assert!(!unsafe_inspect.can_confirm(provider), "{field}: {c:?}");
+                    assert!(!unsafe_inspect.warning(provider).contains(c));
+                    assert!(!unsafe_inspect.identity(provider).contains(c) || c == '\n');
+                }
             }
         }
         for field in ["owner_alive", "source_path", "inspect_digest"] {
@@ -1438,10 +1517,10 @@ mod r6_takeover_tests {
         }
         let mut value = inspect();
         value.existing_id = Some(" ".into());
-        assert!(!value.can_confirm());
+        assert!(!value.can_confirm("codex"));
         value.existing_id = None;
         value.inspect_digest = " ".into();
-        assert!(!value.can_confirm());
+        assert!(!value.can_confirm("codex"));
     }
     // Synthetic loopback only. An admin redirect must not reach even a second
     // local listener, for either the read-only inspect or the commit mutation.
@@ -1522,8 +1601,8 @@ mod r6_takeover_tests {
             "owner_alive":false,"inspect_digest":"digest", "existing_id":"existing",
             "access_token":"NEVER DISPLAY", "refresh_token":"NEVER DISPLAY"
         })).unwrap();
-        assert!(inspect.can_confirm());
-        let text = inspect.identity("Codex");
+        assert!(inspect.can_confirm("codex"));
+        let text = inspect.identity("codex");
         for field in [
             "synthetic@example.invalid",
             "pro",
@@ -1547,15 +1626,15 @@ mod r6_takeover_tests {
             );
         }
         assert_eq!(
-            inspect.warning(),
+            inspect.warning("codex"),
             "가져오면 quota-baton이 이 계정의 토큰을 관리합니다. 원래 앱(C:/synthetic/home)은 로그아웃되며, 다시 쓰려면 그 앱에서 새로 로그인해야 합니다. 원래 앱이 켜져 있으면 먼저 종료하세요."
         );
         let mut alive = inspect.clone();
         alive.owner_alive = true;
-        assert!(!alive.can_confirm());
+        assert!(!alive.can_confirm("codex"));
         alive.owner_alive = false;
         alive.inspect_digest.clear();
-        assert!(!alive.can_confirm());
+        assert!(!alive.can_confirm("codex"));
         for source in [
             serde_json::json!("takeover"),
             serde_json::json!({"kind":"takeover","from":"DO NOT LEAK","at":"now"}),

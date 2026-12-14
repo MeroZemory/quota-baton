@@ -197,6 +197,11 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "예 · 먼저 종료하고 다시 검사하세요",
         "Yes · Close it and check again",
     ),
+    ("예 · 계속 진행할 수 있습니다", "Yes · You can continue"),
+    (
+        "확인하지 못했습니다. 다시 검사하세요.",
+        "Could not check. Inspect again.",
+    ),
     ("감지되지 않음 (최선의 확인)", "Not detected (best effort)"),
     (
         "\n기존 계정: {} · 다음 단계에서 교체 확인이 필요합니다",
@@ -205,6 +210,10 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     (
         "가져오면 quota-baton이 이 계정의 토큰을 관리합니다. 원래 앱({})은 로그아웃되며, 다시 쓰려면 그 앱에서 새로 로그인해야 합니다. 원래 앱이 켜져 있으면 먼저 종료하세요.",
         "Importing lets quota-baton manage this account's tokens. The original app ({}) will be signed out. To use it again, sign in there. Close the original app before continuing.",
+    ),
+    (
+        "계정을 가져오면 quota-baton이 토큰 관리 권한을 넘겨받아 즉시 토큰을 갱신합니다. 기존 Claude 세션은 열어 두어도 됩니다. 인증이 만료되면 해당 세션에서 다시 로그인해야 할 수 있습니다.",
+        "When you transfer this account, quota-baton takes over token management and immediately refreshes the credentials. Existing Claude sessions can stay open. If their authentication expires, you may need to sign in again.",
     ),
     ("추가 사용 포함 주간", "Weekly including extra usage"),
     ("Cowork 주간", "Cowork weekly"),

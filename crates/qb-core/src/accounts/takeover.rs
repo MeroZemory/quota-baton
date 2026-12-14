@@ -105,6 +105,15 @@ pub trait SourceAccess: Send + Sync {
         destination: &std::path::Path,
         keep: bool,
     ) -> Result<(), TakeoverError>;
+    /// After retirement the client can create a new credential file at the
+    /// original name. Never rename or consume that new file as proof of the old one.
+    fn verify_retired_claude(
+        &self,
+        proof: &SourceProof,
+        destination: &std::path::Path,
+    ) -> Result<(), TakeoverError> {
+        self.retire(Provider::Claude, proof, destination, false)
+    }
     fn now(&self) -> DateTime<Utc>;
 }
 pub struct ProfileIdentity {
@@ -228,14 +237,30 @@ pub async fn identify(
     ))
 }
 
-pub fn validate_source(
+// A full Claude transfer retires the exact validated native file and rotates
+// its refresh token before admission. A running client may lose its login.
+pub(super) fn owner_permits_transfer(provider: Provider, keep: bool, owner: Owner) -> bool {
+    owner == Owner::Stopped || (provider == Provider::Claude && !keep && owner == Owner::Running)
+}
+
+pub(crate) fn validate_source(
     deps: &Dependencies,
     provider: Provider,
     proof: &SourceProof,
+    keep: bool,
+    retry: Option<&SourceProof>,
 ) -> Result<(), TakeoverError> {
     let age = deps.source.now().signed_duration_since(proof.modified);
-    if age < chrono::Duration::seconds(120) || deps.source.owner(provider, proof) != Owner::Stopped
-    {
+    let age_ok = match retry {
+        None => age >= chrono::Duration::seconds(120),
+        Some(expected) => {
+            provider == Provider::Claude
+                && !keep
+                && proof == expected
+                && age >= chrono::Duration::zero()
+        }
+    };
+    if !age_ok || !owner_permits_transfer(provider, keep, deps.source.owner(provider, proof)) {
         return Err(TakeoverError::Conflict);
     }
     Ok(())
@@ -292,6 +317,34 @@ pub async fn prepare(
     deps: Dependencies,
     request: TakeoverRequest,
 ) -> Result<Preparation, TakeoverError> {
+    prepare_inner(store, deps, request, None).await
+}
+
+/// Only used by the immediate refresh owner after definitive expiry and a
+/// different, newly issued credential for the same account has been identified.
+#[doc(hidden)]
+pub async fn prepare_fresh_retry(
+    store: Arc<AccountStore>,
+    deps: Dependencies,
+    request: TakeoverRequest,
+    expected_proof: SourceProof,
+) -> Result<Preparation, TakeoverError> {
+    if request.phase != Phase::Commit
+        || request.provider != Provider::Claude
+        || !request.replace
+        || request.keep_source
+    {
+        return Err(TakeoverError::Conflict);
+    }
+    prepare_inner(store, deps, request, Some(expected_proof)).await
+}
+
+async fn prepare_inner(
+    store: Arc<AccountStore>,
+    deps: Dependencies,
+    request: TakeoverRequest,
+    retry: Option<SourceProof>,
+) -> Result<Preparation, TakeoverError> {
     if !request.path.is_absolute() {
         return Err(TakeoverError::Invalid);
     }
@@ -307,13 +360,46 @@ pub async fn prepare(
                 .await
                 .map_err(|_| TakeoverError::Unavailable)??;
         if let Some(saved) = saved {
-            if saved.provider != request.provider
+            if retry.is_some()
+                || saved.provider != request.provider
                 || saved.requested_path != request.path
                 || saved.replace != request.replace
                 || saved.keep_source != request.keep_source
                 || saved.inspect_digest != inspected
             {
                 return Err(TakeoverError::Conflict);
+            }
+            // A completed fallback owns its own immutable receipt. Replaying the
+            // initial confirmation must report that result without a third POST.
+            if saved.provider == Provider::Claude
+                && !saved.keep_source
+                && saved.result.as_ref().is_some_and(|r| !r.ok)
+                && saved.retry_of.is_none()
+            {
+                let parent = saved.operation.clone();
+                let child = tokio::task::spawn_blocking(move || {
+                    let mut rows = store
+                        .takeover_journals()?
+                        .into_iter()
+                        .filter(|j| j.retry_of.as_ref() == Some(&parent));
+                    let child = rows.next();
+                    if rows.next().is_some() {
+                        return Err(TakeoverError::Conflict);
+                    }
+                    Ok(child)
+                })
+                .await
+                .map_err(|_| TakeoverError::Unavailable)??;
+                if let Some(child) = child {
+                    if child.account.identity.canonical_key()
+                        != saved.account.identity.canonical_key()
+                        || child.requested_path != saved.requested_path
+                        || child.source.path != saved.source.path
+                    {
+                        return Err(TakeoverError::Uncertain);
+                    }
+                    return Ok(Preparation::Commit(Box::new(child)));
+                }
             }
             return Ok(Preparation::Commit(Box::new(saved)));
         }
@@ -324,6 +410,12 @@ pub async fn prepare(
     let snapshot = tokio::task::spawn_blocking(move || source.snapshot(provider, &path))
         .await
         .map_err(|_| TakeoverError::Unavailable)??;
+    if retry
+        .as_ref()
+        .is_some_and(|expected| expected != &snapshot.proof)
+    {
+        return Err(TakeoverError::Conflict);
+    }
     if snapshot.bytes.len() > 1024 * 1024
         || snapshot.proof.sha256 != digest(&snapshot.bytes)
         || !snapshot.proof.path.is_absolute()
@@ -342,12 +434,24 @@ pub async fn prepare(
     .await
     .map_err(|_| TakeoverError::Unavailable)??
     {
+        if retry.is_some() {
+            return Err(TakeoverError::Conflict);
+        }
         return Ok(saved);
     }
     let (profile, tokens, meta) =
         identify(request.provider, &snapshot.bytes, deps.profile.as_ref()).await?;
     tokio::task::spawn_blocking(move || {
-        finish_prepare(&store, &deps, request, snapshot, profile, tokens, meta)
+        finish_prepare(
+            &store,
+            &deps,
+            request,
+            snapshot,
+            profile,
+            tokens,
+            meta,
+            retry.as_ref(),
+        )
     })
     .await
     .map_err(|_| TakeoverError::Unavailable)?
@@ -396,16 +500,22 @@ fn terminal_snapshot(
         let exists = AccountStore::list_metadata(store.home())?
             .iter()
             .any(|a| a.id == journal.account.id);
-        return Ok(Some(Preparation::Inspect(serde_json::json!({
+        let owner = deps.source.owner(request.provider, proof);
+        let mut response = serde_json::json!({
             "email":journal.account.email,"plan":journal.account.plan,"provider_account_id":provider_account_id,
             "source_path":proof.path,"source_last_refresh":journal.account.token_meta.last_refresh_at,
-            "source_mtime":proof.modified,"owner_alive":deps.source.owner(request.provider, proof) != Owner::Stopped,
+            "source_mtime":proof.modified,"owner_alive":owner != Owner::Stopped,
             "existing_id":exists.then_some(&journal.account.id),"inspect_digest":journal.inspect_digest,
-        }))));
+        });
+        if owner == Owner::Unknown {
+            response["owner_unknown"] = true.into();
+        }
+        return Ok(Some(Preparation::Inspect(response)));
     }
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_prepare(
     store: &AccountStore,
     deps: &Dependencies,
@@ -414,6 +524,7 @@ fn finish_prepare(
     profile: ProfileIdentity,
     tokens: Tokens,
     meta: super::TokenMeta,
+    retry: Option<&SourceProof>,
 ) -> Result<Preparation, TakeoverError> {
     // Profile GET ran without the store mutex. Check the exact source again.
     let rechecked = deps.source.snapshot(request.provider, &request.path)?;
@@ -469,15 +580,29 @@ fn finish_prepare(
             Identity::Codex { account_id, .. } => account_id,
             Identity::Claude { account_uuid, .. } => account_uuid,
         };
-        return Ok(Preparation::Inspect(serde_json::json!({
+        let owner = deps.source.owner(request.provider, &snapshot.proof);
+        let mut response = serde_json::json!({
             "email":profile.email,"plan":profile.plan,"provider_account_id":provider_account_id,
             "source_path":snapshot.proof.path,"source_last_refresh":meta.last_refresh_at,
             "source_mtime":snapshot.proof.modified,
-            "owner_alive":deps.source.owner(request.provider, &snapshot.proof) != Owner::Stopped,
+            "owner_alive":owner != Owner::Stopped,
             "existing_id":existing.as_ref().map(|a| &a.id),"inspect_digest":inspect_digest,
-        })));
+        });
+        if owner == Owner::Unknown {
+            response["owner_unknown"] = true.into();
+        }
+        return Ok(Preparation::Inspect(response));
     }
-    validate_source(deps, request.provider, &snapshot.proof)?;
+    validate_source(
+        deps,
+        request.provider,
+        &snapshot.proof,
+        request.keep_source,
+        retry,
+    )?;
+    if retry.is_some() && (prior.is_some() || existing.is_none()) {
+        return Err(TakeoverError::Conflict);
+    }
     // Inspection discovers whether this identity already exists. Replacement
     // consent follows that read; it is not a different source proof. The bound
     // target generation still rejects a concurrent identity/settings change.
@@ -570,10 +695,21 @@ fn finish_prepare(
             .ok_or(TakeoverError::Invalid)?,
         deps.source.now().format("%Y%m%d")
     ));
+    let destination = if retry.is_some() {
+        // A failed transfer already retired the first file today. Preserve it.
+        destination.with_file_name(format!(
+            ".credentials.json.taken-over-by-quota-baton-{}-retry-{}",
+            deps.source.now().format("%Y%m%d"),
+            &digest(inspect_digest.as_bytes())[..16]
+        ))
+    } else {
+        destination
+    };
     let protected_tokens = store.protect_takeover_tokens(&account.id, &tokens)?;
     Ok(Preparation::Commit(Box::new(Journal {
         schema: 1,
         operation: digest(inspect_digest.as_bytes()),
+        retry_of: None,
         inspect_digest,
         provider: request.provider,
         requested_path: request.path,
@@ -599,7 +735,34 @@ mod tests;
 pub fn install(
     store: &AccountStore,
     deps: &Dependencies,
+    journal: Journal,
+) -> Result<Journal, TakeoverError> {
+    install_inner(store, deps, journal, None)
+}
+
+#[doc(hidden)]
+pub fn install_fresh_retry(
+    store: &AccountStore,
+    deps: &Dependencies,
+    journal: Journal,
+    expected_proof: SourceProof,
+) -> Result<Journal, TakeoverError> {
+    if !journal.replace
+        || journal.expected.is_none()
+        || journal.source != expected_proof
+        || journal.provider != Provider::Claude
+        || journal.keep_source
+    {
+        return Err(TakeoverError::Conflict);
+    }
+    install_inner(store, deps, journal, Some(&expected_proof))
+}
+
+fn install_inner(
+    store: &AccountStore,
+    deps: &Dependencies,
     mut journal: Journal,
+    retry: Option<&SourceProof>,
 ) -> Result<Journal, TakeoverError> {
     if store.writes_stopped() {
         return Err(TakeoverError::Unavailable);
@@ -638,15 +801,27 @@ pub fn install(
         if snapshot.proof != journal.source {
             return Err(TakeoverError::Conflict);
         }
-        validate_source(deps, journal.provider, &snapshot.proof)?;
+        validate_source(
+            deps,
+            journal.provider,
+            &snapshot.proof,
+            journal.keep_source,
+            retry,
+        )?;
         // Journal first. Store CAS prevents overwriting an account that raced
         // after profile/preflight; no retirement or request precedes that CAS.
         journal.account = store.publish_takeover(&journal)?;
     }
     if !journal.retired {
-        validate_source(deps, journal.provider, &journal.source)?;
+        validate_source(
+            deps,
+            journal.provider,
+            &journal.source,
+            journal.keep_source,
+            retry,
+        )?;
     }
-    store.retire_takeover(&journal, deps)
+    store.retire_takeover(&journal, deps, retry)
 }
 
 pub fn finalize(

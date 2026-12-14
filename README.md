@@ -143,7 +143,7 @@ Start sessions with `claude-qb` or `codex-qb`. Your original `claude` and `codex
 1. Download the release archive from [Releases](https://github.com/MeroZemory/quota-baton/releases) or build from source with `cargo build --release --workspace` (Rust 1.93+, MSVC toolchain on Windows).
 2. Preview and apply client wiring with `quota-baton wire` then `quota-baton wire --apply` (remove with `quota-baton unwire --apply`).
 3. Launch `quota-baton-tray.exe`; it manages the local core automatically.
-4. To take over an existing Codex or Claude home instead of logging in again, run `quota-baton accounts takeover codex <home>`. quota-baton takes ownership of token refreshes and renames the original credential file so both tools never compete on a single-use refresh token.
+4. To transfer an existing login, run `quota-baton accounts takeover claude <home>` or `quota-baton accounts takeover codex <home>`. Review the account and warning before adding `--yes`. A full transfer renames the original credential file and immediately refreshes the login. Claude sessions can stay open, but they may lose authentication and require a new login. Close Codex first.
 
 </details>
 

@@ -1007,6 +1007,7 @@ impl TokenGates {
                         _ => None,
                     };
                     if matches!(&error, RefreshError::NotSent) || terminal.is_some() {
+                        let outcome = terminal.as_deref().map(ManualRefreshTerminal::from_code);
                         store
                             .finish_takeover_attempt(
                                 &current.id,
@@ -1018,7 +1019,10 @@ impl TokenGates {
                                 terminal,
                             )
                             .map_err(|_| ())?;
-                        return Ok(None);
+                        return match outcome {
+                            Some(outcome) => Err(ManualRefreshError::Terminal { outcome }),
+                            None => Ok(None),
+                        };
                     }
                     obs.core_warning(&current.id, "takeover_refresh_uncertain");
                     return Err(ManualRefreshError::Uncertain);
@@ -1269,7 +1273,8 @@ impl TokenGates {
             }
         })?;
         let status = response.status();
-        if status.as_u16() == 401 {
+        let unauthorized = status.as_u16() == 401;
+        if unauthorized && account.provider != Provider::Claude {
             return Err(RefreshError::Terminal("token_endpoint_401".into()));
         }
         if status.is_server_error() || status.as_u16() == 429 {
@@ -1277,14 +1282,18 @@ impl TokenGates {
         }
         let mut bytes = zeroize::Zeroizing::new(Vec::new());
         while let Some(chunk) = response.chunk().await.map_err(|_| {
-            if status.is_client_error() {
+            if unauthorized {
+                RefreshError::Terminal("token_endpoint_401".into())
+            } else if status.is_client_error() {
                 RefreshError::Unknown4xx(status.as_u16())
             } else {
                 RefreshError::Uncertain
             }
         })? {
             if bytes.len().saturating_add(chunk.len()) > 65536 {
-                return Err(if status.is_client_error() {
+                return Err(if unauthorized {
+                    RefreshError::Terminal("token_endpoint_401".into())
+                } else if status.is_client_error() {
                     RefreshError::Unknown4xx(status.as_u16())
                 } else {
                     RefreshError::Uncertain
@@ -1293,12 +1302,26 @@ impl TokenGates {
             bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
+            // An error body on a server failure cannot establish whether the
+            // provider consumed a rotating token. Do not authorize a retry.
+            if status.is_server_error() {
+                return Err(RefreshError::Backoff(status.as_u16()));
+            }
             let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
             let code = value["error"]
                 .as_str()
                 .or_else(|| value["error"]["code"].as_str())
                 .or_else(|| value["error"]["type"].as_str())
                 .or_else(|| value["code"].as_str());
+            // Claude can explicitly reject a stale token with 401. Preserve
+            // the rejection code so takeover can try one fresh source token;
+            // every other 401 keeps its existing terminal classification.
+            if unauthorized {
+                return Err(RefreshError::Terminal(match code {
+                    Some(code @ ("invalid_grant" | "refresh_token_expired")) => code.to_owned(),
+                    _ => "token_endpoint_401".into(),
+                }));
+            }
             return Err(match code {
                 Some(
                     code @ ("refresh_token_invalidated"
