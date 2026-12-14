@@ -4,7 +4,7 @@
 
 On Windows, the tray shows how much quota remains and the dashboard shows which sessions are using it. Linux runs the headless core and CLI.
 
-[Install on Windows](#quick-start-windows) · [Linux setup](docs/linux.md) · [Read the quota bars](#read-the-quota-bars) · [Reset credits](#reset-credits) · [한국어 사용법](docs/user-guide.md)
+[Install on Windows](#quick-start-windows) · [Linux setup](docs/linux.md) · [Read the quota bars](#read-the-quota-bars) · [Paid credits](#paid-credits-in-codex) · [Reset credits](#reset-credits) · [한국어 사용법](docs/user-guide.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-overview-dark.png">
@@ -52,7 +52,13 @@ Open **Activity** to see which account hit a limit and where a session went. In 
   <img alt="Activity shows the 5-hour limit, the resulting account switch and separate entries for paid credit use and quota resets" src="docs/assets/ui-events-light.png">
 </picture>
 
-**Paid credits** let an account continue serving requests after a limit is reached if a balance is available. They are off by default. Activity records permission changes, the start and end of paid use, and quota resets separately.
+### Paid credits in Codex
+
+**Why did routing stop with 1% left?** With **Allow paid credits** off (the default), quota-baton stops sending new requests to a Codex account when it detects available credits and sees at least 99% of the five-hour or weekly allowance used. Enabling this option lets requests continue against the account’s credit balance.
+
+**This safeguard cannot guarantee zero credit use.** Concurrent requests can exhaust the remaining allowance before the next usage update. [Codex CLI 0.177.4](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-api/src/common.rs#L408-L502) has no request option to restrict spending to the subscription.
+
+Turning off [OpenAI automatic reload](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans) stops new automatic purchases. OpenAI can still use credits already in your account. Activity records permission changes, detected paid use and quota resets separately.
 
 ### Reset credits
 
@@ -79,7 +85,7 @@ Open **Activity** to see which account hit a limit and where a session went. In 
 
 A Claude limit that applies only to one model can leave other models available on that account. The [relay contract](docs/contract.md) describes how the proxy handles requests, rate limits and retries without translating between providers.
 
-The default policy permits bounded rebalancing. `recover` switches only when the current account becomes ineligible. `strict` disables automatic switching. A switch can cost prompt-cache reuse. The proxy never replays a request on another account after delivery of the response has begun. Paid credits stay off unless explicitly allowed per account.
+The default policy permits bounded rebalancing. `recover` switches only when the current account becomes ineligible. `strict` disables automatic switching. A switch can cost prompt-cache reuse. The proxy never replays a request on another account after delivery of the response has begun. [Paid credit protection](#paid-credits-in-codex) is on by default for each Codex account.
 
 <details>
 <summary>See two days of anonymized usage across Codex and Claude accounts</summary>
@@ -176,6 +182,13 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+## TODO — Recheck Codex billing controls
+
+When reviewing [Codex CLI releases](https://github.com/openai/codex/releases) or OpenAI billing changes, check these capabilities separately.
+
+- [ ] **Subscription-only requests.** If OpenAI adds a server-side spending block, verify that it prevents use of existing credits even when concurrent requests cross the limit. Once verified, use it to allow the full subscription allowance. Keep the 1% safeguard wherever the block is unavailable or unconfirmed.
+- [ ] **Automatic reload.** Check whether the [Codex account API](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-backend-openapi-models/src/models/credit_status_details.rs#L14-L40) supports reading or changing this setting. If supported, show the confirmed status and require explicit consent for changes. Never infer that existing credits are protected from the reload setting.
 
 ## License
 
