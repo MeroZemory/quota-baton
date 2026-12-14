@@ -1282,6 +1282,18 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("크레딧 ", "Credits "),
     ("크레딧 {0}", "Credits {0}"),
     ("크레딧 {0} · {1}", "Credits {0} · {1}"),
+    (
+        "크레딧 사용 중 · 잔액 {0} · {1}",
+        "Using credits · {0} left · {1}",
+    ),
+    ("시간당 {0} 차감", "{0}/hour"),
+    ("잔액 {0} · {1}", "{0} left · {1}"),
+    (
+        "크레딧 잔액 {0} · 최근 30분 내 잔액 감소를 시간당으로 환산합니다. 최소 10분 동안 두 번 이상 차감되면 속도가 표시됩니다.",
+        "Credit balance {0} · The hourly rate uses balance changes over the last 30 minutes. It requires at least 10 minutes of data and two debits.",
+    ),
+    ("속도 측정 중", "Measuring rate"),
+    ("속도 확인 불가", "Rate unavailable"),
     ("크레딧 {amount} · {}", "Credits {amount} · {}"),
     ("크레딧 {}", "Credits {}"),
     ("사용한 크레딧 · {0}", "Credits used · {0}"),
@@ -1376,6 +1388,15 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Do not use when limit is reached",
     ),
     ("한도 초기화 시간 확인 전", "Reset time not yet checked"),
+    (
+        "구독 한도 소진 · 재설정 대기 중",
+        "Quota used up · Waiting for reset",
+    ),
+    (
+        "유료 크레딧 보호 · 잔여 1% 이하에서 중단",
+        "Credit protection · Paused at ≤1% left",
+    ),
+    ("유료 크레딧 보호 중", "Paid credit protection active"),
     ("한도 해제 후 다시 시도", "Retry after the limit clears"),
     ("한도·계정 전환", "Limits · Account switches"),
     (

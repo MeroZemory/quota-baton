@@ -94,6 +94,8 @@ pub struct Account {
     pub eligible_for_new_session: Option<bool>,
     pub quota_cooling: Option<QuotaCooling>,
     pub quota_credit_releasable: bool,
+    pub credit_protected: bool,
+    pub recent_credits_per_hour: Option<f64>,
     pub observed_at: Option<String>,
     pub source: Source,
     pub pacing: Pacing,
@@ -677,6 +679,21 @@ fn account_cooling(a: &Account) -> bool {
 fn quota(a: &Account) -> bool {
     account_cooling(a) && a.health.reason.as_deref() == Some("quota")
 }
+fn has_available_credits(a: &Account) -> bool {
+    a.credits.as_ref().is_some_and(|c| {
+        qb_core::credits::available(
+            c.has_credits,
+            c.unlimited,
+            c.balance.as_ref().and_then(|n| n.as_f64()),
+        )
+    })
+}
+fn credit_protected(a: &Account) -> bool {
+    quota(a)
+        && a.provider == "codex"
+        && !a.allow_credits
+        && (a.credit_protected || actual_credits(a) || has_available_credits(a))
+}
 pub fn credits_eligible_for_resume(a: &Account) -> bool {
     a.provider == "codex"
         && a.user_state == "active"
@@ -687,13 +704,7 @@ pub fn credits_eligible_for_resume(a: &Account) -> bool {
         && a.extra.get("takeover_pending") != Some(&Value::Bool(true))
         && quota(a)
         && a.quota_credit_releasable
-        && a.credits.as_ref().is_some_and(|c| {
-            qb_core::credits::available(
-                c.has_credits,
-                c.unlimited,
-                c.balance.as_ref().and_then(|n| n.as_f64()),
-            )
-        })
+        && has_available_credits(a)
 }
 
 fn actual_credits(a: &Account) -> bool {
@@ -1199,7 +1210,7 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
         })
     };
     let credits = if state != DisplayState::Disabled {
-        credits_line(a)
+        credits_line(a, now)
     } else {
         None
     };
@@ -1809,7 +1820,7 @@ fn action(kind: ActionKind, label: &'static str, accent: bool) -> RowAction {
     }
 }
 
-fn credits_line(a: &Account) -> Option<CreditsLine> {
+fn credits_line(a: &Account, now: DateTime<Utc>) -> Option<CreditsLine> {
     if a.provider != "codex" {
         return None;
     }
@@ -1824,41 +1835,95 @@ fn credits_line(a: &Account) -> Option<CreditsLine> {
     let amount = credit_amount(c, false);
     let exact_amount = credit_amount(c, true);
     let actually_serving = actual_credits(a);
-    Some(CreditsLine {
-        text: crate::i18n::format(
+    // The account can be in credit mode even when an individual response
+    // carries no paid-serving signal. Never promote that inference to billing proof.
+    let credit_mode = actually_serving
+        || (a.allow_credits
+            && a.user_state == "active"
+            && a.health.kind == "ready"
+            && a.pool_eligible != Some(false)
+            && a.windows.iter().any(|w| {
+                account_window(w)
+                    && w.used_pct.is_some_and(|n| n >= 100.)
+                    && w.reset_at
+                        .as_deref()
+                        .is_none_or(|s| timestamp(s).is_some_and(|t| t > now))
+            }));
+    let text = if credit_mode {
+        let rate = a
+            .recent_credits_per_hour
+            .or_else(|| {
+                a.usage_forecast
+                    .as_ref()?
+                    .credit
+                    .as_ref()?
+                    .recent_credits_per_hour
+            })
+            .filter(|n| n.is_finite() && *n > 0.);
+        let pace = if c.unlimited == Some(true) || c.balance.is_none() {
+            crate::i18n::static_text("속도 확인 불가").into()
+        } else if let Some(n) = rate {
+            let speed = if n < 0.1 {
+                "<0.1".to_owned()
+            } else if n < 10. {
+                format!("{n:.1}")
+            } else {
+                group_number(&format!("{n:.0}"))
+            };
+            crate::i18n::format("시간당 {0} 차감", &[speed])
+        } else {
+            crate::i18n::static_text("속도 측정 중").into()
+        };
+        // Confirmed serving already has a status chip and a stop button.
+        let template = if actually_serving {
+            "잔액 {0} · {1}"
+        } else {
+            "크레딧 사용 중 · 잔액 {0} · {1}"
+        };
+        crate::i18n::format(template, &[amount.clone(), pace])
+    } else {
+        crate::i18n::format(
             "크레딧 {0} · {1}",
             &[
-                amount.to_string(),
-                (if actually_serving {
-                    crate::i18n::static_text("지금 사용 중")
-                } else if a.allow_credits {
-                    crate::i18n::static_text("한도 도달 시 사용")
+                amount.clone(),
+                crate::i18n::static_text(if a.allow_credits {
+                    "한도 도달 시 사용"
                 } else {
-                    crate::i18n::static_text("한도 도달 시 사용 안 함")
+                    "한도 도달 시 사용 안 함"
                 })
-                .to_string(),
+                .into(),
             ],
-        ),
+        )
+    };
+    Some(CreditsLine {
+        text,
         amount,
         exact_amount: exact_amount.clone(),
-        tone: if actually_serving {
+        tone: if credit_mode {
             Tone::Warn
         } else {
             Tone::Secondary
         },
         actually_serving,
-        tooltip: crate::i18n::format(
-            "크레딧 잔액 {0} · 유료 크레딧 사용 허용: {1}. 켜면 구독 한도에 도달해도 크레딧으로 계속 처리합니다.",
-            &[
-                exact_amount.to_string(),
-                (if a.allow_credits {
-                    crate::i18n::static_text("켜짐")
-                } else {
-                    crate::i18n::static_text("꺼짐")
-                })
-                .to_string(),
-            ],
-        ),
+        tooltip: if credit_mode {
+            crate::i18n::format(
+                "크레딧 잔액 {0} · 최근 30분 내 잔액 감소를 시간당으로 환산합니다. 최소 10분 동안 두 번 이상 차감되면 속도가 표시됩니다.",
+                &[exact_amount.to_string()],
+            )
+        } else {
+            crate::i18n::format(
+                "크레딧 잔액 {0} · 유료 크레딧 사용 허용: {1}. 켜면 구독 한도에 도달해도 크레딧으로 계속 처리합니다.",
+                &[
+                    exact_amount.to_string(),
+                    (if a.allow_credits {
+                        crate::i18n::static_text("켜짐")
+                    } else {
+                        crate::i18n::static_text("꺼짐")
+                    })
+                    .to_string(),
+                ],
+            )
+        },
     })
 }
 /// Group the JSON number's decimal representation, without rounding it to cents.
@@ -1948,7 +2013,7 @@ fn menu_info(
             })
             .unwrap_or_else(|| crate::i18n::static_text("토큰 갱신 확인 필요").into())
     });
-    let window_lines = windows
+    let mut window_lines: Vec<String> = windows
         .iter()
         .filter(|w| w.account_scoped || w.remaining.is_some())
         .map(|w| {
@@ -2036,7 +2101,35 @@ fn menu_info(
             ],
         )
     });
-    let menu_credits = credits.cloned().or_else(|| credits_line(a));
+    let protected = credit_protected(a);
+    let exhausted = quota(a)
+        && windows.iter().any(|w| {
+            w.account_scoped
+                && w.raw.used_pct.is_some_and(|n| n >= 100.)
+                && w.reset.is_none_or(|t| t > now)
+        });
+    if exhausted {
+        window_lines.push(crate::i18n::static_text("구독 한도 소진 · 재설정 대기 중").into());
+    } else if protected {
+        let near_limit = a.quota_credit_releasable
+            && windows.iter().any(|w| {
+                w.account_scoped
+                    && w.raw.used_pct.is_some_and(|n| (99.0..100.0).contains(&n))
+                    && w.reset.is_none_or(|t| t > now)
+                    && a.quota_cooling
+                        .as_ref()
+                        .is_none_or(|q| q.window == w.raw.name)
+            });
+        window_lines.push(
+            if near_limit {
+                crate::i18n::static_text("유료 크레딧 보호 · 잔여 1% 이하에서 중단")
+            } else {
+                crate::i18n::static_text("유료 크레딧 보호 중")
+            }
+            .into(),
+        );
+    }
+    let menu_credits = credits.cloned().or_else(|| credits_line(a, now));
     MenuInfo {
         full_name: clean(nonempty(a.email.as_deref()).unwrap_or(name)),
         identity_line,
@@ -2048,7 +2141,7 @@ fn menu_info(
         sessions_tooltip: crowded_threshold.map(|t| crate::i18n::format("분산 기준 {0}개에 도달해 새 세션은 다른 계정을 우선합니다. 제한이 아니며 세션은 계속 받습니다.", &[t.to_string()])),
         show_refresh_usage: a.user_state != "disabled" && a.health.kind != "needs_relogin",
         show_relogin: a.source.owned_or_adopted() && a.health.kind != "plan_without_claude_code",
-        show_release_hold: quota(a),
+        show_release_hold: quota(a) && !protected && !exhausted,
         show_refresh_token: a.source.owned_or_adopted()
             && !a.drain
             && a.health.kind != "needs_relogin"
@@ -2371,7 +2464,18 @@ mod tests {
     }
 
     #[test]
-    fn release_hold_projection_covers_all_account_quota_cooling_states() {
+    fn credit_guard_signal_without_a_balance_hides_release_but_does_not_claim_one_percent() {
+        let mut a = base("a");
+        a["health"] = json!({"kind":"cooling","reason":"quota","scope":"account"});
+        a["credit_protected"] = json!(true);
+        let v = view(vec![a], 0);
+        let menu = &actual_row(&v, "a").menu;
+        assert!(!menu.show_release_hold);
+        assert_eq!(menu.window_lines.last().unwrap(), "유료 크레딧 보호 중");
+    }
+
+    #[test]
+    fn release_hold_projection_excludes_credit_protected_accounts() {
         for (provider, credits) in [
             ("codex", json!({"has_credits":true})),
             ("codex", json!({"has_credits":false,"balance":0})),
@@ -2391,10 +2495,11 @@ mod tests {
                 a["credits"] = credits.clone();
                 a["allow_credits"] = json!(allow_credits);
                 a["quota_credit_releasable"] = json!(false);
-                assert!(
+                assert_eq!(
                     actual_row(&view(vec![a.clone()], 0), "a")
                         .menu
                         .show_release_hold,
+                    allow_credits || credits["has_credits"] != true,
                     "{provider}/{credits}"
                 );
                 for health in [
@@ -2962,6 +3067,45 @@ mod tests {
             )
         );
     }
+    #[test]
+    fn credit_pace_uses_real_account_limit_and_keeps_paid_proof_separate() {
+        let mut a = base("a");
+        a["credits"] = json!({"balance":54888.03});
+        a["allow_credits"] = json!(true);
+        a["credits_in_use"] = json!(false);
+        a["recent_credits_per_hour"] = json!(2450.3);
+        for (name, used, reset, active) in [
+            ("7d", 100., "2026-10-19T00:00:00Z", true),
+            ("5h", 100., "2026-10-19T00:00:00Z", true),
+            ("7d", 99.8, "2026-10-19T00:00:00Z", false),
+            ("7d_oi", 100., "2026-10-19T00:00:00Z", false),
+            ("7d", 100., "2026-10-18T12:05:00Z", false),
+        ] {
+            a["windows"] = json!([window(name, used, reset)]);
+            let v = view(vec![a.clone()], 1);
+            let line = codex(&v).rows[0].credits.as_ref().unwrap();
+            assert_eq!(
+                line.text
+                    .contains("크레딧 사용 중 · 잔액 54,888 · 시간당 2,450 차감"),
+                active
+            );
+            assert!(!line.actually_serving);
+        }
+        a["windows"] = json!([window("7d", 100., "2026-10-19T00:00:00Z")]);
+        a["recent_credits_per_hour"] = json!(null);
+        let text = |a: &Value| {
+            credits_line(&serde_json::from_value(a.clone()).unwrap(), now())
+                .unwrap()
+                .text
+        };
+        assert!(text(&a).ends_with("속도 측정 중"));
+        a["allow_credits"] = json!(false);
+        assert!(text(&a).ends_with("사용 안 함"));
+        a["allow_credits"] = json!(true);
+        a["user_state"] = json!("paused");
+        assert!(!text(&a).contains("사용 중"));
+    }
+
     #[test]
     fn actual_spending_requires_core_flag() {
         let mut a = base("a");

@@ -29,6 +29,11 @@ pub struct AdminAccount {
     #[serde(deserialize_with = "required_nullable")]
     pub quota_cooling: Option<AdminQuotaCooling>,
     pub quota_credit_releasable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub credit_protected: bool,
+    /// Observed balance trend only. Does not assert that a request was billed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_credits_per_hour: Option<f64>,
     #[serde(deserialize_with = "required_nullable")]
     pub observed_at: Option<String>,
     #[serde(deserialize_with = "required_nullable")]

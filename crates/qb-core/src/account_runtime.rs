@@ -381,6 +381,59 @@ mod release_probe_tests {
     }
 
     #[tokio::test]
+    async fn credit_pace_survives_missing_paid_signal_without_claiming_a_paid_request() {
+        let f = PollFixture::new();
+        let now = Utc::now();
+        for (minutes, balance) in [(12, 120), (6, 114), (0, 108)] {
+            let (merged, reported) = f.merge(
+                json!({"credits":{"balance":balance},"rate_limit":{"primary_window":{
+                    "limit_window_seconds":18000,"used_percent":100,
+                    "reset_at":now+Duration::hours(1)
+                }}}),
+                now - Duration::minutes(minutes),
+            );
+            f.apply(merged, &reported).await;
+        }
+        let view = &f.runtime.views().await.unwrap()[0];
+        assert_eq!(view["credits_in_use"], false);
+        assert!(view["usage_forecast"]["credit"].is_null());
+        assert!((view["recent_credits_per_hour"].as_f64().unwrap() - 60.).abs() < 1.);
+        f.runtime
+            .store
+            .update_metadata(&f.id, |a| a.allow_credits = false)
+            .unwrap();
+        assert!(f.runtime.views().await.unwrap()[0]["recent_credits_per_hour"].is_null());
+    }
+
+    #[tokio::test]
+    async fn credit_guard_blocks_manual_probe_before_any_paid_signal() {
+        for used in [99, 100] {
+            let f = PollFixture::new();
+            f.runtime
+                .store
+                .update_metadata(&f.id, |account| account.allow_credits = false)
+                .unwrap();
+            let (merged, reported) = f.merge(
+                json!({"credits":{"balance":12,"has_credits":true},"rate_limit":{"primary_window":{
+                    "limit_window_seconds":18000,"used_percent":used,
+                    "reset_at":Utc::now()+Duration::hours(1)
+                }}}),
+                Utc::now(),
+            );
+            let held = f.apply(merged, &reported).await;
+            assert!(held.quota_credit_releasable);
+            assert!(credit_protected(
+                &held,
+                &json!({"signals":{"active_limit":"credits"}})
+            ));
+            assert!(!credit_protected(&held, &json!({})));
+            assert!(f.runtime.release_quota_hold(&f.id).await.is_err());
+            assert_eq!(f.runtime.store.load(&f.id).unwrap().health, held.health);
+            assert!(!f.runtime.released_quota.lock().unwrap().contains_key(&f.id));
+        }
+    }
+
+    #[tokio::test]
     async fn outage_release_poll_status_only_keeps_fresh_status_without_old_numbers() {
         for (status, rejected) in [("rejected", true), ("allowed", false)] {
             let f = PollFixture::new();
@@ -1944,14 +1997,12 @@ impl AccountRuntime {
             if store.writes_stopped() {
                 return Err(());
             }
-            // A paid-serving claim is a payment permission gate, not just
-            // exhausted subscription quota. Releasing it cannot grant consent.
-            if account.provider == Provider::Codex
-                && !account.allow_credits
-                && runtime.obs.quota_snapshot(&id).is_some_and(|snapshot| {
-                    snapshot["signals"]["serving_from_credits"] == true
-                        || snapshot["signals"]["active_limit"] == "credits"
-                })
+            // A manual probe must not bypass the preventive credit hold, even
+            // before the first paid-serving signal arrives.
+            if runtime
+                .obs
+                .quota_snapshot(&id)
+                .is_some_and(|snapshot| credit_protected(&account, &snapshot))
             {
                 return Err(());
             }
@@ -2599,11 +2650,19 @@ impl AccountRuntime {
                 } else {
                     admin_view::health(&health)
                 };
-                let usage_forecast = visible_usage_forecast(
-                    self.obs.dashboard().usage_forecast(&a.id, now, None),
-                    &quota,
-                    credits_in_use,
-                );
+                let forecast = self.obs.dashboard().usage_forecast(&a.id, now, None);
+                // A balance can fall without a paid-serving header. Expose its
+                // observed rate separately from confirmed paid usage and ETA.
+                let recent_credits_per_hour = forecast
+                    .credit
+                    .as_ref()
+                    .filter(|c| {
+                        a.provider == Provider::Codex
+                            && a.allow_credits
+                            && quota["credits"]["balance"].as_f64() == Some(c.balance)
+                    })
+                    .and_then(|c| c.recent_credits_per_hour);
+                let usage_forecast = visible_usage_forecast(forecast, &quota, credits_in_use);
                 Ok(AdminAccount {
                     placement_capacity_tokens: self.obs.placement_capacity_tokens(a, &quota, now),
                     outside_used: self.outside_used(&a.id),
@@ -2619,6 +2678,8 @@ impl AccountRuntime {
                         started_at: admin_view::time(value.started_at),
                     }),
                     quota_credit_releasable,
+                    credit_protected: credit_protected(a, &quota),
+                    recent_credits_per_hour,
                     observed_at: serde_json::from_value(quota["observed_at"].clone())
                         .map_err(|_| ())?,
                     quota_notice: quota_notice
@@ -4606,6 +4667,15 @@ fn publish_quota_notice(
     data["kind"] = json!("quota_notice");
     data["account"] = json!(account.id);
     let _ = events.send(json!({"event":"core_warning","data":data}));
+}
+
+fn credit_protected(account: &Account, snapshot: &Value) -> bool {
+    account.provider == Provider::Codex
+        && !account.allow_credits
+        && matches!(&account.health, Health::Cooling { reason: HealthReason::Quota, scope, .. }
+            if snapshot["signals"]["serving_from_credits"] == true
+                || snapshot["signals"]["active_limit"] == "credits"
+                || (scope == "account" && crate::credits::entitled(snapshot)))
 }
 
 fn dashboard_credit_observation(obs: &Observability, id: &str, serving: bool, snapshot: &Value) {

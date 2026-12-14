@@ -2655,6 +2655,44 @@ mod tests {
     }
 
     #[test]
+    fn credit_guard_menu_explains_the_stop_without_a_release_action() {
+        for (used, balance, message) in [
+            (99., 12., "유료 크레딧 보호 · 잔여 1% 이하에서 중단"),
+            (99.8, 12., "유료 크레딧 보호 · 잔여 1% 이하에서 중단"),
+            (100., 12., "구독 한도 소진 · 재설정 대기 중"),
+            (100., 0., "구독 한도 소진 · 재설정 대기 중"),
+        ] {
+            let mut a = credits();
+            a["credits"] = json!({"balance":balance});
+            a["windows"] = json!([{"name":"7d","used_pct":used}]);
+            let v = view(vec![a], 0);
+            let scene = Scene::build(
+                &v,
+                Presentation {
+                    core_ok: true,
+                    overlay: Overlay::RowMenu("a".into()),
+                    ..Presentation::default()
+                },
+                1000.,
+            );
+            let popup = scene.popup.as_ref().unwrap();
+            assert!(
+                popup
+                    .info
+                    .iter()
+                    .any(|i| i.text == message && inside(i.rect, popup.clip))
+            );
+            assert!(!popup.items.iter().any(|i| matches!(
+                i.target,
+                Target::Menu {
+                    action: MenuAction::ReleaseHold,
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
     fn release_hold_menu_is_explicit_and_disabled_when_core_is_unavailable() {
         let mut a = credits();
         a["quota_credit_releasable"] = json!(false);

@@ -179,6 +179,8 @@ mod tests {
             takeover_pending: true,
             quota_cooling: None,
             quota_credit_releasable: false,
+            credit_protected: false,
+            recent_credits_per_hour: None,
             observed_at: None,
             quota_notice: None,
             credits_in_use: false,

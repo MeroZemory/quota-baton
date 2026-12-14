@@ -18,6 +18,8 @@ const MAX_WINDOWS_PER_ACCOUNT: usize = 16;
 const MAX_SAMPLES_PER_SERIES: usize = 256;
 const RECENT_SECONDS: i64 = 30 * 60;
 const MIN_SECONDS: f64 = 10.0 * 60.0;
+// Concurrent requests can finish with an older balance after a newer debit.
+const CREDIT_REORDER_WINDOW: Duration = Duration::seconds(120);
 
 // One shared wire schema; all numerical estimation stays in this module.
 pub use qb_proto::admin_account::{ForecastBasis, ForecastOutcome};
@@ -148,6 +150,9 @@ struct WindowState {
 struct AccountState {
     windows: BTreeMap<String, WindowState>,
     credit: Option<Track>,
+    // Preserve the latest reported balance for display and ordering, without
+    // counting a delayed higher receipt and its correction as a new debit.
+    pending_credit: Option<Sample>,
     last_observed: DateTime<Utc>,
     truncated: bool,
 }
@@ -297,13 +302,30 @@ impl Forecasts {
         match account.credit.as_mut() {
             Some(track) => {
                 let last = track.last();
-                if observed_at <= last.at {
+                if observed_at <= account.pending_credit.as_ref().unwrap_or(last).at {
                     return;
                 }
-                if balance > last.value {
-                    *track = Track::new(observed_at, balance);
+                let possible_reorder = balance > last.value
+                    && track
+                        .samples
+                        .iter()
+                        .rev()
+                        .take_while(|s| observed_at - s.at <= CREDIT_REORDER_WINDOW)
+                        .any(|s| s.value >= balance);
+                if possible_reorder {
+                    account.pending_credit = Some(Sample {
+                        at: observed_at,
+                        value: balance,
+                    });
                 } else {
-                    track.push(observed_at, balance, true);
+                    account.pending_credit = None;
+                    if balance > last.value {
+                        // Outside the recent range, or sustained beyond the
+                        // reorder window. Start a fresh segment after a refill.
+                        *track = Track::new(observed_at, balance);
+                    } else {
+                        track.push(observed_at, balance, true);
+                    }
                 }
             }
             None => account.credit = Some(Track::new(observed_at, balance)),
@@ -327,6 +349,7 @@ impl Forecasts {
             .or_insert_with(|| AccountState {
                 windows: BTreeMap::new(),
                 credit: None,
+                pending_credit: None,
                 last_observed: observed_at,
                 truncated: false,
             })
@@ -367,8 +390,14 @@ impl Forecasts {
         result.credit = account
             .credit
             .as_ref()
-            .filter(|track| track.last().at <= now)
-            .map(|track| credit_view(track, now, last_bound_count_change));
+            .map(|track| {
+                (
+                    track,
+                    account.pending_credit.as_ref().unwrap_or(track.last()),
+                )
+            })
+            .filter(|(_, report)| report.at <= now)
+            .map(|(track, report)| credit_view(track, report, now, last_bound_count_change));
         result.observed_at = result
             .windows
             .iter()
@@ -566,15 +595,21 @@ fn window_view(
 
 fn credit_view(
     track: &Track,
+    report: &Sample,
     now: DateTime<Utc>,
     change: Option<DateTime<Utc>>,
 ) -> CreditUsageForecast {
-    let recent = track.recent(now, true);
+    let recent =
+        if report.value > track.last().value && now - track.last().at > CREDIT_REORDER_WINDOW {
+            None
+        } else {
+            track.recent(now, true)
+        };
     let (outcome, exhaustion_at, seconds_to_exhaustion) =
-        projection(track.last().value, recent.map(|(rate, _)| rate), now, None);
+        projection(report.value, recent.map(|(rate, _)| rate), now, None);
     CreditUsageForecast {
-        observed_at: track.last().at,
-        balance: track.last().value,
+        observed_at: report.at,
+        balance: report.value,
         recent_credits_per_hour: recent.map(|(rate, _)| rate),
         measurement_start: recent.map(|(_, start)| start),
         exhaustion_at,
@@ -813,6 +848,79 @@ mod tests {
         }
         assert_eq!(f.accounts.len(), MAX_ACCOUNTS);
         assert!(f.view("a", at(500), None).windows.is_empty());
+    }
+
+    #[test]
+    fn credit_pace_survives_reordered_balances_and_shows_the_latest_report() {
+        let mut f = Forecasts::default();
+        for minute in 0..=30 {
+            let balance = 1000. - minute as f64;
+            f.observe_credit("a", balance, at(minute));
+            if minute > 0 {
+                f.observe_credit("a", balance + 1., at(minute) + Duration::seconds(1));
+                f.observe_credit("a", balance + 0.5, at(minute) + Duration::seconds(2));
+                // An older observation must not displace the pending report.
+                f.observe_credit("a", 0., at(minute) + Duration::seconds(1));
+            }
+        }
+        let now = at(30) + Duration::seconds(2);
+        let c = f.view("a", now, None).credit.unwrap();
+        assert_eq!((c.balance, c.observed_at), (970.5, now));
+        near(c.recent_credits_per_hour, 60. - 2. / 30.);
+        f.observe_credit("a", 970., at(31));
+        near(
+            f.view("a", at(31), None)
+                .credit
+                .unwrap()
+                .recent_credits_per_hour,
+            58.,
+        );
+        f.observe_credit("a", 1100., at(31) + Duration::seconds(1));
+        assert!(
+            f.view("a", at(32), None)
+                .credit
+                .unwrap()
+                .recent_credits_per_hour
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn credit_pace_does_not_double_count_a_bounce_or_mask_a_sustained_refill() {
+        let mut f = Forecasts::default();
+        f.observe_credit("a", 100., at(0));
+        f.observe_credit("a", 99., at(1));
+        f.observe_credit("a", 100., at(2));
+        f.observe_credit("a", 99., at(3));
+        assert!(
+            f.view("a", at(10), None)
+                .credit
+                .unwrap()
+                .recent_credits_per_hour
+                .is_none()
+        );
+        f.observe_credit("a", 98., at(10));
+        f.observe_credit("a", 97., at(11));
+        f.observe_credit("a", 98., at(12));
+        assert!(
+            f.view("a", at(12), None)
+                .credit
+                .unwrap()
+                .recent_credits_per_hour
+                .is_some()
+        );
+        f.observe_credit("a", 98., at(13));
+        assert!(
+            f.view("a", at(13), None)
+                .credit
+                .unwrap()
+                .recent_credits_per_hour
+                .is_none()
+        );
+        assert_eq!(
+            f.accounts["a"].credit.as_ref().unwrap().segment_start,
+            at(13)
+        );
     }
 
     #[test]
