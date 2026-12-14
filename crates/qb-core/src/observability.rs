@@ -2424,6 +2424,15 @@ impl Writer {
         // The predecessor flushes before handing off ownership. Never retry even
         // a failed cache write after the successor is allowed to publish.
         if !self.quota_frozen
+            && force
+            && forecast_revision > 0
+            && !self.forecast_plan.dirty(forecast_revision)
+            && !self.home.join(FORECAST_FILE).exists()
+        {
+            // Repair an externally deleted checkpoint even if idle since the last write.
+            self.forecast_plan = Default::default();
+        }
+        if !self.quota_frozen
             && let Some(revision) = self.forecast_plan.offer(forecast_revision, now, force)
         {
             let written = runtime
@@ -2708,6 +2717,8 @@ mod r7_archive_tests {
         );
         assert_eq!(before.windows[0].recent_pct_per_hour, Some(10.));
         runtime.freeze();
+        writer.flush().unwrap();
+        fs::remove_file(&path).unwrap();
         writer.flush().unwrap();
         let next = Runtime::new();
         restore_dashboard(home, &next, &QuotaState::default());
