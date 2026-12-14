@@ -65,6 +65,10 @@ Open **Activity** to see which account hit a limit and where a session went. In 
 
 Turning off [OpenAI automatic reload](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans) stops new automatic purchases. OpenAI can still use credits already in your account. Activity records permission changes, detected paid use and quota resets separately.
 
+**Why does the tray say “Measuring rate”?** To estimate credits spent per hour, the tray needs at least 10 minutes of data and two separate drops in the account’s balance within the last 30 minutes. Measurement starts over when quota-baton detects a top-up.
+
+**Will my measurements survive a restart?** The published v0.8.6 release starts from scratch. Builds from this source save recent quota and credit readings locally in `state/usage-forecast-v1.json` and reuse them after a restart or update. If the file is missing or damaged, or the readings are too old, measurement starts over automatically.
+
 ### Reset credits
 
 **Check reset credits** in the account menu shows the available grants and their expiry dates. Opening the preview spends nothing. A reset credit restores eligible limits, and using one is irreversible.
