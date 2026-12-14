@@ -819,12 +819,16 @@ async fn refresh_usage(state: RuntimeAdmin, id: String) -> Response {
             }),
         )
             .into_response(),
-        Err(PollError::Unavailable) => (
+        Err(reason @ (PollError::Unavailable | PollError::ClientUpdateRequired)) => (
             StatusCode::BAD_GATEWAY,
             Json(qb_proto::admin_account_error::AccountErrorReply {
                 error: qb_proto::admin_account_error::AccountErrorDetail::coded(
                     "poll_unavailable",
-                    "Usage poll unavailable",
+                    if reason == PollError::ClientUpdateRequired {
+                        "Claude Code update required"
+                    } else {
+                        "Usage poll unavailable"
+                    },
                 ),
             }),
         )

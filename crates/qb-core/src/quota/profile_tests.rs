@@ -129,6 +129,48 @@ async fn profile_tick_fetches_paused_claude_without_usage_and_excludes_needs_rel
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn claude_update_poll_401_does_not_start_refresh_or_another_request() {
+    for profile in [false, true] {
+        let f = Fixture::with_provider(1, Provider::Claude).await;
+        let p = &f.relay.quota;
+        let gates = TokenGates::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            f.relay.accounts.clone(),
+        )
+        .with_token_endpoint(Provider::Claude, format!("{}/synthetic-token", f.fake.url));
+        p.set_tokens(gates);
+        let before = f.account(0);
+        f.fake.state.push(ScriptedResponse::json(reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"error":{"type":"authentication_error","details":{"error_code":"claude_code_version_too_old"}}}"#));
+        let result = if profile {
+            p.fetch_profile(&f.ids[0]).await
+        } else {
+            p.poll(&f.ids[0]).await
+        };
+        assert!(matches!(result, Err(PollError::ClientUpdateRequired)));
+        assert_eq!(f.fake.state.requests().len(), 1, "profile={profile}");
+        assert_eq!(f.account(0).generation, before.generation);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn claude_update_usage_rejection_stops_the_same_scheduler_tick() {
+    let f = Fixture::with_provider(1, Provider::Claude).await;
+    let p = &f.relay.quota;
+    assert!(p.scheduled(&f.account(0)) && p.profile_due(&f.account(0)));
+    f.fake.state.push(ScriptedResponse::json(
+        reqwest::StatusCode::BAD_REQUEST,
+        r#"{"error":{"type":"invalid_request_error","details":{"error_code":"claude_code_version_too_old"}}}"#,
+    ));
+    p.tick().await;
+    let requests = f.fake.state.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path_and_query, "/api/oauth/usage");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn profile_daily_401_uses_existing_owned_refresh_retry_and_current_token() {
     let f = Fixture::with_provider(1, Provider::Claude).await;
     let p = &f.relay.quota;

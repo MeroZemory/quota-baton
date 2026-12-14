@@ -34,7 +34,7 @@ mod selection_guard;
 mod takeover_windows;
 mod upload;
 mod websocket;
-pub(crate) use outcome::RequestFailureEvidence;
+pub(crate) use outcome::{RequestFailureEvidence, poll_requires_update};
 pub(crate) use websocket::capacity::CapacityMoveEvidence;
 #[cfg(test)]
 pub(crate) use websocket::capacity::test_move_evidence;

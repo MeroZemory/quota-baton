@@ -42,6 +42,7 @@ pub enum PollError {
     TooSoon { retry_after: u64 },
     Excluded,
     NotFound,
+    ClientUpdateRequired,
     Unavailable,
 }
 
@@ -577,6 +578,9 @@ impl UsagePoller {
                     }
                     body.extend_from_slice(&chunk);
                 }
+                if crate::relay::poll_requires_update(provider, status, response.headers(), &body) {
+                    return Err(PollError::ClientUpdateRequired);
+                }
                 if status == reqwest::StatusCode::UNAUTHORIZED {
                     if let Some((updated, refreshed)) = self
                         .poll_after_401(&gates, account, &tokens, &body, attempt)
@@ -715,16 +719,15 @@ impl UsagePoller {
             Err(PollError::Unavailable)
         }
         .await;
-        // Profile freshness follows every actual usage attempt, even when the
-        // usage endpoint fails. Preserve its reservation/backoff and release
-        // usage slots before waiting for the separate profile lane.
+        // An explicit client update requirement also stops this poll's profile
+        // follow-up. Ordinary failures still refresh the profile independently.
         drop(probe);
         drop(reservation);
         drop(_permit);
         if provider == Provider::Codex && result.is_err() {
             self.stale_reset_credit_inventory(id);
         }
-        if provider == Provider::Claude {
+        if provider == Provider::Claude && !matches!(result, Err(PollError::ClientUpdateRequired)) {
             let profile = self.refresh_permission_plan(id).await;
             if let (Ok((_, receipt)), Ok(account)) = (&result, profile) {
                 // Claude does not issue the Codex-only observed poll receipt.
@@ -798,16 +801,22 @@ impl UsagePoller {
             let profile = self.profile_due(&account);
             if usage || placement.is_some() || profile {
                 pending.push(async move {
-                    if placement.is_some() {
-                        if matches!(
-                            self.poll_reason(&account.id, placement).await,
-                            Err(PollError::TooSoon { .. })
-                        ) && usage
-                        {
-                            let _ = self.poll(&account.id).await;
+                    let poll_usage = if placement.is_some() {
+                        match self.poll_reason(&account.id, placement).await {
+                            Err(PollError::ClientUpdateRequired) => return,
+                            Err(PollError::TooSoon { .. }) => usage,
+                            _ => false,
                         }
-                    } else if usage {
-                        let _ = self.poll(&account.id).await;
+                    } else {
+                        usage
+                    };
+                    if poll_usage
+                        && matches!(
+                            self.poll(&account.id).await,
+                            Err(PollError::ClientUpdateRequired)
+                        )
+                    {
+                        return;
                     }
                     if profile {
                         let _ = self.fetch_profile(&account.id).await;

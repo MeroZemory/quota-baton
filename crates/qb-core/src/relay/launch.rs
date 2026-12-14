@@ -3020,6 +3020,9 @@ impl RelayState {
                 body.extend_from_slice(&chunk);
             }
             if status == StatusCode::UNAUTHORIZED {
+                if poll_requires_update(account.provider, status, response.headers(), &body) {
+                    return Err(RefreshFailure::Upstream);
+                }
                 if !credentials::is_linked(&account)
                     && poll_revoked(account.provider, &body)
                     && self

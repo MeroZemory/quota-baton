@@ -264,6 +264,14 @@ impl UsagePoller {
                 body.extend_from_slice(&chunk);
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
+                if crate::relay::poll_requires_update(
+                    account.provider,
+                    status,
+                    response.headers(),
+                    &body,
+                ) {
+                    return Err(PollError::ClientUpdateRequired);
+                }
                 if let Some((updated, refreshed)) = self
                     .poll_after_401(&gates, account, &tokens, &body, attempt)
                     .await?

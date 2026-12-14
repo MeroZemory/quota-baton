@@ -595,6 +595,44 @@ pub(super) fn classify(
     decision
 }
 
+// An incompatible CLI cannot be repaired by refreshing OAuth or changing
+// accounts. Prefer the structured reason over a generic HTTP or model error.
+fn claude_update_required(status: StatusCode, error: &Value) -> bool {
+    if status == StatusCode::UPGRADE_REQUIRED
+        || [
+            &error["details"]["error_code"],
+            &error["code"],
+            &error["type"],
+        ]
+        .iter()
+        .any(|code| code.as_str() == Some("claude_code_version_too_old"))
+    {
+        return true;
+    }
+    let Some(message) = error.get("message").and_then(Value::as_str) else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    message.contains("claude update")
+        || message.contains("update claude code")
+        || (message.contains("claude code") && message.contains("does not support this model"))
+}
+
+pub(crate) fn poll_requires_update(
+    provider: Provider,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> bool {
+    if provider != Provider::Claude || status.is_success() {
+        return false;
+    }
+    let decoded = super::hold::decoded_side(headers, body).unwrap_or_default();
+    let event = error_value(&decoded);
+    let root = event.get("response").unwrap_or(&event);
+    claude_update_required(status, root.get("error").unwrap_or(root))
+}
+
 fn classify_inner(
     provider: Provider,
     status: StatusCode,
@@ -644,6 +682,11 @@ fn classify_inner(
         quota_reset: None,
         model: model.map(str::to_owned),
     };
+    if provider == Provider::Claude
+        && (effective == StatusCode::UPGRADE_REQUIRED || claude_update_required(status, error))
+    {
+        return decision;
+    }
     if matches!(
         code,
         "invalid_encrypted_content" | "thinking_signature_invalid"
@@ -932,6 +975,87 @@ pub(super) fn error_value(raw: &[u8]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_update_http_426_and_negative_controls() {
+        let headers = HeaderMap::new();
+        let account_denial =
+            br#"{"error":{"type":"permission_error","code":"model_not_available"}}"#;
+        let decide = |provider, status, body: &[u8]| {
+            classify(provider, status, &headers, body, Some("m")).kind
+        };
+        assert_eq!(
+            decide(
+                Provider::Claude,
+                StatusCode::UPGRADE_REQUIRED,
+                account_denial
+            ),
+            Kind::Relay
+        );
+        assert_eq!(
+            decide(Provider::Claude, StatusCode::FORBIDDEN, account_denial),
+            Kind::ModelPermission
+        );
+        let plan = br#"{"error":{"type":"permission_error","message":"Upgrade your plan to use Claude Code"}}"#;
+        assert_eq!(
+            decide(Provider::Claude, StatusCode::FORBIDDEN, plan),
+            Kind::Permission
+        );
+        let old = br#"{"error":{"details":{"error_code":"claude_code_version_too_old"}}}"#;
+        assert_eq!(
+            decide(Provider::Codex, StatusCode::UNAUTHORIZED, old),
+            Kind::Auth
+        );
+    }
+
+    #[test]
+    fn claude_update_rejection_is_terminal_across_http_and_first_event_errors() {
+        use serde_json::json;
+
+        let old = "claude_code_version_too_old";
+        let cases = [
+            json!({"type":"invalid_request_error","details":{"error_code":old}}),
+            json!({"type":"permission_error","code":"model_not_supported","details":{"error_code":old}}),
+            json!({"type":"authentication_error","code":old}),
+            json!({"type":old,"code":"rate_limit_exceeded"}),
+            json!({"type":"permission_error","message":"Claude Code 1.0 does not support this model. Run 'claude update'."}),
+            json!({"type":"billing_error","message":"Please update Claude Code to continue."}),
+        ];
+        let mut rejected = HeaderMap::new();
+        rejected.insert(
+            "anthropic-ratelimit-unified-5h-status",
+            "rejected".parse().unwrap(),
+        );
+        let mut violations = 0;
+        let mut checked = 0;
+        for status in 400..=599 {
+            for error in &cases {
+                let body = json!({"type":"error","error":error}).to_string();
+                let event = format!(
+                    "event: error\ndata: {}\n\n",
+                    json!({"type":"error","status":status,"error":error})
+                );
+                for (http, raw) in [(status, &body), (200, &event)] {
+                    for headers in [&HeaderMap::new(), &rejected] {
+                        for model in [None, Some("new-model")] {
+                            let d = classify(
+                                Provider::Claude,
+                                StatusCode::from_u16(http).unwrap(),
+                                headers,
+                                raw.as_bytes(),
+                                model,
+                            );
+                            checked += 1;
+                            if d.kind != Kind::Relay || d.failover() || d.signal.is_some() {
+                                violations += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(violations, 0, "non-terminal decisions out of {checked}");
+    }
+
     #[test]
     fn claude_quota_model_claim_never_blocks_an_entire_account() {
         let reset = Utc::now() + Duration::hours(2);

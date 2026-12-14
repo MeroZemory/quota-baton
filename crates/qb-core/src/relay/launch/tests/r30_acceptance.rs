@@ -343,6 +343,106 @@ impl RiskHttp {
 }
 
 #[tokio::test]
+async fn claude_update_preserves_client_request_and_returns_rejection_once() {
+    let h = RiskHttp::new(Provider::Claude).await;
+    let result = AssertUnwindSafe(async {
+        let response = h.post("/v1/messages/future").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(h.f.upstream.state.requests().is_empty());
+
+        let request = r#"{ "model":"new-model", "future_field":true, "messages":[] }"#;
+        let error = json!({"type":"error","error":{"type":"invalid_request_error",
+            "details":{"error_code":"claude_code_version_too_old"}}})
+        .to_string();
+        h.f.upstream.state.push(ScriptedResponse::json(
+            StatusCode::BAD_REQUEST,
+            error.clone(),
+        ));
+        let response = h
+            .post("/v1/messages?beta=true")
+            .header("user-agent", "synthetic-client/1.0")
+            .header("anthropic-version", "synthetic-version")
+            .header("content-type", "application/json")
+            .body(request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.bytes().await.unwrap(), error);
+        let calls = h.f.upstream.state.requests();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].path_and_query, "/v1/messages?beta=true");
+        assert_eq!(calls[0].headers["user-agent"], "synthetic-client/1.0");
+        assert_eq!(calls[0].headers["anthropic-version"], "synthetic-version");
+        assert_eq!(calls[0].body.as_ref(), request.as_bytes());
+    })
+    .catch_unwind()
+    .await;
+    h.finish(result).await;
+}
+
+#[tokio::test]
+async fn claude_update_beats_model_denial_without_replay_or_catalog_change() {
+    let h = RiskHttp::new(Provider::Claude).await;
+    let result = AssertUnwindSafe(async {
+        let error = json!({"type":"error","error":{"type":"permission_error",
+            "code":"model_not_supported","details":{"error_code":"claude_code_version_too_old"}}});
+        h.f.reply(StatusCode::FORBIDDEN, error.clone());
+        h.success("special");
+        let response = h.claude("special", "update-required").await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.json::<serde_json::Value>().await.unwrap(), error);
+        assert_eq!(h.f.upstream.state.requests().len(), 1);
+        for id in &h.ids {
+            assert!(!h.relay.catalogs.is_model_denied(id, "special").unwrap());
+        }
+    })
+    .catch_unwind()
+    .await;
+    h.finish(result).await;
+}
+
+#[tokio::test]
+async fn claude_update_first_sse_error_is_forwarded_without_a_permission_retry() {
+    let h = RiskHttp::new(Provider::Claude).await;
+    let result = AssertUnwindSafe(async {
+        let event = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"details\":{\"error_code\":\"claude_code_version_too_old\"}}}\n\n";
+        h.f.upstream.state.push(ScriptedResponse::sse(vec![
+            (Duration::ZERO, event[..20].to_owned().into()),
+            (Duration::ZERO, event[20..].to_owned().into()),
+        ]));
+        let response = h.claude("special", "update-sse").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.bytes().await.unwrap(), event);
+        assert_eq!(h.f.upstream.state.requests().len(), 1);
+    }).catch_unwind().await;
+    h.finish(result).await;
+}
+
+#[tokio::test]
+async fn claude_update_catalog_401_does_not_cool_the_account() {
+    let h = RiskHttp::new(Provider::Claude).await;
+    let result = AssertUnwindSafe(async {
+        let id = &h.ids[0];
+        let before = h.relay.store.load(id).unwrap();
+        h.f.reply(
+            StatusCode::UNAUTHORIZED,
+            json!({"error":{"type":"authentication_error",
+            "details":{"error_code":"claude_code_version_too_old"}}}),
+        );
+        assert!(h.relay.launch_catalog(id, true, false).await.is_err());
+        assert_eq!(h.f.upstream.state.requests().len(), 1);
+        assert_eq!(
+            h.relay.store.load(id).unwrap().generation,
+            before.generation
+        );
+    })
+    .catch_unwind()
+    .await;
+    h.finish(result).await;
+}
+
+#[tokio::test]
 async fn r30_actual_claude_unknown_startup_and_nowhere_model_pass_through() {
     let h = RiskHttp::new(Provider::Claude).await;
     let result = AssertUnwindSafe(async {

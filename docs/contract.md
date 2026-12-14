@@ -186,6 +186,7 @@ Credit snapshots merge once, in observation order, and the exact merged result i
 - **Failover** means re-running C7 without the accounts already tried, using the retained copy.
 - **Attempt limits.** A request tries at most 4 distinct accounts. Each account has two independent same-account retry budgets: at most one token retry (row 5) and at most one network retry (row 11). So an account gets at most two extra attempts, and using one budget never consumes the other. These retries do not count as a new account.
 - **Before acting on a decision** (a failover, or a WebSocket close), the health change is recorded first, so the next selection cannot pick the same account again.
+- **Claude Code update required.** Before applying the rows below, relay HTTP 426 or a recognized client update error unchanged, including a first SSE error. A bounded decoded error can identify `claude_code_version_too_old` in `details.error_code`, `code` or `type`, or explicitly ask to update Claude Code or say that Claude Code does not support this model. End that request without an account change, retry, credential refresh or model denial. Independent quota header observations still apply. Usage, profile and catalog polls also stop before 401 recovery on this signal. An affected usage poll skips its profile follow-up. This rule does not block future requests or change the handling of an account-specific model denial.
 
 | # | Upstream condition | Before commit | Client sees | Health change |
 |---|---|---|---|---|
@@ -607,7 +608,7 @@ Every source normalizes into the account snapshot `windows[]` (`name`, `used_pct
 
 Polling rules (architecture §8):
 - A `cooling(quota)` account is polled at least hourly.
-- A poll answered with 401 is handled exactly like a data-plane 401 (C6 rows 4 and 5, including the linked-account rule in C5).
+- A poll answered with 401 follows the data-plane rules in C6, including the Claude Code update check before rows 4 and 5 and the linked-account rule in C5.
 - **Linked accounts at startup and before each poll:** if the CPA file shows a newer `last_refresh` than the stored token, reload it first. The quota watcher ignored 2,704 such 401s and stayed blind for days (R8 I-07).
 - Every candidate is polled immediately before C6 row 14 or row 15 is answered.
 - The minimum interval per account is 5 minutes. A D20 placement-evidence poll has its own budget of one per account per 5 minutes and may run inside the regular interval; an explicit operator `refresh-usage` also has its own minimum-interval budget so automatic polls do not block manual recovery checks, and `release-hold` clears the manual cooldown. Both follow the same failure backoff and the exclusions below.
