@@ -500,6 +500,10 @@ pub struct AccountConfig {
     pub short: Option<String>,
     pub drain: bool,
     pub allow_credits: bool,
+    #[serde(default)]
+    pub reserve_5h: u8,
+    #[serde(default)]
+    pub reserve_7d: u8,
     pub spread_threshold: Option<usize>,
     /// Unset conservatively treats every Pro account as an image last resort.
     /// Explicit false opts out; true puts any paid account in the last tier.
@@ -510,6 +514,20 @@ pub struct AccountConfig {
 #[cfg(test)]
 mod image_account_tests {
     use super::*;
+
+    #[test]
+    fn reserve_percentages_default_off_and_validate_bounds() {
+        let mut config: Config = toml::from_str(
+            "[accounts.normal]\n[accounts.reserved]\nreserve_5h=1\nreserve_7d=100\n",
+        )
+        .unwrap();
+        assert_eq!(config.accounts["normal"].reserve_5h, 0);
+        assert_eq!(config.accounts["normal"].reserve_7d, 0);
+        assert!(config.validate_account_aliases().is_ok());
+        config.accounts.get_mut("reserved").unwrap().reserve_5h = 101;
+        assert!(config.validate_account_aliases().is_err());
+        assert!(toml::from_str::<Config>("[accounts.invalid]\nreserve_7d=-1\n").is_err());
+    }
 
     #[test]
     fn images_last_resort_defaults_none_and_roundtrips_explicit_bools() {
@@ -556,6 +574,10 @@ impl Config {
     pub fn validate_account_aliases(&self) -> anyhow::Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         for account in self.accounts.values() {
+            anyhow::ensure!(
+                account.reserve_5h <= 100 && account.reserve_7d <= 100,
+                "account reserve percentages must be between 0 and 100"
+            );
             if let Some(short) = account.short.as_deref() {
                 anyhow::ensure!(
                     short.len() == 2 && short.bytes().all(|b| b.is_ascii_lowercase()),

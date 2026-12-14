@@ -207,6 +207,9 @@ pub fn select(inputs: &DecisionInputs) -> Result<SelectionEvaluation, SelectionI
                 && !row.account.drain
                 && effective_for(inputs, row, inputs.model.as_deref())
                     .eligible_at(inputs.model.as_deref(), inputs.now)
+                && row
+                    .account
+                    .reserve_eligible_at(row.quota.as_ref(), inputs.now)
                 && !outside_unknown
                 && !s.outside_used.contains(&row.account.id)
                 && s.entitled_targets
@@ -541,7 +544,8 @@ fn select_ranked(
                 rejections.push((c.account.id.clone(), "strict_anchor"));
                 return None;
             }
-            let eligible = effective_for(inputs, c, model).eligible_at(model, now);
+            let eligible = effective_for(inputs, c, model).eligible_at(model, now)
+                && c.account.reserve_eligible_at(c.quota.as_ref(), now);
             if !eligible {
                 let gate = match c.account.user_state {
                     UserState::Disabled => "disabled",

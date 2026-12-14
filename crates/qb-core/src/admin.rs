@@ -631,6 +631,8 @@ struct AccountPatch {
     label: Option<String>,
     drain: Option<bool>,
     allow_credits: Option<bool>,
+    reserve_5h: Option<u8>,
+    reserve_7d: Option<u8>,
 }
 
 async fn account_action(
@@ -871,6 +873,12 @@ async fn change_account(
     user_state: Option<crate::accounts::UserState>,
     patch: AccountPatch,
 ) -> Response {
+    if patch.reserve_5h.is_some_and(|v| v > 100) || patch.reserve_7d.is_some_and(|v| v > 100) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Account reserve percentages must be between 0 and 100",
+        );
+    }
     if patch
         .label
         .as_ref()
@@ -893,12 +901,14 @@ async fn change_account(
     match state
         .relay
         .accounts
-        .change(
+        .change_with_reserves(
             &id,
             user_state,
             patch.label,
             patch.drain,
             patch.allow_credits,
+            patch.reserve_5h,
+            patch.reserve_7d,
         )
         .await
     {

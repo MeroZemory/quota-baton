@@ -30,6 +30,8 @@ fn row(id: &str, quota: Option<Value>, inflight: usize) -> CandidateInput {
         quota_credit_releasable: false,
         drain: false,
         allow_credits: false,
+        reserve_5h: 0,
+        reserve_7d: 0,
     }
     .account()
     .unwrap();

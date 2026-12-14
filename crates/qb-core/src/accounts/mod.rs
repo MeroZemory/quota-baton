@@ -289,6 +289,10 @@ pub struct Account {
     pub drain: bool,
     #[serde(default)]
     pub allow_credits: bool,
+    #[serde(default)]
+    pub reserve_5h: u8,
+    #[serde(default)]
+    pub reserve_7d: u8,
     pub generation: u64,
     pub token_meta: TokenMeta,
 }

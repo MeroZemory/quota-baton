@@ -198,6 +198,9 @@ pub fn move_source_usable(inputs: &DecisionInputs, id: &str) -> bool {
     };
     effective_account(inputs, id)
         .is_some_and(|account| account.eligible_at(inputs.model.as_deref(), inputs.now))
+        && candidate
+            .account
+            .reserve_eligible_at(candidate.quota.as_ref(), inputs.now)
         && (!candidate.account.drain || accepted_in(inputs, &candidate.account.id))
 }
 

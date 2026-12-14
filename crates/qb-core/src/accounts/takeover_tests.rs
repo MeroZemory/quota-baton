@@ -3,6 +3,25 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[tokio::test]
+async fn reserve_claude_takeover_protects_first_publication_and_retirement() {
+    let f = Fixture::new();
+    let plan = f.plan().await;
+    let id = &plan.account.id;
+    assert_eq!(plan.account.provider, Provider::Claude);
+    std::fs::write(
+        f.store.home().join("config.toml"),
+        format!("[accounts.{id}]\nreserve_7d = 15\n"),
+    )
+    .unwrap();
+    let first = f.store.publish_takeover(&plan).unwrap();
+    assert_eq!((first.reserve_5h, first.reserve_7d), (0, 15));
+    assert!(!first.reserve_eligible_at(None, Utc::now()));
+    let result = install(&f.store, &f.deps, plan).unwrap();
+    let stored = f.store.load(&result.account.id).unwrap();
+    assert_eq!((stored.reserve_5h, stored.reserve_7d), (0, 15));
+}
+
+#[tokio::test]
 async fn r10_new_takeover_leaves_label_unset() {
     let f = Fixture::new();
     let plan = f.plan().await;
@@ -540,6 +559,8 @@ async fn r6_replace_recovers_terminal_auth_but_preserves_identity_policy_payment
     account.auth_failures = 3;
     account.user_state = super::super::UserState::Paused;
     account.allow_credits = true;
+    account.reserve_5h = 25;
+    account.reserve_7d = 75;
     account.label = "keep this label".into();
     account.payment_failures = 2;
     account.payment_until = Some(f.source.now + chrono::Duration::hours(4));
@@ -572,6 +593,8 @@ async fn r6_replace_recovers_terminal_auth_but_preserves_identity_policy_payment
     assert_eq!(current.label, old.label);
     assert_eq!(current.user_state, old.user_state);
     assert!(current.allow_credits);
+    assert_eq!(current.reserve_5h, 25);
+    assert_eq!(current.reserve_7d, 75);
     assert_eq!(current.auth_failures, 0);
     assert_eq!(current.payment_failures, 2);
     assert_eq!(current.payment_until, old.payment_until);
@@ -599,6 +622,8 @@ async fn r18_claude_takeover_merges_free_evidence_and_paid_recovery_with_existin
                 account.token_meta.expires_at = Some(f.source.now - chrono::Duration::hours(1));
                 account.user_state = state;
                 account.allow_credits = true;
+                account.reserve_5h = 25;
+                account.reserve_7d = 75;
                 if let Some(reason) = hold {
                     account.apply_health_signal(
                         HealthSignal::Cooling {

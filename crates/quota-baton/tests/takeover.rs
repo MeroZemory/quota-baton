@@ -376,6 +376,8 @@ fn accounts_with_last_refresh_at(
                 quota_cooling: None,
                 drain: false,
                 allow_credits: false,
+                reserve_5h: 0,
+                reserve_7d: 0,
                 quota_credit_releasable: false,
                 generation: 0,
                 token_meta: TokenMeta {

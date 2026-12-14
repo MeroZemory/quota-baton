@@ -753,15 +753,16 @@ impl UsagePoller {
             .get(&account.id)
             .and_then(|c| c.last)
             .is_none_or(|last| Instant::now().duration_since(last) >= Duration::from_secs(3600));
-        let stale = self
-            .obs
-            .quota_snapshot(&account.id)
-            .and_then(|s| {
-                s["observed_at"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            })
-            .is_none_or(|at| (Utc::now() - at.with_timezone(&Utc)).num_seconds() > 600);
+        let snapshot = self.obs.quota_snapshot(&account.id);
+        let stale = account.reserve_refresh_due(snapshot.as_ref(), Utc::now())
+            || snapshot
+                .as_ref()
+                .and_then(|s| {
+                    s["observed_at"]
+                        .as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                })
+                .is_none_or(|at| (Utc::now() - at.with_timezone(&Utc)).num_seconds() > 600);
         let candidate = account.user_state == UserState::Active
             && (account.eligible(None) || matches!(account.health, Health::Cooling { .. }));
         let subscription_end_due = account.provider == Provider::Codex
@@ -1122,6 +1123,24 @@ mod tests {
         assert_eq!(interval(300, 1, 0.5), 600.0);
         assert_eq!(interval(300, 2, 0.5), 1200.0);
         assert_eq!(interval(300, u32::MAX, 1.0), 3600.0);
+    }
+
+    #[tokio::test]
+    async fn reserve_scheduler_checks_each_enabled_window_even_after_partial_headers() {
+        let f = Fixture::new(1).await;
+        let poller = &f.relay.quota;
+        let mut a = f.account(0);
+        let now = Utc::now();
+        poller.obs.observe_poll(&a.id, json!({"source":"poll","observed_at":now,"windows":[
+            {"name":"5h","used_pct":99,"observed_at":now,"reset_at":now + chrono::Duration::hours(1)},
+            {"name":"7d","used_pct":50,"observed_at":now - chrono::Duration::minutes(11),"reset_at":now + chrono::Duration::days(1)}
+        ]}), true).unwrap();
+        a.reserve_5h = 20;
+        assert!(!poller.scheduled(&a));
+        a.reserve_7d = 10;
+        assert!(poller.scheduled(&a));
+        a.user_state = UserState::Disabled;
+        assert!(!poller.scheduled(&a));
     }
 
     #[tokio::test]

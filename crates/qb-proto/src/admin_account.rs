@@ -66,6 +66,12 @@ pub struct AdminAccount {
     pub token_expires_at: Option<String>,
     pub drain: bool,
     pub allow_credits: bool,
+    #[serde(default)]
+    pub reserve_5h: u8,
+    #[serde(default)]
+    pub reserve_7d: u8,
+    #[serde(default)]
+    pub reserve_blocked: bool,
     pub refresh_attention: bool,
     pub active_sessions: u64,
     pub spread_threshold: u64,
@@ -464,6 +470,7 @@ mod tests {
             "windows":[{"name":"7d","used_pct":37.5,"reset_at":null,"observed_at":null,"status":null}],
             "credits":{"has_credits":null,"unlimited":false,"balance":12.5},
             "last_used_at":null,"bound_sessions":4,"token_expires_at":null,"drain":false,
+            "reserve_5h":0,"reserve_7d":0,"reserve_blocked":false,
             "allow_credits":true,"refresh_attention":true,"active_sessions":2,"spread_threshold":3
         })
     }
@@ -599,6 +606,27 @@ mod tests {
     }
 
     #[test]
+    fn reserve_fields_default_for_older_cores_and_remain_numeric() {
+        let mut value = wire();
+        for key in ["reserve_5h", "reserve_7d", "reserve_blocked"] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: AdminAccount = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            (legacy.reserve_5h, legacy.reserve_7d, legacy.reserve_blocked),
+            (0, 0, false)
+        );
+        value["reserve_5h"] = json!(25);
+        value["reserve_7d"] = json!(100);
+        value["reserve_blocked"] = json!(true);
+        let account: AdminAccount = serde_json::from_value(value).unwrap();
+        let output = serde_json::to_value(account).unwrap();
+        assert_eq!(output["reserve_5h"], 25);
+        assert_eq!(output["reserve_7d"], 100);
+        assert_eq!(output["reserve_blocked"], true);
+    }
+
+    #[test]
     fn complete_account_roundtrip_keeps_previously_dropped_source_and_runtime_keys() {
         let original = wire();
         let account: AdminAccount = serde_json::from_value(original.clone()).unwrap();
@@ -653,10 +681,15 @@ mod tests {
     }
 
     #[test]
-    fn all_32_account_keys_are_required_even_when_nullable() {
+    fn legacy_account_keys_are_required_even_when_nullable() {
         let original = wire();
-        assert_eq!(original.as_object().unwrap().len(), 32);
-        for key in original.as_object().unwrap().keys() {
+        assert_eq!(original.as_object().unwrap().len(), 35);
+        for key in original.as_object().unwrap().keys().filter(|key| {
+            !matches!(
+                key.as_str(),
+                "reserve_5h" | "reserve_7d" | "reserve_blocked"
+            )
+        }) {
             let mut missing = original.clone();
             missing.as_object_mut().unwrap().remove(key);
             assert!(

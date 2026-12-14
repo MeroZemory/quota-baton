@@ -1608,7 +1608,18 @@ impl Observability {
                             let reset_changed = !updated["reset_at"].is_null()
                                 && !window["reset_at"].is_null()
                                 && reset_moved(&updated["reset_at"], &window["reset_at"]);
+                            // A reset-only response cannot move a numeric reading
+                            // from the previous allowance into the next one.
+                            let new_period = !updated["reset_at"].is_null()
+                                && (reset_changed
+                                    || window["reset_at"]
+                                        .as_str()
+                                        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+                                        .is_some_and(|old| old <= now));
                             for key in ["used_pct", "reset_at", "observed_at", "status"] {
+                                if new_period && matches!(key, "used_pct" | "observed_at") {
+                                    continue;
+                                }
                                 let reset_status = key == "status"
                                     && ((retire_claude
                                         && matches!(
@@ -2820,6 +2831,42 @@ mod tests {
     }
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn reserve_reset_only_update_requires_a_new_usage_reading() {
+        let dir = directory();
+        let obs = Observability::new(dir.path(), None).unwrap();
+        let now = Utc::now();
+        let mut account = crate::accounts::health::tests::fixture();
+        account.reserve_5h = 20;
+        let id = &account.id;
+        let start = now - Duration::minutes(3);
+        obs.observe_poll(
+            id,
+            json!({"windows":[{"name":"5h","used_pct":30.,
+            "observed_at":start,"reset_at":now - Duration::minutes(1)}],
+            "source":"poll","observed_at":start,"signals":{}}),
+            true,
+        )
+        .unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+        h.insert(
+            "x-codex-primary-reset-after-seconds",
+            "17999".parse().unwrap(),
+        );
+        let pending = obs
+            .observe_headers_snapshot(id, Provider::Codex, &h)
+            .unwrap();
+        assert!(pending["windows"][0]["used_pct"].is_null());
+        assert!(!account.reserve_eligible_at(Some(&pending), Utc::now()));
+        assert!(account.reserve_refresh_due(Some(&pending), Utc::now()));
+        h.insert("x-codex-primary-used-percent", "1".parse().unwrap());
+        let fresh = obs
+            .observe_headers_snapshot(id, Provider::Codex, &h)
+            .unwrap();
+        assert!(account.reserve_eligible_at(Some(&fresh), Utc::now()));
+    }
 
     #[test]
     fn r13_forecast_observation_uses_fresh_values_and_stays_cold_after_restore() {

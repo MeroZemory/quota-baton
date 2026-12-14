@@ -498,6 +498,7 @@ pub(super) fn observe_choice(
                     provider_matches: c.account.provider == provider,
                     eligible: effective_account(c, d, &table.config, model, now)
                         .eligible_at(model, now)
+                        && c.account.reserve_eligible_at(c.quota.as_ref(), now)
                         && (!c.account.drain || BindingTable::accepted_in(d, key, &c.account.id))
                         && bound.is_none_or(|source| {
                             source == c.account.id

@@ -218,6 +218,9 @@ mod tests {
             token_expires_at: None,
             drain: false,
             allow_credits: false,
+            reserve_5h: 0,
+            reserve_7d: 0,
+            reserve_blocked: false,
             refresh_attention: false,
             active_sessions: 0,
             spread_threshold: 0,
@@ -256,6 +259,9 @@ mod tests {
             "token_expires_at",
             "drain",
             "allow_credits",
+            "reserve_5h",
+            "reserve_7d",
+            "reserve_blocked",
             "refresh_attention",
             "active_sessions",
             "spread_threshold",
@@ -284,8 +290,8 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(keys, expected[..30]);
-        for key in &expected[..30] {
+        assert_eq!(keys, expected[..expected.len() - 2]);
+        for key in &expected[..expected.len() - 2] {
             assert_eq!(base[*key], complete[*key], "wrapper changed {key}");
         }
         // Required nullable keys stay present, not omitted/defaulted away.

@@ -458,9 +458,19 @@ async fn current_account(
     let store = state.store.clone();
     crate::boxes::spawn_blocking(move || {
         let _gate = store.transaction().map_err(|_| ())?;
-        current_account_unlocked(&store, &state.images, &id, bound.as_deref(), &|id| {
-            state.accounts.outside_protected(id)
-        })
+        current_account_unlocked(
+            &store,
+            &state.images,
+            &id,
+            bound.as_deref(),
+            &|id| state.accounts.outside_protected(id),
+            &|account| {
+                account.reserve_eligible_at(
+                    state.observability.quota_snapshot(&account.id).as_ref(),
+                    chrono::Utc::now(),
+                )
+            },
+        )
     })
     .await
     .map_err(|_| ())?
@@ -473,14 +483,22 @@ fn current_account_unlocked(
     id: &str,
     bound: Option<&str>,
     outside_protected: &impl Fn(&str) -> bool,
+    reserve_eligible: &impl Fn(&Account) -> bool,
 ) -> Result<Option<(Account, crate::accounts::Tokens, bool)>, ()> {
     let account = store.read_account_unlocked(id).map_err(|_| ())?;
-    if !eligible(&account) {
+    if !eligible(&account) || !reserve_eligible(&account) {
         return Ok(None);
     }
     let mut outside_last_resort = false;
     if outside_protected(id) && bound != Some(id) {
-        if bound.is_some() || current_unmarked_account_unlocked(store, images, outside_protected)? {
+        if bound.is_some()
+            || current_unmarked_account_unlocked(
+                store,
+                images,
+                outside_protected,
+                reserve_eligible,
+            )?
+        {
             return Ok(None);
         }
         outside_last_resort = true;
@@ -497,6 +515,7 @@ fn current_unmarked_account_unlocked(
     store: &AccountStore,
     images: &Mutex<ImageState>,
     outside_protected: &impl Fn(&str) -> bool,
+    reserve_eligible: &impl Fn(&Account) -> bool,
 ) -> Result<bool, ()> {
     for snapshot in AccountStore::list_metadata(store.home()).map_err(|_| ())? {
         if outside_protected(&snapshot.id) {
@@ -505,7 +524,7 @@ fn current_unmarked_account_unlocked(
         let Ok(account) = store.read_account_unlocked(&snapshot.id) else {
             continue;
         };
-        if !eligible(&account) {
+        if !eligible(&account) || !reserve_eligible(&account) {
             continue;
         }
         let Ok(tokens) = store.tokens_unlocked(&account) else {
@@ -675,6 +694,7 @@ pub(super) async fn relay(state: Arc<RelayState>, request: Request) -> Response 
     completion.record.retained_copy = retained.is_some();
     let mut body = upload.body;
     let store = state.store.clone();
+    let obs = state.observability.clone();
     let snapshots = crate::boxes::spawn_blocking(move || {
         let metadata = AccountStore::list_metadata(store.home()).map_err(|_| ())?;
         let _gate = store.transaction().map_err(|_| ())?;
@@ -685,7 +705,12 @@ pub(super) async fn relay(state: Arc<RelayState>, request: Request) -> Response 
                 .into_iter()
                 .filter_map(|a| {
                     let a = store.read_account_unlocked(&a.id).ok()?;
-                    if !eligible(&a) {
+                    if !eligible(&a)
+                        || !a.reserve_eligible_at(
+                            obs.quota_snapshot(&a.id).as_ref(),
+                            chrono::Utc::now(),
+                        )
+                    {
                         return None;
                     }
                     let tokens = store.tokens_unlocked(&a).ok()?;
@@ -1167,6 +1192,7 @@ mod tests {
                 &self.ids[selected],
                 bound,
                 &|id| protected.contains(&id),
+                &|_| true,
             )
             .unwrap()
         }

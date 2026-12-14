@@ -655,6 +655,10 @@ pub struct AccountPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drain: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve_5h: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve_7d: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_credits: Option<bool>,
 }
 

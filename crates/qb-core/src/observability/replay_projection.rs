@@ -63,6 +63,11 @@ pub fn account(
     rank: Option<u32>,
     credential_available: Option<bool>,
 ) -> Option<AccountFacts> {
+    // This replay schema cannot represent per-window reserves. Decline a
+    // projection that would silently replay a protected account as unrestricted.
+    if a.reserve_5h != 0 || a.reserve_7d != 0 {
+        return None;
+    }
     let (health, reason, scope, until, since) = match &a.health {
         Health::Ready => (HealthKind::Ready, None, Scope::Account, None, None),
         Health::PlanWithoutClaudeCode => (
@@ -196,6 +201,14 @@ mod tests {
         assert_eq!(f["refresh_uncertain"], true);
         runtime.shutdown();
     }
+    #[test]
+    fn reserve_legacy_projection_does_not_report_unrestricted_access() {
+        let (_dir, runtime, mut stored) = fixture();
+        stored.reserve_7d = 10;
+        assert!(account(&runtime, &stored, Some(0), Some(true)).is_none());
+        runtime.shutdown();
+    }
+
     #[test]
     fn r142_account_projection_preserves_fixed_cooling_facts_and_knownness() {
         let (_dir, runtime, mut stored) = fixture();

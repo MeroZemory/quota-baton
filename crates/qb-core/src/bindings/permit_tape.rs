@@ -102,6 +102,10 @@ pub struct AccountFacts {
     pub quota_credit_releasable: bool,
     pub drain: bool,
     pub allow_credits: bool,
+    #[serde(default)]
+    pub reserve_5h: u8,
+    #[serde(default)]
+    pub reserve_7d: u8,
 }
 
 macro_rules! vocabulary {
@@ -208,7 +212,7 @@ vocabulary!(ReloginReason, ReloginReason, {
     AuthAfterRefresh => "auth_after_refresh", RefreshReused => "refresh_token_reused",
     RefreshExpired => "refresh_token_expired", RefreshInvalidated => "refresh_token_invalidated",
     TokenEndpoint401 => "token_endpoint_401", RefreshRevoked => "refresh_token_revoked",
-    ResetGrantAuthRefused => "reset_grant_auth_refused"
+    ResetGrantAuthRefused => "reset_grant_auth_refused", TakeoverUnverified => "takeover_unverified"
 });
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -424,9 +428,14 @@ impl AccountFacts {
             quota_credit_releasable: a.quota_credit_releasable,
             drain: a.drain,
             allow_credits: a.allow_credits,
+            reserve_5h: a.reserve_5h,
+            reserve_7d: a.reserve_7d,
         })
     }
     fn account(&self) -> Result<Account, WireRefusal> {
+        if self.reserve_5h > 100 || self.reserve_7d > 100 {
+            return Err(WireRefusal::Bounds);
+        }
         // These fields are unread by eligible_at, semantic_evidence and the
         // UsageSnapshot transition. They are explicitly synthetic, never facts.
         let identity = match self.provider {
@@ -466,6 +475,8 @@ impl AccountFacts {
             quota_credit_releasable: self.quota_credit_releasable,
             drain: self.drain,
             allow_credits: self.allow_credits,
+            reserve_5h: self.reserve_5h,
+            reserve_7d: self.reserve_7d,
             generation: self.generation,
             token_meta: TokenMeta::default(),
         })

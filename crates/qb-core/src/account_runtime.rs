@@ -861,6 +861,48 @@ mod selection_admission_tests {
         assert!(!f.eligible(true));
     }
 
+    #[tokio::test]
+    async fn reserve_dispatch_and_websocket_eligibility_recover_after_poll() {
+        let f = Fixture::new();
+        f.runtime
+            .store
+            .update_metadata(&f.account.id, |a| {
+                a.reserve_5h = 20;
+                a.allow_credits = true;
+            })
+            .unwrap();
+        assert!(!f.eligible(false));
+        assert!(!f.eligible(true));
+        assert!(!f.runtime.eligible(&f.account.id, None).await);
+        let now = Utc::now();
+        let snapshot = |used, at| {
+            json!({"observed_at":at,"source":"poll","windows":[
+                {"name":"5h","used_pct":used,"observed_at":at,"reset_at":now+Duration::hours(1)}
+            ]})
+        };
+        f.runtime
+            .obs
+            .observe_poll(
+                &f.account.id,
+                snapshot(80, now - Duration::seconds(1)),
+                true,
+            )
+            .unwrap();
+        assert!(!f.eligible(true));
+        assert!(!f.runtime.eligible(&f.account.id, None).await);
+        f.runtime
+            .obs
+            .observe_poll(&f.account.id, snapshot(79, now), true)
+            .unwrap();
+        assert!(f.eligible(false));
+        assert!(f.eligible(true));
+        assert!(f.runtime.eligible(&f.account.id, None).await);
+        assert_eq!(
+            f.runtime.store.load(&f.account.id).unwrap().health,
+            Health::Ready
+        );
+    }
+
     #[test]
     fn r11_selection_admission_uses_actual_quota_and_preserves_c7_hold() {
         let f = Fixture::new();
@@ -2115,9 +2157,15 @@ impl AccountRuntime {
         let store = self.store.clone();
         let id = id.to_owned();
         let model = model.map(str::to_owned);
+        let obs = self.obs.clone();
         crate::boxes::spawn_blocking(move || {
             store.takeover_fenced(&id).is_ok_and(|fenced| !fenced)
-                && store.load(&id).is_ok_and(|a| a.eligible(model.as_deref()))
+                && store.load(&id).is_ok_and(|a| {
+                    let now = Utc::now();
+                    a.eligible_at(model.as_deref(), now)
+                        && ((a.reserve_5h == 0 && a.reserve_7d == 0)
+                            || a.reserve_eligible_at(obs.quota_snapshot(&id).as_ref(), now))
+                })
         })
         .await
         .unwrap_or(false)
@@ -2131,6 +2179,24 @@ impl AccountRuntime {
         drain: Option<bool>,
         allow_credits: Option<bool>,
     ) -> Result<Account, ()> {
+        self.change_with_reserves(id, user_state, label, drain, allow_credits, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // Mirrors the independent optional fields of the account PATCH.
+    pub async fn change_with_reserves(
+        &self,
+        id: &str,
+        user_state: Option<UserState>,
+        label: Option<String>,
+        drain: Option<bool>,
+        allow_credits: Option<bool>,
+        reserve_5h: Option<u8>,
+        reserve_7d: Option<u8>,
+    ) -> Result<Account, ()> {
+        if reserve_5h.is_some_and(|v| v > 100) || reserve_7d.is_some_and(|v| v > 100) {
+            return Err(());
+        }
         if label
             .as_ref()
             .is_some_and(|l| l.len() > 256 || l.chars().any(char::is_control))
@@ -2143,7 +2209,7 @@ impl AccountRuntime {
         let notices = self.quota_notices.clone();
         let account = crate::boxes::spawn_blocking(move || {
             store
-                .update_settings(&id, drain, allow_credits, |a| {
+                .update_reserve_settings(&id, drain, allow_credits, reserve_5h, reserve_7d, |a| {
                     if let Some(state) = user_state {
                         a.user_state = state;
                     }
@@ -2152,6 +2218,12 @@ impl AccountRuntime {
                     }
                     if let Some(drain) = drain {
                         a.drain = drain;
+                    }
+                    if let Some(reserve) = reserve_5h {
+                        a.reserve_5h = reserve;
+                    }
+                    if let Some(reserve) = reserve_7d {
+                        a.reserve_7d = reserve;
                     }
                     if let Some(allow) = allow_credits {
                         a.allow_credits = allow;
@@ -2302,12 +2374,16 @@ impl AccountRuntime {
             for account in store.list().map_err(|_| ())? {
                 if let Some(settings) = settings.get(&account.id)
                     && (account.drain != settings.drain
-                        || account.allow_credits != settings.allow_credits)
+                        || account.allow_credits != settings.allow_credits
+                        || account.reserve_5h != settings.reserve_5h
+                        || account.reserve_7d != settings.reserve_7d)
                 {
                     store
                         .update_metadata(&account.id, |a| {
                             a.drain = settings.drain;
                             a.allow_credits = settings.allow_credits;
+                            a.reserve_5h = settings.reserve_5h;
+                            a.reserve_7d = settings.reserve_7d;
                         })
                         .map_err(|_| ())?;
                 }
@@ -2343,12 +2419,17 @@ impl AccountRuntime {
         .await
         .map_err(|_| ())??;
         let now = Utc::now();
+        let reserve_eligible = |a: &Account| {
+            (a.reserve_5h == 0 && a.reserve_7d == 0)
+                || a.reserve_eligible_at(self.obs.quota_snapshot(&a.id).as_ref(), now)
+        };
         let eligible: Vec<_> = accounts
             .iter()
             .filter(|a| {
                 credential_ids.contains(&a.id)
                     && !a.drain
                     && a.eligible_at(None, now)
+                    && reserve_eligible(a)
                     && !self.probing(&a.id)
                     && !self.blocked_in_memory(&a.id)
                     && !a.auth_probe_pending
@@ -2365,6 +2446,7 @@ impl AccountRuntime {
             credential_ids.contains(&a.id)
                 && !a.drain
                 && a.eligible_at(model, now)
+                && reserve_eligible(a)
                 && self.model_quota_status(a, model, now).is_none()
                 && !self.probing(&a.id)
                 && !self.blocked_in_memory(&a.id)
@@ -2526,6 +2608,7 @@ impl AccountRuntime {
                     placement_capacity_tokens: self.obs.placement_capacity_tokens(a, &quota, now),
                     outside_used: self.outside_used(&a.id),
                     pool_eligible: a.user_state == UserState::Active
+                        && reserve_eligible(a)
                         && !pending
                         && !takeover_fenced.contains(&a.id)
                         && matches!(health, AdminHealth::Ready {}),
@@ -2588,6 +2671,9 @@ impl AccountRuntime {
                     token_expires_at: a.token_meta.expires_at.map(admin_view::time),
                     drain: a.drain,
                     allow_credits: a.allow_credits,
+                    reserve_5h: a.reserve_5h,
+                    reserve_7d: a.reserve_7d,
+                    reserve_blocked: !reserve_eligible(a),
                     refresh_attention: takeover_fenced.contains(&a.id)
                         || self
                             .refresh_attention

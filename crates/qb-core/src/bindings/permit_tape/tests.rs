@@ -25,6 +25,8 @@ fn account(id: &str) -> Account {
         quota_credit_releasable: false,
         drain: false,
         allow_credits: false,
+        reserve_5h: 0,
+        reserve_7d: 0,
     }
     .account()
     .unwrap();
@@ -47,6 +49,27 @@ fn account(id: &str) -> Account {
     a.token_meta.expires_at = Some(now() + Duration::hours(9));
     a.generation = 987654321;
     a
+}
+
+#[test]
+fn reserve_tape_round_trip_preserves_limits_and_rejects_impossible_percentages() {
+    let mut a = account("source");
+    a.reserve_5h = 20;
+    a.reserve_7d = 10;
+    let mut captured = AccountFacts::capture(&a, "source".into()).unwrap();
+    let restored = captured.account().unwrap();
+    assert_eq!((restored.reserve_5h, restored.reserve_7d), (20, 10));
+    captured.reserve_7d = 101;
+    assert!(matches!(captured.account(), Err(WireRefusal::Bounds)));
+    let mut legacy = serde_json::to_value(captured).unwrap();
+    for key in ["reserve_5h", "reserve_7d"] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    let restored = serde_json::from_value::<AccountFacts>(legacy)
+        .unwrap()
+        .account()
+        .unwrap();
+    assert_eq!((restored.reserve_5h, restored.reserve_7d), (0, 0));
 }
 
 fn inputs() -> DecisionInputs {

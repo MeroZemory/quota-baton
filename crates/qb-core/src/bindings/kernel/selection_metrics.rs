@@ -241,7 +241,8 @@ pub(super) fn rebalance_target_waiting_for(
     let target = active_sessions(inputs, id)? + reserved(inputs, id, except)?;
     let source_count = active_sessions(inputs, source)?;
     let facts = super::candidate_facts(inputs, c, None);
-    let eligible = super::effective_account(&facts, id)?.eligible_at(None, inputs.now);
+    let eligible = super::effective_account(&facts, id)?.eligible_at(None, inputs.now)
+        && c.account.reserve_eligible_at(c.quota.as_ref(), inputs.now);
     Some(waiting(
         raw,
         c,

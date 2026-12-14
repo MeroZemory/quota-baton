@@ -546,6 +546,12 @@ For a completed move with an unknown reread cost, the local ledger records one b
 
 [D37](decisions.md#d37) describes a planned preference and additional protections. It adds no move reason to the current C7 rules.
 
+### C7.5 Per-account quota reserves
+
+The operator can leave part of an account's subscription available for other work. Each account has independent integer percentages `reserve_5h` and `reserve_7d` in the account settings. Omitted or zero disables that window. Valid values are 0 through 100 inclusive. A partial account PATCH preserves omitted settings. A rejected edit changes neither window.
+
+Before dispatching a new request, require remaining quota strictly above every enabled reserve. This applies to a continuing session, a retry and the last available account. A reserve does not change account health or grant permission to use credits. Treat missing, invalid, expired or stale window evidence as insufficient to use a protected window. Require a future reset and a per-window observation no older than 900 seconds. Schedule a refresh when any protected window is missing, expired or older than 600 seconds, subject to the configured polling minimum and failure backoff. An operator choosing a longer poll minimum can therefore see a pause between readings. Leave routing unchanged when both reserves are off. Never interrupt an already dispatched request to enforce a reserve. Provider reporting delays, concurrent work and usage outside quota-baton can reduce the actual remainder below the configured threshold.
+
 ## C8. Session keys and the allowed body peek
 
 ### Claude

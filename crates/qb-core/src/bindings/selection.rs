@@ -263,6 +263,7 @@ impl BindingTable {
                     && c.account.provider == provider
                     && !c.account.drain
                     && effective_account(c, d, &self.config, model, now).eligible_at(model, now)
+                    && c.account.reserve_eligible_at(c.quota.as_ref(), now)
                     && !outside_unknown
                     && !d.outside_used.contains(&c.account.id)
                     && entitled_targets.is_none_or(|ids| ids.contains(&c.account.id))
@@ -594,6 +595,7 @@ impl BindingTable {
             .map(|c| {
                 let eligible = effective_account(c, d, &self.config, model, now)
                     .eligible_at(model, now)
+                    && c.account.reserve_eligible_at(c.quota.as_ref(), now)
                     && (!c.account.drain || Self::accepted_in(d, key, &c.account.id));
                 (c, eligible)
             })

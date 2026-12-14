@@ -146,6 +146,8 @@ impl AccountStore {
         id: &str,
         drain: Option<bool>,
         allow_credits: Option<bool>,
+        reserve_5h: Option<u8>,
+        reserve_7d: Option<u8>,
     ) -> Result<(), StoreError> {
         self.path(id)?;
         let path = self.home().join("config.toml");
@@ -172,6 +174,18 @@ impl AccountStore {
                     .map(|v| v.decor().clone())
                     .unwrap_or_default();
                 let mut replacement = toml_edit::Value::from(flag);
+                *replacement.decor_mut() = decor;
+                settings.insert(key, toml_edit::Item::Value(replacement));
+            }
+        }
+        for (key, reserve) in [("reserve_5h", reserve_5h), ("reserve_7d", reserve_7d)] {
+            if let Some(reserve) = reserve {
+                let decor = settings
+                    .get(key)
+                    .and_then(toml_edit::Item::as_value)
+                    .map(|v| v.decor().clone())
+                    .unwrap_or_default();
+                let mut replacement = toml_edit::Value::from(i64::from(reserve));
                 *replacement.decor_mut() = decor;
                 settings.insert(key, toml_edit::Item::Value(replacement));
             }
@@ -422,11 +436,47 @@ impl AccountStore {
         allow_credits: Option<bool>,
         update: impl FnOnce(&mut Account),
     ) -> Result<Account, StoreError> {
+        self.update_reserve_settings(id, drain, allow_credits, None, None, update)
+    }
+
+    pub fn update_reserve_settings(
+        &self,
+        id: &str,
+        drain: Option<bool>,
+        allow_credits: Option<bool>,
+        reserve_5h: Option<u8>,
+        reserve_7d: Option<u8>,
+        update: impl FnOnce(&mut Account),
+    ) -> Result<Account, StoreError> {
+        if reserve_5h.is_some_and(|v| v > 100) || reserve_7d.is_some_and(|v| v > 100) {
+            return Err(StoreError::InvalidData);
+        }
         let _guard = self.transaction()?;
         self.before_mutation(BeforeAccountMutation::Settings { id });
         self.read(id)?;
-        if drain.is_some() || allow_credits.is_some() {
-            self.write_settings_unlocked(id, drain, allow_credits)?;
+        if self.writes_stopped() {
+            return Err(StoreError::LeaseUnavailable);
+        }
+        if drain.is_some()
+            || allow_credits.is_some()
+            || reserve_5h.is_some()
+            || reserve_7d.is_some()
+        {
+            // Startup applies config over metadata. A refused metadata edit must
+            // therefore restore the exact previous config, including comments.
+            let previous = crate::platform::read_config(self.home()).map_err(|_| StoreError::Io)?;
+            self.write_settings_unlocked(id, drain, allow_credits, reserve_5h, reserve_7d)?;
+            return match self.update_metadata_unlocked(id, update) {
+                Ok(account) => Ok(account),
+                Err(error) => {
+                    let path = self.home().join("config.toml");
+                    match previous {
+                        Some(text) => self.atomic_write(&path, text.as_bytes())?,
+                        None => fs::remove_file(path).map_err(|_| StoreError::Io)?,
+                    }
+                    Err(error)
+                }
+            };
         }
         self.update_metadata_unlocked(id, update)
     }
@@ -781,6 +831,14 @@ impl AccountStore {
             previous_receipt.cloned()
         };
         let mut updated = account.clone();
+        if old.is_none() {
+            let config =
+                crate::config::Config::load(self.home()).map_err(|_| StoreError::InvalidData)?;
+            if let Some(settings) = config.accounts.get(&account.id) {
+                updated.reserve_5h = settings.reserve_5h;
+                updated.reserve_7d = settings.reserve_7d;
+            }
+        }
         let adopting = old.as_ref().is_some_and(|old| {
             matches!(
                 &old.account.source,
@@ -1004,7 +1062,9 @@ impl AccountStore {
     }
 
     fn validate(account: &Account) -> Result<(), StoreError> {
-        if account.schema != 1
+        if account.reserve_5h > 100
+            || account.reserve_7d > 100
+            || account.schema != 1
             || account.id != account.identity.id()
             || account.provider != account.identity.provider()
             || account
@@ -2255,25 +2315,176 @@ mod tests {
     }
 
     #[test]
-    fn n5a_settings_config_success_does_not_hide_metadata_failure() {
+    fn new_account_without_config_keeps_reserves_disabled() {
+        let (_root, store, _) = n5a_hook_store();
+        assert!(!store.home().join("config.toml").exists());
+        let account = super::super::health::tests::fixture();
+        let tokens = Tokens {
+            access_token: "synthetic".into(),
+            refresh_token: "synthetic-refresh".into(),
+            id_token: None,
+        };
+        let saved = store.save(&account, &tokens, None).unwrap();
+        assert_eq!((saved.reserve_5h, saved.reserve_7d), (0, 0));
+    }
+
+    #[test]
+    fn new_account_applies_configured_reserves_and_replacement_keeps_them() {
+        let (_root, store, _) = n5a_hook_store();
+        let account = super::super::health::tests::fixture();
+        fs::write(
+            store.home().join("config.toml"),
+            format!("[accounts.{}]\nreserve_5h=25\nreserve_7d=75\n", account.id),
+        )
+        .unwrap();
+        let tokens = Tokens {
+            access_token: "synthetic".into(),
+            refresh_token: "synthetic-refresh".into(),
+            id_token: None,
+        };
+        let saved = store.save(&account, &tokens, None).unwrap();
+        assert_eq!((saved.reserve_5h, saved.reserve_7d), (25, 75));
+        let replaced = store.save(&saved, &tokens, Some(saved.generation)).unwrap();
+        assert_eq!((replaced.reserve_5h, replaced.reserve_7d), (25, 75));
+    }
+
+    #[test]
+    fn reserve_settings_persist_patch_independently_and_reject_invalid_values() {
+        let (_root, store, _) = n5a_hook_store();
+        let mut account = super::super::health::tests::fixture();
+        let legacy = serde_json::to_value(&account).unwrap();
+        let mut legacy = legacy.as_object().unwrap().clone();
+        legacy.remove("reserve_5h");
+        legacy.remove("reserve_7d");
+        let decoded: Account = serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+        assert_eq!((decoded.reserve_5h, decoded.reserve_7d), (0, 0));
+        account.reserve_7d = 10;
+        n5a_seed_metadata(&store, &account);
+        let updated = store
+            .update_reserve_settings(&account.id, None, None, Some(25), None, |a| {
+                a.reserve_5h = 25
+            })
+            .unwrap();
+        assert_eq!((updated.reserve_5h, updated.reserve_7d), (25, 10));
+        let config = crate::config::Config::load(store.home()).unwrap();
+        assert_eq!(config.accounts[&account.id].reserve_5h, 25);
+        let before = fs::read(store.home().join("config.toml")).unwrap();
+        assert!(matches!(
+            store.update_reserve_settings(&account.id, None, None, None, Some(101), |_| panic!(
+                "invalid update"
+            )),
+            Err(StoreError::InvalidData)
+        ));
+        assert_eq!(fs::read(store.home().join("config.toml")).unwrap(), before);
+        let updated = store
+            .update_reserve_settings(&account.id, None, None, Some(0), Some(100), |a| {
+                a.reserve_5h = 0;
+                a.reserve_7d = 100;
+            })
+            .unwrap();
+        assert_eq!((updated.reserve_5h, updated.reserve_7d), (0, 100));
+        assert_eq!(store.load(&account.id).unwrap(), updated);
+    }
+
+    #[test]
+    fn n5a_settings_metadata_failure_restores_absent_config() {
         let (_root, store, events) = n5a_hook_store();
         let account = super::super::health::tests::fixture();
         n5a_seed_metadata(&store, &account);
         let result = store.update_settings(&account.id, None, Some(true), |a| a.schema = 0);
         assert!(matches!(result, Err(StoreError::InvalidData)));
-        let config: toml_edit::DocumentMut = fs::read_to_string(store.home().join("config.toml"))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(
-            config["accounts"][&account.id]["allow_credits"].as_bool(),
-            Some(true)
-        );
+        assert!(!store.home().join("config.toml").exists());
         assert_eq!(store.read(&account.id).unwrap().account, account);
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 2);
         assert!(events[0].starts_with("Settings"));
         assert!(events[1].starts_with("Metadata"));
+    }
+
+    #[test]
+    fn reserve_settings_metadata_failure_restores_config_before_restart() {
+        let (root, store, _) = n5a_hook_store();
+        let account = super::super::health::tests::fixture();
+        n5a_seed_metadata(&store, &account);
+        let original = format!(
+            "# keep this comment\n[accounts.{}]\nreserve_5h = 0 # five hours\nreserve_7d = 0\n",
+            account.id
+        );
+        fs::write(store.home().join("config.toml"), &original).unwrap();
+        let result =
+            store.update_reserve_settings(&account.id, None, None, Some(25), Some(75), |a| {
+                a.reserve_5h = 25;
+                a.reserve_7d = 75;
+                a.schema = 0;
+            });
+        assert!(matches!(result, Err(StoreError::InvalidData)));
+        assert_eq!(
+            fs::read_to_string(store.home().join("config.toml")).unwrap(),
+            original
+        );
+        drop(store);
+        let restarted = AccountStore::acquire(root.path()).unwrap();
+        let settings = crate::config::Config::load(root.path()).unwrap();
+        let settings = &settings.accounts[&account.id];
+        let loaded = restarted
+            .update_metadata(&account.id, |a| {
+                a.reserve_5h = settings.reserve_5h;
+                a.reserve_7d = settings.reserve_7d;
+            })
+            .unwrap();
+        assert_eq!(loaded, account);
+    }
+
+    #[test]
+    fn reserve_settings_metadata_io_failure_restores_config() {
+        let (_root, store, _) = n5a_hook_store();
+        let account = super::super::health::tests::fixture();
+        n5a_seed_metadata(&store, &account);
+        let original = format!("[accounts.{}]\nreserve_5h = 0 # keep\n", account.id);
+        fs::write(store.home().join("config.toml"), &original).unwrap();
+        let path = store.path(&account.id).unwrap();
+        let backup = path.with_extension("backup");
+        let result = store.update_reserve_settings(&account.id, None, None, Some(25), None, |a| {
+            a.reserve_5h = 25;
+            // Force the metadata writer's read to fail after config commits.
+            fs::rename(&path, &backup).unwrap();
+            fs::create_dir(&path).unwrap();
+        });
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+        assert!(matches!(result, Err(StoreError::Io)));
+        assert_eq!(
+            fs::read_to_string(store.home().join("config.toml")).unwrap(),
+            original
+        );
+        assert_eq!(store.read(&account.id).unwrap().account, account);
+    }
+
+    #[test]
+    fn reserve_settings_stopped_writes_leave_config_unchanged() {
+        for existing_config in [false, true] {
+            let (_root, store, _) = n5a_hook_store();
+            let account = super::super::health::tests::fixture();
+            n5a_seed_metadata(&store, &account);
+            let path = store.home().join("config.toml");
+            let original = format!("[accounts.{}]\nreserve_5h = 0 # keep\n", account.id);
+            if existing_config {
+                fs::write(&path, &original).unwrap();
+            }
+            store.stop_writes();
+            assert!(matches!(
+                store.update_reserve_settings(&account.id, None, None, Some(25), None, |_| {
+                    panic!("stopped writes must not run the update")
+                }),
+                Err(StoreError::LeaseUnavailable)
+            ));
+            if existing_config {
+                assert_eq!(fs::read_to_string(path).unwrap(), original);
+            } else {
+                assert!(!path.exists());
+            }
+            assert_eq!(store.read(&account.id).unwrap().account, account);
+        }
     }
 
     #[test]

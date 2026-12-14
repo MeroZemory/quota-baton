@@ -140,6 +140,8 @@ pub(crate) fn read(path: &Path, dir: &Path) -> Result<Candidate, ReadError> {
         quota_cooling: None,
         drain: false,
         allow_credits: false,
+        reserve_5h: 0,
+        reserve_7d: 0,
         quota_credit_releasable: false,
         generation: 0,
         token_meta: TokenMeta {
@@ -353,6 +355,8 @@ fn execute(
             account.quota_credit_releasable = old.quota_credit_releasable;
             account.drain = old.drain;
             account.allow_credits = old.allow_credits;
+            account.reserve_5h = old.reserve_5h;
+            account.reserve_7d = old.reserve_7d;
             if account.token_meta.newer_than(&old.token_meta) {
                 account.apply_health_signal(super::HealthSignal::NewerLinkedToken, Utc::now());
             }

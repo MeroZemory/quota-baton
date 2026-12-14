@@ -289,6 +289,22 @@ async fn actual_account_actions_same_body_reaches_real_client() {
         // Auth rejection happens outside route-layer middleware.
         assert!(h.captured.lock().unwrap().is_empty());
         drop(denied);
+        for (five, week) in [(20, 10), (0, 10), (0, 0)] {
+            let raw = client.patch_account_raw(&h.id, AccountPatch {
+                reserve_5h: Some(five),
+                reserve_7d: Some(week),
+                ..Default::default()
+            }).await.unwrap();
+            h.same_body("", &raw);
+            let saved = h.store.load(&h.id).unwrap();
+            assert_eq!((saved.reserve_5h, saved.reserve_7d), (five, week));
+            let snapshot = client.snapshot().await.unwrap();
+            let row = snapshot.accounts.iter().find(|a| a.id == h.id).unwrap();
+            assert_eq!((row.reserve_5h, row.reserve_7d), (five, week));
+            let captured = std::mem::take(&mut *h.captured.lock().unwrap());
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].0, "/admin/v1/state");
+        }
         let raw = client.patch_account_raw(&h.id, patch("raw label")).await.unwrap();
         h.same_body("", &raw);
         assert_eq!(raw.label, "raw label");

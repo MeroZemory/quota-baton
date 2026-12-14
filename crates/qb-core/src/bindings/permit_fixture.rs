@@ -72,6 +72,8 @@ fn account(id: &str, provider: Provider) -> Account {
         quota_credit_releasable: false,
         drain: false,
         allow_credits: false,
+        reserve_5h: 0,
+        reserve_7d: 0,
         generation: 0,
         token_meta: TokenMeta::default(),
     }

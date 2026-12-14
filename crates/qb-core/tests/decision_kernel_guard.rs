@@ -11,6 +11,7 @@ use syn::{
 
 const SOURCE: &str = include_str!("../src/bindings/kernel.rs");
 const PERMIT_SOURCE: &str = include_str!("../src/bindings/kernel/permit.rs");
+const BINDINGS_SOURCE: &str = include_str!("../src/bindings.rs");
 const HEALTH_SOURCE: &str = include_str!("../src/accounts/health.rs");
 const CREDITS_SOURCE: &str = include_str!("../src/credits.rs");
 const HISTORY_SOURCE: &str = include_str!("../src/dashboard/history.rs");
@@ -208,6 +209,7 @@ impl<'ast> Visit<'ast> for Boundary {
                     "as_deref",
                     "clone",
                     "eligible_at",
+                    "reserve_eligible_at",
                     "as_array_mut",
                     "retain",
                     "apply_health_signal",
@@ -728,6 +730,8 @@ const ACCOUNT_FIELDS: &[&str] = &[
     "quota_credit_releasable",
     "drain",
     "allow_credits",
+    "reserve_5h",
+    "reserve_7d",
 ];
 const INPUT_FIELDS: &[&str] = &[
     "now",
@@ -1531,6 +1535,11 @@ impl Readset {
             ("eligible_at", Object("Account"), [Shape::Optional(s), Scalar]) if **s == Scalar => {
                 Scalar
             }
+            ("reserve_eligible_at", Object("Account"), [Shape::Optional(s), Scalar])
+                if **s == Object("Quota") =>
+            {
+                Scalar
+            }
             ("claude_free_plan", Object("Account"), []) if self.native => Scalar,
             ("expire_health", Object("Account"), [Scalar]) if self.native => Scalar,
             ("expire", Object("Health"), [Scalar]) if self.native => Scalar,
@@ -1881,8 +1890,142 @@ fn native_file_readset(
     errors
 }
 
+// Pin the audited value-only reserve seams, including signatures and bodies.
+fn reserve_seams(health: &str, bindings: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let file = syn::parse_file(health).expect("reserve health syntax");
+    let mut methods = Vec::new();
+    for item in file.items {
+        if let Item::Impl(i) = item
+            && compact(&tokens(&i.self_ty)) == "Account"
+            && i.trait_.is_none()
+        {
+            for item in i.items {
+                if let syn::ImplItem::Fn(mut f) = item
+                    && (f.sig.ident == "reserve_eligible_at"
+                        || f.sig.ident == "reserve_windows_match")
+                {
+                    f.attrs.retain(|a| !a.path().is_ident("doc"));
+                    methods.push(f);
+                }
+            }
+        }
+    }
+    for expected in [
+        r#"pub(crate) fn reserve_eligible_at(
+        &self,
+        snapshot: Option<&serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.reserve_windows_match(snapshot, now, 900, |used, floor| {
+            100.0 - used > f64::from(floor)
+        })
+    }"#,
+        r#"fn reserve_windows_match(
+        &self,
+        snapshot: Option<&serde_json::Value>,
+        now: DateTime<Utc>,
+        max_age: i64,
+        accept: impl Fn(f64, u8) -> bool,
+    ) -> bool {
+        [(false, self.reserve_5h), (true, self.reserve_7d)]
+            .into_iter()
+            .all(|(weekly, floor)| {
+                if floor == 0 {
+                    return true;
+                }
+                let Some(windows) = snapshot.and_then(|s| s["windows"].as_array()) else {
+                    return false;
+                };
+                let mut found = false;
+                for window in windows
+                    .iter()
+                    .filter(|w| crate::bindings::account_window(self.provider, w) == Some(weekly))
+                {
+                    found = true;
+                    let date = |key: &str| {
+                        window[key]
+                            .as_str()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|d| d.with_timezone(&Utc))
+                    };
+                    if !window["used_pct"].as_f64().is_some_and(|used| {
+                        used.is_finite() && (0.0..=100.0).contains(&used) && accept(used, floor)
+                    }) || date("reset_at").is_none_or(|reset| reset <= now)
+                        || !date("observed_at").is_some_and(|observed| {
+                            observed <= now && now - observed <= Duration::seconds(max_age)
+                        })
+                    {
+                        return false;
+                    }
+                }
+                found
+            })
+    }"#,
+    ] {
+        let expected: syn::ImplItemFn = syn::parse_str(expected).expect("reserve seam syntax");
+        let found: Vec<_> = methods
+            .iter()
+            .filter(|f| f.sig.ident == expected.sig.ident)
+            .collect();
+        if found.len() != 1 || compact(&tokens(found[0])) != compact(&tokens(&expected)) {
+            errors.push(format!("changed reserve seam {}", expected.sig.ident));
+        }
+    }
+    let file = syn::parse_file(bindings).expect("bindings syntax");
+    let found: Vec<_> = file
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Fn(f) if f.sig.ident == "account_window" => Some(f),
+            _ => None,
+        })
+        .collect();
+    let expected: syn::ItemFn = syn::parse_str(
+        r#"pub(crate) fn account_window(provider: Provider, w: &Value) -> Option<bool> {
+    match w["name"].as_str()? {
+        "7d" | "secondary" => Some(true),
+        "5h" | "primary" => Some(false),
+        name if provider == Provider::Codex => {
+            let minutes = name.strip_suffix('m')?;
+            if minutes.is_empty() || !minutes.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let minutes = minutes.parse::<u64>().ok()?;
+            (minutes > 0).then_some(minutes > 1440)
+        }
+        _ => None,
+    }
+}"#,
+    )
+    .expect("account window seam syntax");
+    if found.len() != 1 || compact(&tokens(found[0])) != compact(&tokens(&expected)) {
+        errors.push("changed reserve account_window seam".into());
+    }
+    errors
+}
+
+#[test]
+fn reserve_seams_reject_hidden_calls() {
+    let changed = HEALTH_SOURCE.replacen(
+        "100.0 - used > f64::from(floor)",
+        "hidden_call(used, floor)",
+        1,
+    );
+    assert_ne!(changed, HEALTH_SOURCE);
+    assert!(!reserve_seams(&changed, BINDINGS_SOURCE).is_empty());
+    let changed = BINDINGS_SOURCE.replacen(
+        "(minutes > 0).then_some(minutes > 1440)",
+        "hidden_call(minutes)",
+        1,
+    );
+    assert_ne!(changed, BINDINGS_SOURCE);
+    assert!(!reserve_seams(HEALTH_SOURCE, &changed).is_empty());
+}
+
 fn native_readset(health: &str, credits: &str, history: &str) -> Vec<String> {
-    let mut errors = native_file_readset(
+    let mut errors = reserve_seams(health, BINDINGS_SOURCE);
+    errors.extend(native_file_readset(
         health,
         HEALTH_ROOTS,
         &[
@@ -1893,7 +2036,7 @@ fn native_readset(health: &str, credits: &str, history: &str) -> Vec<String> {
             "EARLY_RESET_MAX_USED_PCT",
             "const EARLY_RESET_MAX_USED_PCT: f64 = 95.0;",
         )],
-    );
+    ));
     errors.extend(native_file_readset(
         credits,
         CREDIT_ROOTS,
@@ -2726,7 +2869,7 @@ pub(super) fn candidate_facts(
 // No native BindingTable/Data/PolicyStore type is allowed inside evaluation.
 const SELECTION_TYPES: &str = "Account AffinityInput BindingInput BTreeMap BTreeSet CandidateInput ChurnLimits DateTime DecisionInputs GroupInput Health HealthReason HoldDiagnostic LaunchInput MetricInputs Metrics Mode MovementInput On5hLimit Option Ordering OverloadInput PlacementAsOfInput PlacementEvidence PlacementInput PlacementState PlacementWindow PlacementWindowInput Plan PolicyInputRefusal PolicyKeyInput PolicyRowsInput PreferenceInput Provider Result RootHintInput RoutingConfig SelectionBinding SelectionChoice SelectionDecision SelectionEntry SelectionEvaluation SelectionEvidence SelectionInputError SelectionInputs SelectionLabel SelectionPolicyInput SelectionReturnInput SessionInput Settings String T UsageObservationAsOf UserState Utc Value Vec bool f64 i64 str u64 usize super::DecisionInputs super::permit::SoleTargetInput m::Metrics crate::routing::Plan std::cmp::Ordering super::selection_capacity::CapacityFacts";
 const SELECTION_PATHS: &str = "Some None Ok Err self CAPACITY IDLE_SECS Duration::from_secs Health::Cooling HealthReason::Quota SelectionChoice::Hold SelectionChoice::None SelectionChoice::Selected SelectionEntry::Ordered SelectionEntry::ReturnGuard SelectionInputError::AccountOrder SelectionInputError::MissingPool SelectionInputError::MissingReturnHistory SelectionInputError::MissingSelection SelectionInputError::MissingCapacityFacts SelectionInputError::PolicyScope SelectionLabel::ColdRebalance SelectionLabel::Forced SelectionLabel::Inherited SelectionLabel::MarkWait SelectionLabel::New SelectionLabel::Overload UserState::Active UserState::Disabled UserState::Paused Health::NeedsRelogin Vec::new affinity::protected_source affinity::retained_binding chrono::Duration::minutes chrono::Duration::seconds crate::accounts::health::UnusableEvidence::observe crate::routing::Mode::Rebalance crate::routing::Mode::Strict f64::total_cmp f64::INFINITY m::active_sessions m::compare_gated m::has_overload_mark m::metrics_for m::placement_capped_for m::placement_evidence_for m::rebalance_target_base_for m::rebalance_target_for m::rebalance_target_waiting_for m::reserved m::spread_threshold super::accepted_in super::candidate_facts super::effective_account super::semantic_evidence super::stale_window super::group String::as_str str::to_owned PlacementEvidence::Fresh PlacementEvidence::Weak PlacementState::default usize::from Mode::Rebalance Mode::Strict PolicyInputRefusal::MissingTargetPool super::selection_capacity::remaining_tokens BTreeMap::new";
-const SELECTION_METHODS: &str = "and_then any append as_array as_deref as_f64 as_ref as_str checked_sub clone cloned cmp collect contains contains_key copied count discretionary_allowed eligible_at expect filter filter_map find first flatten get get_or_insert_with into into_iter is_empty is_err is_finite is_none is_none_or is_ok_and is_some is_some_and iter len map map_or map_or_else max min min_by num_seconds observe charge_count weak ok_or or or_else permits_dispatch placement_plan plan policy_id position push retain rev saturating_add selected_id settings signed_duration_since sort_by strip_prefix then then_with to_owned to_std total_cmp transpose unwrap_or zip fold insert";
+const SELECTION_METHODS: &str = "and_then any append as_array as_deref as_f64 as_ref as_str checked_sub clone cloned cmp collect contains contains_key copied count discretionary_allowed eligible_at reserve_eligible_at expect filter filter_map find first flatten get get_or_insert_with into into_iter is_empty is_err is_finite is_none is_none_or is_ok_and is_some is_some_and iter len map map_or map_or_else max min min_by num_seconds observe charge_count weak ok_or or or_else permits_dispatch placement_plan plan policy_id position push retain rev saturating_add selected_id settings signed_duration_since sort_by strip_prefix then then_with to_owned to_std total_cmp transpose unwrap_or zip fold insert";
 
 fn listed(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|allowed| allowed == name)

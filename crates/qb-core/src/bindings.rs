@@ -812,6 +812,9 @@ impl BindingTable {
         now: DateTime<Utc>,
     ) -> bool {
         legacy_effective_account(candidate, d, &self.config, model, now).eligible_at(model, now)
+            && candidate
+                .account
+                .reserve_eligible_at(candidate.quota.as_ref(), now)
             && (!candidate.account.drain
                 || Self::legacy_accepted_in(d, Some(key), &candidate.account.id))
     }
@@ -1937,6 +1940,7 @@ impl BindingTable {
             except.is_none_or(|g| d.overload_marks.get(g).is_some_and(|m| m.expires > now));
         !c.account.drain
             && effective_account(c, d, &self.config, None, now).eligible_at(None, now)
+            && c.account.reserve_eligible_at(c.quota.as_ref(), now)
             && m.gate
             && !m.unknown
             && (m.weekly.is_some() || m.five.is_some())
@@ -2495,7 +2499,11 @@ impl BindingTable {
         model: Option<&str>,
     ) -> bool {
         let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        effective_account(candidate, &data, &self.config, model, Utc::now()).eligible(model)
+        let now = Utc::now();
+        effective_account(candidate, &data, &self.config, model, now).eligible_at(model, now)
+            && candidate
+                .account
+                .reserve_eligible_at(candidate.quota.as_ref(), now)
     }
     pub async fn begin_request_async(
         self: &Arc<Self>,
@@ -4607,6 +4615,8 @@ mod tests {
                 quota_cooling: None,
                 drain: false,
                 allow_credits: false,
+                reserve_5h: 0,
+                reserve_7d: 0,
                 quota_credit_releasable: false,
                 generation: 0,
                 token_meta: TokenMeta::default(),
@@ -5660,6 +5670,73 @@ mod tests {
             email: "synthetic@example.invalid".into(),
         };
         c
+    }
+
+    #[test]
+    fn reserve_floor_blocks_sticky_pinned_and_new_routing_until_fresh_evidence() {
+        let (_dir, t) = table();
+        let mut a = codex_candidate("reserve-a", 30.0);
+        for key in [None, Some("codex:reserve-existing")] {
+            assert!(matches!(
+                t.choose(
+                    Provider::Codex,
+                    key,
+                    None,
+                    None,
+                    std::slice::from_ref(&a),
+                    None,
+                    0
+                ),
+                Decision::Selected { .. }
+            ));
+        }
+        a.account.reserve_5h = 20;
+        a.quota.as_mut().unwrap()["windows"][0]["used_pct"] = json!(80.0);
+        a.account.allow_credits = true;
+        for key in [
+            None,
+            Some("codex:reserve-existing"),
+            Some("codex:reserve-new"),
+        ] {
+            for pin in [None, Some("reserve-a")] {
+                assert!(!matches!(
+                    t.choose(
+                        Provider::Codex,
+                        key,
+                        None,
+                        None,
+                        std::slice::from_ref(&a),
+                        pin,
+                        0
+                    ),
+                    Decision::Selected { .. }
+                ));
+            }
+        }
+        assert!(!t.account_dispatch_eligible(&a, None));
+        let b = codex_candidate("reserve-b", 30.0);
+        assert!(matches!(t.preview(Provider::Codex, None, None, None,
+            &[a.clone(), b], Some("reserve-a"), 0),
+            PreviewDecision::Selected { account } if account == "reserve-b"));
+        a.quota.as_mut().unwrap()["windows"][0]["used_pct"] = json!(79.0);
+        assert!(t.account_dispatch_eligible(&a, None));
+        assert!(matches!(
+            t.choose(
+                Provider::Codex,
+                None,
+                None,
+                None,
+                std::slice::from_ref(&a),
+                None,
+                0
+            ),
+            Decision::Selected { .. }
+        ));
+        a.quota = None;
+        assert!(!t.account_dispatch_eligible(&a, None));
+        a.account.reserve_5h = 0;
+        assert!(t.account_dispatch_eligible(&a, None));
+        assert_eq!(a.account.health, Health::Ready);
     }
 
     #[test]

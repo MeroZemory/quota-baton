@@ -113,6 +113,12 @@ Both charts are plotted from real local usage history with account names anonymi
 
 </details>
 
+### Leave quota for other work
+
+Each account can keep a separate reserve for its five-hour and weekly limits. Both are off by default. For example, with `reserve_5h = 20` and `reserve_7d = 10` under `[accounts."<account-id>"]`, quota-baton stops sending new requests to that account when either window reaches its reserve. Set either value to zero to remove that limit.
+
+A protected account also waits for a fresh reading if the relevant quota is unknown. Requests already in flight and delayed usage reports can take the actual balance below the reserve.
+
 ## Quick start (Windows)
 
 Run the installer in PowerShell:

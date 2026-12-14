@@ -194,6 +194,8 @@ pub fn save(
         next.user_state = old.user_state;
         next.drain = old.drain;
         next.allow_credits = old.allow_credits;
+        next.reserve_5h = old.reserve_5h;
+        next.reserve_7d = old.reserve_7d;
         if next.provider == super::Provider::Claude && next.subscription.is_none() {
             next.subscription = old.subscription.clone();
         }

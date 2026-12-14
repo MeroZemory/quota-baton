@@ -76,6 +76,8 @@ fn sample() -> Record {
             quota_credit_releasable: false,
             drain: false,
             allow_credits: false,
+            reserve_5h: 0,
+            reserve_7d: 0,
         },
         quota: Field::Missing,
         inflight: 3,

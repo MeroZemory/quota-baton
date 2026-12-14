@@ -102,6 +102,11 @@ impl RelayState {
             a.provider == account.provider
                 && entitled.contains(&a.id)
                 && a.eligible_at(model, now)
+                && ((a.reserve_5h == 0 && a.reserve_7d == 0)
+                    || a.reserve_eligible_at(
+                        self.observability.quota_snapshot(&a.id).as_ref(),
+                        now,
+                    ))
                 && self.accounts.model_quota_status(a, model, now).is_none()
                 && credential_ids.contains(&a.id)
                 && !self.accounts.probing(&a.id)

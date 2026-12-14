@@ -712,6 +712,70 @@ pub fn eligible(account: &Account, model: Option<&str>, tried: &[String]) -> boo
 }
 
 impl Account {
+    /// Reserve settings gate dispatch only, independently of health and polling.
+    /// Expired quota never implies a refill: a fresh observation must prove it.
+    pub(crate) fn reserve_eligible_at(
+        &self,
+        snapshot: Option<&serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.reserve_windows_match(snapshot, now, 900, |used, floor| {
+            100.0 - used > f64::from(floor)
+        })
+    }
+
+    /// Check each protected window independently: a fresh 5h header can coexist
+    /// with an old weekly observation. A low but fresh balance needs no extra poll.
+    pub(crate) fn reserve_refresh_due(
+        &self,
+        snapshot: Option<&serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        !self.reserve_windows_match(snapshot, now, 600, |_, _| true)
+    }
+
+    fn reserve_windows_match(
+        &self,
+        snapshot: Option<&serde_json::Value>,
+        now: DateTime<Utc>,
+        max_age: i64,
+        accept: impl Fn(f64, u8) -> bool,
+    ) -> bool {
+        [(false, self.reserve_5h), (true, self.reserve_7d)]
+            .into_iter()
+            .all(|(weekly, floor)| {
+                if floor == 0 {
+                    return true;
+                }
+                let Some(windows) = snapshot.and_then(|s| s["windows"].as_array()) else {
+                    return false;
+                };
+                let mut found = false;
+                for window in windows
+                    .iter()
+                    .filter(|w| crate::bindings::account_window(self.provider, w) == Some(weekly))
+                {
+                    found = true;
+                    let date = |key: &str| {
+                        window[key]
+                            .as_str()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|d| d.with_timezone(&Utc))
+                    };
+                    if !window["used_pct"].as_f64().is_some_and(|used| {
+                        used.is_finite() && (0.0..=100.0).contains(&used) && accept(used, floor)
+                    }) || date("reset_at").is_none_or(|reset| reset <= now)
+                        || !date("observed_at").is_some_and(|observed| {
+                            observed <= now && now - observed <= Duration::seconds(max_age)
+                        })
+                    {
+                        return false;
+                    }
+                }
+                found
+            })
+    }
+
     pub fn eligible(&self, model: Option<&str>) -> bool {
         self.eligible_at(model, Utc::now())
     }
@@ -1642,6 +1706,78 @@ pub(crate) mod tests {
         assert!(UnusableEvidence::observe(&account, None, true, now).is_some());
     }
 
+    #[test]
+    fn reserve_floor_boundaries_and_expired_or_unknown_evidence() {
+        use serde_json::json;
+        let now = Utc::now();
+        let mut account = fixture();
+        assert!(account.reserve_eligible_at(None, now));
+        let snapshot = |used| {
+            json!({"windows":[
+                {"name":"primary","used_pct":used,"observed_at":now,"reset_at":now+Duration::hours(1)},
+                {"name":"secondary","used_pct":50,"observed_at":now,"reset_at":now+Duration::days(1)}
+            ]})
+        };
+        account.reserve_5h = 20;
+        assert!(!account.reserve_eligible_at(None, now));
+        for (used, allowed) in [(79.999, true), (80.0, false), (80.001, false)] {
+            assert_eq!(
+                account.reserve_eligible_at(Some(&snapshot(used)), now),
+                allowed
+            );
+        }
+        account.reserve_7d = 50;
+        assert!(!account.reserve_eligible_at(Some(&snapshot(20.0)), now));
+        account.reserve_7d = 49;
+        assert!(account.reserve_eligible_at(Some(&snapshot(20.0)), now));
+        for (field, value) in [
+            ("used_pct", json!(null)),
+            ("used_pct", json!(-1)),
+            ("used_pct", json!(101)),
+            ("reset_at", json!(now)),
+            ("observed_at", json!(now - Duration::seconds(901))),
+            ("observed_at", json!(now + Duration::seconds(1))),
+            ("reset_at", json!(null)),
+            ("observed_at", json!(null)),
+        ] {
+            let mut invalid = snapshot(20.0);
+            invalid["windows"][0][field] = value;
+            assert!(
+                !account.reserve_eligible_at(Some(&invalid), now),
+                "{invalid}"
+            );
+        }
+        account.reserve_5h = 100;
+        assert!(!account.reserve_eligible_at(Some(&snapshot(0.0)), now));
+        account.reserve_5h = 0;
+        account.reserve_7d = 0;
+        assert!(account.reserve_eligible_at(None, now));
+        assert_eq!(account.health, Health::Ready);
+    }
+
+    #[test]
+    fn reserve_uses_provider_windows_and_requires_every_configured_slot() {
+        use serde_json::json;
+        let now = Utc::now();
+        let mut account = fixture();
+        account.reserve_5h = 10;
+        account.reserve_7d = 20;
+        for (provider, short, long) in [
+            (Provider::Codex, "300m", "43200m"),
+            (Provider::Codex, "primary", "secondary"),
+            (Provider::Claude, "5h", "7d"),
+        ] {
+            account.provider = provider;
+            let mut snapshot = json!({"windows":[
+                {"name":short,"used_pct":40,"observed_at":now,"reset_at":now+Duration::hours(1)},
+                {"name":long,"used_pct":40,"observed_at":now,"reset_at":now+Duration::days(1)}
+            ]});
+            assert!(account.reserve_eligible_at(Some(&snapshot), now));
+            snapshot["windows"][1]["name"] = json!("7d_oi");
+            assert!(!account.reserve_eligible_at(Some(&snapshot), now));
+        }
+    }
+
     pub(crate) fn fixture() -> Account {
         let identity = super::super::Identity::Codex {
             user_id: None,
@@ -1668,6 +1804,8 @@ pub(crate) mod tests {
             quota_cooling: None,
             drain: false,
             allow_credits: false,
+            reserve_5h: 0,
+            reserve_7d: 0,
             quota_credit_releasable: false,
             generation: 0,
             token_meta: super::super::TokenMeta::default(),
