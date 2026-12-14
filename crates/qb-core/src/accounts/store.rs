@@ -2339,9 +2339,9 @@ mod tests {
     fn new_account_applies_configured_reserves_and_replacement_keeps_them() {
         let (_root, store, _) = n5a_hook_store();
         let account = super::super::health::tests::fixture();
-        fs::write(
+        qb_testkit::fixture::write_private(
             store.home().join("config.toml"),
-            format!("[accounts.{}]\nreserve_5h=25\nreserve_7d=75\n", account.id),
+            format!("[accounts.{}]\nreserve_5h=25\nreserve_7d=75\n", account.id).as_bytes(),
         )
         .unwrap();
         let tokens = Tokens {
@@ -2414,10 +2414,11 @@ mod tests {
         let account = super::super::health::tests::fixture();
         n5a_seed_metadata(&store, &account);
         let original = format!(
-            "# keep this comment\n[accounts.{}]\nreserve_5h = 0 # five hours\nreserve_7d = 0\n",
+            "# keep this comment\n[secrets]\nlinux_backend = \"file-0600\"\n[accounts.{}]\nreserve_5h = 0 # five hours\nreserve_7d = 0\n",
             account.id
         );
-        fs::write(store.home().join("config.toml"), &original).unwrap();
+        qb_testkit::fixture::write_private(store.home().join("config.toml"), original.as_bytes())
+            .unwrap();
         let result =
             store.update_reserve_settings(&account.id, None, None, Some(25), Some(75), |a| {
                 a.reserve_5h = 25;
@@ -2448,7 +2449,8 @@ mod tests {
         let account = super::super::health::tests::fixture();
         n5a_seed_metadata(&store, &account);
         let original = format!("[accounts.{}]\nreserve_5h = 0 # keep\n", account.id);
-        fs::write(store.home().join("config.toml"), &original).unwrap();
+        qb_testkit::fixture::write_private(store.home().join("config.toml"), original.as_bytes())
+            .unwrap();
         let path = store.path(&account.id).unwrap();
         let backup = path.with_extension("backup");
         let result = store.update_reserve_settings(&account.id, None, None, Some(25), None, |a| {
