@@ -1303,8 +1303,8 @@ async fn n7_native_parser_slot_names_reach_actual_runtime_views_and_log_without_
                 .await
                 .unwrap();
             if native_slots {
-                // The native HTTP header parser is the actual producer of 0m.
-                // Body parsing deliberately omits explicit duration-zero windows.
+                // Neither response bodies nor headers should create a window
+                // for a duration-zero placeholder.
                 let mut headers = axum::http::HeaderMap::new();
                 for (key, value) in [
                     ("x-codex-primary-used-percent", used.to_string()),
@@ -1351,10 +1351,11 @@ async fn n7_native_parser_slot_names_reach_actual_runtime_views_and_log_without_
                 assert!(
                     view.windows
                         .iter()
-                        .all(|w| matches!(w.name.as_str(), "5h" | "7d" | "0m" | "43200m"))
+                        .all(|w| matches!(w.name.as_str(), "5h" | "7d" | "43200m"))
                 );
-                if matches!(view.plan.as_deref(), Some("pro" | "free")) {
-                    assert!(view.windows.iter().any(|w| w.name == "0m"));
+                if view.plan.as_deref() == Some("pro") {
+                    assert_eq!(view.windows.len(), 1);
+                    assert_eq!(view.windows[0].name, "5h");
                 }
                 if view.plan.as_deref() == Some("free") {
                     assert!(view.windows.iter().any(|w| w.name == "43200m"));
