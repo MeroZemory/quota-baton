@@ -1,5 +1,10 @@
 # quota-baton
 
+> [!WARNING]
+> **Claude account suspension risk.** quota-baton stores and refreshes Claude OAuth tokens locally. Its proxy forwards the CLI’s request body with the selected account’s token and can switch accounts between requests. This conflicts with [Anthropic’s rules on storing and relaying Claude.ai credentials](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use). Under its [Consumer Terms](https://www.anthropic.com/legal/consumer-terms), Anthropic may suspend or terminate access without notice if it believes a material breach occurred.
+>
+> `claude-qb` launches your installed Claude Code CLI to preserve its interactive terminal. The [Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) embeds an agent in an application and provides no supported way to switch subscriptions inside an existing CLI session. To avoid this relay, sign in directly through Claude Code with no gateway configured.
+
 **Run Claude Code and Codex CLI across your own subscription accounts.** A local proxy chooses an eligible account for each session and tries to keep it there across turns so the client can reuse its prompt cache.
 
 On Windows, the tray shows how much quota remains and the dashboard shows which sessions are using it. Linux runs the headless core and CLI.
