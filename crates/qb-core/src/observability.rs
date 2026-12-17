@@ -2891,13 +2891,7 @@ fn restore_dashboard(
         .unwrap_or_default();
     dashboard.restore(activity, usage);
     let path = home.join(FORECAST_FILE);
-    #[cfg(unix)]
-    let snapshot = crate::platform::read_private_bytes(&path, INPUT_BYTES).ok();
-    #[cfg(windows)]
-    let snapshot = fs::symlink_metadata(&path)
-        .ok()
-        .filter(|m| m.is_file() && !crate::platform::metadata_is_reparse(m))
-        .and_then(|_| bounded(&path));
+    let snapshot = crate::platform::read_state_bytes(&path, INPUT_BYTES);
     if let Some(bytes) = snapshot
         && let Some(mut forecasts) = crate::usage_forecast::Forecasts::restore(&bytes, now)
     {

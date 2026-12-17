@@ -100,6 +100,26 @@ pub(crate) fn read_private_bytes(path: &Path, _: usize) -> std::io::Result<Vec<u
     std::fs::read(path)
 }
 
+/// Bounded read of a regular, non-reparse state checkpoint. Absent, linked or
+/// oversized files read as `None`.
+pub(crate) fn read_state_bytes(path: &Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file()
+        || crate::platform::metadata_is_reparse(&metadata)
+        || metadata.len() > max as u64
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= max).then_some(bytes)
+}
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::TryRngCore;
 use std::{

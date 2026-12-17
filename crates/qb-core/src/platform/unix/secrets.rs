@@ -52,6 +52,12 @@ pub(crate) fn read_private_bytes(path: &Path, max: usize) -> io::Result<Vec<u8>>
     Ok(std::mem::take(&mut *bytes))
 }
 
+/// Bounded read of a private state checkpoint. Absent, unsafe or oversized
+/// files read as `None`.
+pub(crate) fn read_state_bytes(path: &Path, max: usize) -> Option<Vec<u8>> {
+    read_private_bytes(path, max).ok()
+}
+
 pub(crate) fn read_private_text(path: &Path, max: usize) -> io::Result<Option<String>> {
     let bytes = match read_private_bytes(path, max) {
         Ok(bytes) => bytes,
