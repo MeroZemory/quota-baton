@@ -3,6 +3,36 @@ use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{fmt, marker::PhantomData};
 
+/// A temporarily unsupported Claude usage endpoint can pause polling for
+/// six hours. The local poller adds one second to the whole seconds left.
+pub fn usage_retry_seconds(header: &str) -> Option<u64> {
+    if header.len() > 5 || !header.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    header.parse().ok().filter(|s| (1..=21601).contains(s))
+}
+
+#[cfg(test)]
+#[test]
+fn usage_retry_accepts_only_bounded_delta_seconds() {
+    for raw in [
+        "",
+        "0",
+        "-1",
+        "+1",
+        "1.5",
+        "secret",
+        "21602",
+        "18446744073709551615",
+    ] {
+        assert_eq!(usage_retry_seconds(raw), None);
+    }
+    assert_eq!(usage_retry_seconds("142"), Some(142));
+    assert_eq!(usage_retry_seconds("3601"), Some(3601));
+    assert_eq!(usage_retry_seconds("21600"), Some(21600));
+    assert_eq!(usage_retry_seconds("21601"), Some(21601));
+}
+
 fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
     struct V<T>(PhantomData<T>);
     impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {

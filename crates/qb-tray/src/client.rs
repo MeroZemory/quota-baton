@@ -359,6 +359,16 @@ impl AdminClient {
             .send()
             .await
             .map_err(ClientError::Transport)?;
+        if action == AccountAction::RefreshUsage
+            && response.status() == StatusCode::TOO_MANY_REQUESTS
+        {
+            let retry = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(qb_proto::admin_account_error::usage_retry_seconds);
+            return Err(ClientError::UsageWait(retry));
+        }
         let bytes = Self::check_response(response)
             .await?
             .bytes()
@@ -664,6 +674,8 @@ pub struct AccountPatch {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    #[error("usage refresh throttled")]
+    UsageWait(Option<u64>),
     #[error("admin API transport failed: {0}")]
     Transport(#[source] reqwest::Error),
     #[error("admin API returned HTTP {0}")]
@@ -718,7 +730,9 @@ pub fn short_error(error: &ClientError) -> &'static str {
     qb_tray::i18n::static_text(match error {
         ClientError::AccountAction(message) => message,
         ClientError::Transport(_) => "코어에 연결할 수 없습니다",
-        ClientError::Http(StatusCode::TOO_MANY_REQUESTS) => "잠시 후 다시 시도해 주세요",
+        ClientError::UsageWait(_) | ClientError::Http(StatusCode::TOO_MANY_REQUESTS) => {
+            "잠시 후 다시 시도해 주세요"
+        }
         ClientError::Http(StatusCode::NOT_FOUND) => "계정을 찾을 수 없습니다",
         ClientError::Http(_) => "요청을 처리하지 못했습니다",
         ClientError::Decode(_) => "코어 응답을 읽지 못했습니다",
@@ -1132,6 +1146,48 @@ mod tests {
             assert_eq!(AccountAction::from_str(action.as_str()), Some(action));
         }
         assert_eq!(AccountAction::from_str("unknown"), None);
+    }
+
+    #[tokio::test]
+    async fn usage_retry_is_local_to_the_usage_action_and_does_not_echo_server_text() {
+        use std::io::{Read, Write};
+        for (action, header, status) in [
+            (AccountAction::RefreshUsage, "142", 429),
+            (AccountAction::RefreshUsage, "private-canary", 429),
+            (AccountAction::Pause, "142", 429),
+            (AccountAction::RefreshUsage, "142", 502),
+        ] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let client =
+                AdminClient::new(listener.local_addr().unwrap().port(), "synthetic").unwrap();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n{}") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() < 4096);
+                }
+                write!(stream, "HTTP/1.1 {status} Error\r\nRetry-After: {header}\r\nConnection: close\r\n\r\nprivate-canary").unwrap();
+            });
+            let err = client
+                .account_action("sample-acct", action)
+                .await
+                .unwrap_err();
+            worker.join().unwrap();
+            assert!(!err.to_string().contains("private-canary"));
+            if status == 429 && action == AccountAction::RefreshUsage {
+                assert!(
+                    matches!(err, ClientError::UsageWait(delay) if delay == header.parse().ok())
+                );
+            } else {
+                assert!(matches!(err, ClientError::Http(code) if code.as_u16() == status));
+            }
+        }
     }
 
     #[test]

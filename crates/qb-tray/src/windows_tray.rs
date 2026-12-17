@@ -26,7 +26,7 @@ use qb_tray::v2_session::login_flow::{
 use qb_tray::{
     v2, v2_geometry as geometry,
     v2_render::{LoginStatus, RenderOptions, Renderer},
-    v2_session::{ReturnTo, Session, Ticket},
+    v2_session::{ActionFailure, ReturnTo, Session, Ticket},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
@@ -835,17 +835,19 @@ fn presentation(
     for section in &mut view.sections {
         for row in section.rows.iter_mut().chain(&mut section.disabled_rows) {
             if let Some(error) = session.error(&row.raw.id, elapsed()) {
-                apply_row_error(row, error);
+                apply_row_error(row, &error);
                 errors.insert(row.raw.id.clone());
             }
         }
     }
     (p, errors, pending_cancel)
 }
-fn apply_row_error(row: &mut v2::AccountRow, error: &'static str) {
+fn apply_row_error(row: &mut v2::AccountRow, error: &str) {
     row.reason = Some(error.into());
+    row.accessible_name.push_str(" · ");
+    row.accessible_name.push_str(error);
     if row.excluded_reason.is_some() {
-        row.excluded_reason = Some(error);
+        row.action_notice = Some(error.into());
     }
 }
 #[cfg(test)]
@@ -2106,6 +2108,18 @@ fn dispatch_account(hwnd: HWND, id: String, action: MenuAction, ticket: Option<T
                 Ok(())
             }
             .await;
+            let failure = result.as_ref().err().map(|err| {
+                match err.downcast_ref::<super::client::ClientError>() {
+                    Some(super::client::ClientError::UsageWait(seconds)) => {
+                        ActionFailure::UsageWait {
+                            retry_at: seconds.map(|s| {
+                                elapsed().saturating_add(std::time::Duration::from_secs(s))
+                            }),
+                        }
+                    }
+                    _ => ActionFailure::Failed,
+                }
+            });
             if result.is_err()
                 && let Ok(client) = super::client::AdminClient::from_home()
                 && let Ok(read) = client.read().await
@@ -2115,7 +2129,7 @@ fn dispatch_account(hwnd: HWND, id: String, action: MenuAction, ticket: Option<T
             session()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .complete(&ticket, result.is_err(), elapsed());
+                .complete_action(&ticket, failure, elapsed());
             invalidate_model();
             unsafe {
                 let _ = PostMessageW(
@@ -3157,6 +3171,7 @@ fn contains(r: qb_tray::Rect, x: f32, y: f32) -> bool {
 }
 fn excluded_tooltip(row: &v2::AccountRow) -> Option<String> {
     row.excluded_reason.map(|reason| {
+        let reason = row.action_notice.as_deref().unwrap_or(reason);
         [Some(row.name.as_str()), row.plan.as_deref(), Some(reason)]
             .into_iter()
             .flatten()

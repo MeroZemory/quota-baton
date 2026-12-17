@@ -1151,7 +1151,7 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                 rect: r(reason_left, y + 14., 320., y + 30.),
                 text: visible_reason.into(),
                 emphasized: false,
-                tooltip: Some(reason.into()),
+                tooltip: Some(row.action_notice.as_deref().unwrap_or(reason).into()),
             }),
             outside_note: None,
             subscription: Vec::new(),

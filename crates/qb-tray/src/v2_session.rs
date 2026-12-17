@@ -30,6 +30,45 @@ pub struct CreditsDialog {
     pub return_to: ReturnTo,
 }
 
+#[derive(Clone, Copy)]
+pub enum ActionFailure {
+    Failed,
+    UsageWait { retry_at: Option<Duration> },
+}
+
+impl ActionFailure {
+    fn message(self, now: Duration) -> Option<String> {
+        let english = crate::i18n::language() == crate::i18n::UiLanguage::En;
+        match self {
+            Self::Failed => Some(crate::i18n::static_text("요청을 처리하지 못했습니다").into()),
+            Self::UsageWait { retry_at: None } => {
+                Some(crate::i18n::static_text("잠시 후 다시 시도해 주세요").into())
+            }
+            Self::UsageWait { retry_at: Some(at) } => {
+                let left = at.checked_sub(now)?;
+                if left.is_zero() {
+                    return None;
+                }
+                let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+                let (m, s) = (seconds / 60, seconds % 60);
+                let delay = match (english, m, s) {
+                    (true, 0, _) => format!("{s}s"),
+                    (true, _, 0) => format!("{m}m"),
+                    (true, _, _) => format!("{m}m {s}s"),
+                    (false, 0, _) => format!("{s}초"),
+                    (false, _, 0) => format!("{m}분"),
+                    (false, _, _) => format!("{m}분 {s}초"),
+                };
+                Some(if english {
+                    format!("Refresh usage in {delay}")
+                } else {
+                    format!("{delay} 후 사용량 새로고침")
+                })
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
     pub open: bool,
@@ -41,7 +80,7 @@ pub struct Session {
     pub reset_credits: crate::client::reset_credits::Consent,
     pending: BTreeMap<String, u64>,
     pending_actions: BTreeMap<String, (u64, String)>,
-    errors: BTreeMap<String, Duration>,
+    errors: BTreeMap<String, (Duration, ActionFailure)>,
     next_nonce: u64,
 }
 
@@ -158,15 +197,23 @@ impl Session {
         Some(ticket)
     }
     pub fn complete(&mut self, ticket: &Ticket, failed: bool, now: Duration) -> bool {
+        self.complete_action(ticket, failed.then_some(ActionFailure::Failed), now)
+    }
+    pub fn complete_action(
+        &mut self,
+        ticket: &Ticket,
+        failure: Option<ActionFailure>,
+        now: Duration,
+    ) -> bool {
         if self.pending.get(&ticket.id) != Some(&ticket.nonce) {
             return false;
         }
         self.pending.remove(&ticket.id);
         self.pending_actions.remove(&ticket.id);
-        if failed {
+        if let Some(failure) = failure {
             self.errors.insert(
                 ticket.id.clone(),
-                now.saturating_add(Duration::from_secs(10)),
+                (now.saturating_add(Duration::from_secs(10)), failure),
             );
         }
         true
@@ -191,11 +238,12 @@ impl Session {
     pub fn pending_ids(&self) -> BTreeSet<String> {
         self.pending.keys().cloned().collect()
     }
-    pub fn error(&self, id: &str, now: Duration) -> Option<&'static str> {
-        self.errors
-            .get(id)
-            .is_some_and(|until| *until > now)
-            .then_some(crate::i18n::static_text("요청을 처리하지 못했습니다"))
+    pub fn error(&self, id: &str, now: Duration) -> Option<String> {
+        let &(until, failure) = self.errors.get(id)?;
+        if now >= until {
+            return None;
+        }
+        failure.message(now)
     }
     /// Opening a confirmation never yields a mutation; no remembered consent.
     pub fn ask_credits(&mut self, view: &v2::View, id: &str, return_to: ReturnTo) -> bool {
@@ -314,19 +362,55 @@ mod tests {
         assert_eq!(s.pending_action("id"), Some("drain"));
     }
     #[test]
+    fn usage_retry_notice_counts_down_without_stale_tickets_or_disabling_other_accounts() {
+        let mut session = Session::default();
+        let wait = ActionFailure::UsageWait {
+            retry_at: Some(Duration::from_secs(142)),
+        };
+        let first = session.begin("a").unwrap();
+        assert!(session.complete_action(&first, Some(wait), Duration::ZERO));
+        assert_eq!(
+            session.error("a", Duration::ZERO).as_deref(),
+            Some("2분 22초 후 사용량 새로고침")
+        );
+        assert!(session.error("b", Duration::ZERO).is_none());
+        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
+            assert_eq!(
+                session.error("a", Duration::from_millis(1400)).as_deref(),
+                Some("Refresh usage in 2m 21s")
+            );
+        });
+        assert!(session.error("a", Duration::from_secs(10)).is_none());
+        let next = session.begin("a").unwrap();
+        assert!(!session.complete_action(&first, Some(wait), Duration::from_secs(140)));
+        assert!(session.pending("a"));
+        assert!(session.complete_action(&next, Some(wait), Duration::from_secs(141)));
+        assert!(
+            session
+                .error("a", Duration::from_millis(141999))
+                .unwrap()
+                .contains("1초")
+        );
+        assert!(session.error("a", Duration::from_secs(142)).is_none());
+    }
+    #[test]
     fn r16_failed_action_reason_localizes_without_changing_expiry() {
         let mut session = Session::default();
         let ticket = session.begin("sample-acct").unwrap();
         assert!(session.complete(&ticket, true, Duration::ZERO));
         crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
             assert_eq!(
-                session.error("sample-acct", Duration::from_secs(9)),
+                session
+                    .error("sample-acct", Duration::from_secs(9))
+                    .as_deref(),
                 Some("Request failed")
             );
             assert_eq!(session.error("sample-acct", Duration::from_secs(10)), None);
         });
         assert_eq!(
-            session.error("sample-acct", Duration::from_secs(9)),
+            session
+                .error("sample-acct", Duration::from_secs(9))
+                .as_deref(),
             Some("요청을 처리하지 못했습니다")
         );
     }

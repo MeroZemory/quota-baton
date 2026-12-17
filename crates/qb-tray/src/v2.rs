@@ -29,7 +29,10 @@ pub fn exclusion_reason(account: &Account) -> Option<&'static str> {
 }
 
 /// Single-line copy; the plan and accessible name retain the full Free explanation.
-pub fn compact_reason(row: &AccountRow) -> &'static str {
+pub fn compact_reason(row: &AccountRow) -> &str {
+    if let Some(message) = &row.action_notice {
+        return message;
+    }
     if row.raw.health.kind == "needs_relogin" {
         match row.raw.user_state.as_str() {
             "disabled" => return crate::i18n::static_text("사용 안 함 · 다시 로그인 필요"),
@@ -347,6 +350,7 @@ pub struct AccountRow {
     pub(crate) projected_at: DateTime<Utc>,
     /// Compact bottom-group copy; raw facts and menu capabilities are retained.
     pub excluded_reason: Option<&'static str>,
+    pub action_notice: Option<String>,
     pub raw: Account,
     pub name: String,
     pub plan: Option<String>,
@@ -1272,6 +1276,7 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
     AccountRow {
         projected_at: now,
         excluded_reason: exclusion_reason(a),
+        action_notice: None,
         raw: a.clone(),
         plan_tooltip: plan
             .as_ref()

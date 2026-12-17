@@ -6,13 +6,18 @@ use std::{path::Path, time::Duration};
 #[derive(Debug)]
 pub enum UsageCliError {
     CoreRequired,
-    TooSoon,
+    TooSoon(Option<u64>),
 }
 impl std::fmt::Display for UsageCliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::CoreRequired => "사용량을 갱신하려면 코어를 먼저 실행해 주세요.",
-            Self::TooSoon => "사용량 조회 간격이 지나지 않았습니다. 잠시 후 다시 시도해 주세요.",
+            Self::TooSoon(Some(seconds)) => {
+                return write!(f, "사용량 새로고침은 {seconds}초 후에 다시 시도해 주세요.");
+            }
+            Self::TooSoon(None) => {
+                "사용량 조회 간격이 지나지 않았습니다. 잠시 후 다시 시도해 주세요."
+            }
         })
     }
 }
@@ -660,7 +665,12 @@ pub(crate) async fn refresh_usage(home: &Path, config: &Config, id: &str) -> any
     )
     .await?;
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(UsageCliError::TooSoon.into());
+        let seconds = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(qb_proto::admin_account_error::usage_retry_seconds);
+        return Err(UsageCliError::TooSoon(seconds).into());
     }
     let body = response.error_for_status()?.bytes().await?;
     if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
