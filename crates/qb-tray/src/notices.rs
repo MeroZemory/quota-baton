@@ -101,6 +101,9 @@ pub struct Controller {
     exhausted_shown: HashMap<String, (ExhaustedState, Option<Duration>)>,
     // 대기열에 넣었지만 아직 표시하지 않은 상태. 표시할 때 `exhausted_shown`으로 옮긴다.
     exhausted_queued: HashMap<String, ExhaustedState>,
+    // 셸에 넘겨 결과를 기다리는 '모두 한도 도달' 알림의 공급자. 셸 호출 중에는 잠금이
+    // 풀려 다음 읽기가 끼어들 수 있으므로, 그 읽기는 이 알림을 대기 중인 것처럼 다룬다.
+    exhausted_dispatching: Option<String>,
     // 마지막으로 저장에 성공했거나 복원한 기억. 지금 기억과 다르면 저장할 때가 된 것이다.
     exhausted_saved: ExhaustedMemory,
 }
@@ -131,6 +134,7 @@ impl Default for Controller {
             presentation: presentation(Badge::Error, 0),
             exhausted_shown: HashMap::new(),
             exhausted_queued: HashMap::new(),
+            exhausted_dispatching: None,
             exhausted_saved: ExhaustedMemory::default(),
         }
     }
@@ -540,9 +544,13 @@ impl Controller {
                 let queued = self.pending.iter().any(|n| {
                     n.kind == Kind::QuotaExhausted && n.target == Target::Provider(provider.into())
                 });
-                if queued {
-                    // 아직 보이지 않은 알림은 최신 내용으로만 바꾼다.
-                    self.enqueue_message(signal, message, elapsed, false);
+                let in_flight = self.exhausted_dispatching.as_deref() == Some(provider);
+                if queued || in_flight {
+                    // 아직 보이지 않은 알림은 최신 내용으로만 바꾼다. 셸에 넘긴 알림은
+                    // 다시 넣지 않는다. 셸이 거절하면 다음 읽기에서 다시 넣는다.
+                    if queued {
+                        self.enqueue_message(signal, message, elapsed, false);
+                    }
                     self.exhausted_queued
                         .insert(provider.to_owned(), state.clone());
                     continue;
@@ -716,6 +724,12 @@ impl Controller {
             });
             self.pending.pop_front()?
         };
+        self.exhausted_dispatching = match &notice.target {
+            Target::Provider(provider) if notice.kind == Kind::QuotaExhausted => {
+                Some(provider.clone())
+            }
+            _ => None,
+        };
         self.active = Some(notice.clone());
         self.shown_at = Some(elapsed);
         Some(notice)
@@ -724,6 +738,7 @@ impl Controller {
     /// 셸이 풍선을 실제로 표시했을 때만 부른다. '모두 한도 도달'은 이때 알린 것으로
     /// 확정한다. 셸이 거절하면 `finish`만 부르므로 대기 상태가 남아 다음 읽기에서 다시 넣는다.
     pub fn shown(&mut self, notice: &Notice, elapsed: Duration) {
+        self.exhausted_dispatching = None;
         if notice.kind == Kind::QuotaExhausted
             && let Target::Provider(provider) = &notice.target
             && let Some(state) = self.exhausted_queued.remove(provider)
@@ -742,6 +757,7 @@ impl Controller {
     }
 
     pub fn finish(&mut self) -> Option<Target> {
+        self.exhausted_dispatching = None;
         self.shown_at = None;
         self.active.take().map(|n| n.target)
     }
@@ -946,6 +962,46 @@ mod tests {
         c.finish();
         assert!(c.exhausted_memory_to_save().is_some());
         assert_eq!(shown_over(&mut c, &s, 20, 7_200), 0);
+    }
+
+    /// 셸 호출 중에는 잠금이 풀려 있어 다음 읽기가 끼어들 수 있다. 표시 중인 알림을
+    /// 그 읽기가 다시 대기열에 넣으면 같은 '모두 한도 도달'이 두 번 보인다.
+    #[test]
+    fn exhausted_reread_while_the_shell_call_is_in_flight_never_queues_it_again() {
+        let s = exhausted_pool(&["a", "b"]);
+        let exhausted_pending = |c: &Controller| {
+            c.pending
+                .iter()
+                .filter(|n| n.kind == Kind::QuotaExhausted)
+                .count()
+        };
+
+        // 셸이 표시에 성공한다: 모두 합쳐 한 번만 보인다.
+        let mut c = Controller::default();
+        observe(&mut c, &s, 0);
+        let notice = c.dispatch(Duration::ZERO, || None).expect("queued");
+        assert_eq!(notice.kind, Kind::QuotaExhausted);
+        observe(&mut c, &s, 5);
+        assert_eq!(exhausted_pending(&c), 0, "in flight, not queued again");
+        c.shown(&notice, Duration::from_secs(5));
+        c.finish();
+        assert!(c.exhausted_memory_to_save().is_some());
+        assert_eq!(shown_over(&mut c, &s, 10, 7_200), 0);
+
+        // 셸이 거절한다: 다음 읽기에서 한 번만 다시 넣고, 한 번 보인다.
+        let mut c = Controller::default();
+        observe(&mut c, &s, 0);
+        let refused = c.dispatch(Duration::ZERO, || None).expect("queued");
+        assert_eq!(refused.kind, Kind::QuotaExhausted);
+        observe(&mut c, &s, 5);
+        assert_eq!(exhausted_pending(&c), 0, "in flight, not queued again");
+        c.finish();
+        assert!(c.exhausted_memory_to_save().is_none());
+        observe(&mut c, &s, 10);
+        assert_eq!(exhausted_pending(&c), 1, "re-queued once after refusal");
+        observe(&mut c, &s, 15);
+        assert_eq!(exhausted_pending(&c), 1);
+        assert_eq!(shown_over(&mut c, &s, 20, 7_200), 1);
     }
 
     #[test]
