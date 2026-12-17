@@ -2921,10 +2921,11 @@ mod tests {
     fn d41_reserve_blocked_row_shows_chip_floor_and_low_bar() {
         let mut a = base("a");
         a["windows"] = json!([
-            window("5h", 72., "2026-10-22T00:00:00Z"),
+            window("5h", 65., "2026-10-22T00:00:00Z"),
             window("7d", 40., "2026-10-25T00:00:00Z")
         ]);
-        a["reserve_5h"] = json!(30);
+        // 35% left is Ok without a reserve; a 40% reserve makes it Low.
+        a["reserve_5h"] = json!(40);
         a["reserve_blocked"] = json!(true);
         let v = view(vec![a.clone()], 0);
         let row = &codex(&v).rows[0];
@@ -2936,7 +2937,7 @@ mod tests {
         let week = lines.iter().find(|l| l.window.raw.name == "7d").unwrap();
         assert_eq!(
             (five.reserve_floor, five.bar_tone),
-            (Some(30), BarTone::Low)
+            (Some(40), BarTone::Low)
         );
         assert_eq!((week.reserve_floor, week.bar_tone), (None, BarTone::Ok));
         // Without the block or the reserve the row is unchanged.
