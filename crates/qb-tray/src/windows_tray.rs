@@ -213,10 +213,9 @@ fn publish_read(read: super::client::TrayRead) -> Result<()> {
     let presentation = read.snapshot.presentation()?;
     let core_ok = matches!(&read.health, super::client::CoreHealth::Healthy(_));
     let attention = qb_tray::badge(&rows, core_ok) != qb_tray::Badge::Normal;
-    notices()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .snapshot(
+    let memory = {
+        let mut notices = notices().lock().unwrap_or_else(|e| e.into_inner());
+        notices.snapshot(
             &presentation,
             core_ok,
             attention,
@@ -224,6 +223,16 @@ fn publish_read(read: super::client::TrayRead) -> Result<()> {
             now,
             elapsed(),
         );
+        notices.exhausted_memory_to_save()
+    };
+    // Callers are worker tasks, never the UI thread. A failed write only means
+    // a later tray restart may announce the unchanged state once more.
+    if let Some(memory) = memory
+        && let Ok(home) = qb_core::home()
+        && crate::tray_preferences::save_notice_memory(&home, memory).is_err()
+    {
+        tracing::warn!("Could not save tray notice memory");
+    }
     *model().lock().unwrap_or_else(|e| e.into_inner()) = (rows, read.snapshot.0.version, core_ok);
     *LAST_SUCCESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     invalidate_model();

@@ -429,6 +429,7 @@ The tray computes nothing that the core does not expose. The following are addit
 - Use the same vocabulary as the flyout. `<acct>` is the short name as in §6.3.
 - Times follow §14.
 - Debounce: one notification per account and kind per 30 min. A situation change (for example credits → all exhausted) is a new kind.
+- Exception, "all accounts reached their limit" (including the per-model variant): one notification per provider per unchanged state, not per account and not every 30 min. The state is the set of limited alertable accounts, the earliest reset (to the minute) and its account, and whether it is model-limited. A changed state is announced once, no sooner than 30 min after the previous one. The state ends when an account becomes usable or no limited alertable account remains; the next exhaustion is announced again. A core context that briefly disappears and returns is the same state. The tray keeps the last announced state per provider as an opaque digest in `state/tray-notices.json` (atomic write; a missing or broken file is empty), so a tray restart does not repeat an unchanged state.
 - Clicking a notification opens the flyout scrolled to that account's row, with its menu closed. The aggregate notifications open it at the top.
 - Tokens, keys and upstream bodies never appear.
 - This table supersedes the wording in `.sandbox/briefs/R1-tray.2-notifications.md` only where it differs: "내일" times, "켜기", "오류로 끝납니다".

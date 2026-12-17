@@ -90,6 +90,10 @@ impl Worker {
         let thread = std::thread::Builder::new().name("quota-baton-tray-io".into()).spawn(move || {
             qb_tray::i18n::set_language(language);
             if let Ok(home) = qb_core::home() {
+                // Restore before the first read so an unchanged "all accounts
+                // reached their limit" state is not announced again.
+                let memory = crate::tray_preferences::load_notice_memory(&home);
+                super::notices().lock().unwrap_or_else(|e| e.into_inner()).restore_exhausted(memory);
                 let preferences = crate::tray_preferences::load(&home);
                 let mut session = super::session().lock().unwrap_or_else(|e| e.into_inner());
                 // A late startup read must never replace a choice already made

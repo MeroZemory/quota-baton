@@ -1,6 +1,8 @@
-//! Worker-only, per-home tray preferences. No account data is persisted here.
+//! Worker-only, per-home tray preferences and notice memory. No account data is
+//! persisted here: notice memory holds only provider names and opaque digests.
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::Path,
@@ -23,26 +25,30 @@ fn directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
+/// Bounded read of a regular file directly under `<home>/state`. Missing,
+/// linked, oversized or unreadable files read as absent.
+fn read_state_file(home: &Path, name: &str, limit: usize) -> Option<Vec<u8>> {
+    let state = home.join("state");
+    if !directory(home) || !directory(&state) {
+        return None;
+    }
+    let path = state.join(name);
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
 pub(crate) fn load(home: &Path) -> Preferences {
     let read = || -> Option<Preferences> {
-        let state = home.join("state");
-        if !directory(home) || !directory(&state) {
-            return None;
-        }
-        let path = state.join("tray-ui.json");
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(path)
-            .ok()?
-            .take(4097)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > 4096 {
-            return None;
-        }
+        let bytes = read_state_file(home, "tray-ui.json", 4096)?;
         let file: File = serde_json::from_slice(&bytes).ok()?;
         (file.schema == 1).then_some(Preferences {
             excluded_expanded: file.excluded_expanded,
@@ -61,6 +67,21 @@ fn save_with_counter(
     preferences: Preferences,
     next: &AtomicU64,
 ) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(&File {
+        schema: 1,
+        excluded_expanded: preferences.excluded_expanded,
+    })?;
+    write_state_file(home, "tray-ui.json", "tray-ui", &bytes, next)
+}
+
+/// Atomic replace of `<home>/state/<name>` through a fresh temporary file.
+fn write_state_file(
+    home: &Path,
+    name: &str,
+    temporary_prefix: &str,
+    bytes: &[u8],
+    next: &AtomicU64,
+) -> std::io::Result<()> {
     if !directory(home) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
@@ -73,18 +94,14 @@ fn save_with_counter(
     if !directory(&state) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let path = state.join("tray-ui.json");
+    let path = state.join(name);
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let bytes = serde_json::to_vec(&File {
-        schema: 1,
-        excluded_expanded: preferences.excluded_expanded,
-    })?;
     let mut created = None;
     for _ in 0..8 {
         let path = state.join(format!(
-            ".tray-ui-{}-{}.tmp",
+            ".{temporary_prefix}-{}-{}.tmp",
             std::process::id(),
             next.fetch_add(1, Ordering::Relaxed)
         ));
@@ -103,7 +120,7 @@ fn save_with_counter(
     }
     let (temporary, mut file) = created.ok_or(std::io::ErrorKind::AlreadyExists)?;
     let result = (|| {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)
@@ -112,6 +129,52 @@ fn save_with_counter(
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+const NOTICE_MEMORY: &str = "tray-notices.json";
+
+/// Last announced "all accounts reached their limit" state per provider, as
+/// opaque digests. Kept separate from `tray-ui.json` so either file can be
+/// lost or rejected without affecting the other.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoticeFile {
+    schema: u8,
+    exhausted: BTreeMap<String, String>,
+}
+
+fn valid_notice_memory(memory: &BTreeMap<String, String>) -> bool {
+    memory.iter().all(|(provider, digest)| {
+        matches!(provider.as_str(), "claude" | "codex")
+            && digest.len() == 32
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// A missing, corrupt or unknown file is empty memory.
+pub(crate) fn load_notice_memory(home: &Path) -> BTreeMap<String, String> {
+    read_state_file(home, NOTICE_MEMORY, 4096)
+        .and_then(|bytes| serde_json::from_slice::<NoticeFile>(&bytes).ok())
+        .filter(|file| file.schema == 1 && valid_notice_memory(&file.exhausted))
+        .map(|file| file.exhausted)
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_notice_memory(
+    home: &Path,
+    exhausted: BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if !valid_notice_memory(&exhausted) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let bytes = serde_json::to_vec(&NoticeFile {
+        schema: 1,
+        exhausted,
+    })?;
+    write_state_file(home, NOTICE_MEMORY, "tray-notices", &bytes, &NEXT)
 }
 
 #[cfg(test)]
@@ -151,6 +214,43 @@ mod tests {
             assert!(!load(home.path()).excluded_expanded);
             assert_eq!(fs::read(&path)?, bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn notice_memory_survives_restart_and_broken_files_read_as_empty() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        assert!(load_notice_memory(home.path()).is_empty());
+        let memory = BTreeMap::from([(
+            "codex".to_owned(),
+            "0123456789abcdef0123456789abcdef".to_owned(),
+        )]);
+        save_notice_memory(home.path(), memory.clone())?;
+        assert_eq!(load_notice_memory(home.path()), memory);
+        // The preferences file is independent.
+        assert!(!load(home.path()).excluded_expanded);
+        let path = home.path().join("state/tray-notices.json");
+        for bytes in [
+            b"{".as_slice(),
+            br#"{"schema":2,"exhausted":{}}"#,
+            br#"{"schema":1,"exhausted":{"codex":"cx-account-id"}}"#,
+            br#"{"schema":1,"exhausted":{"other":"0123456789abcdef0123456789abcdef"}}"#,
+            br#"{"schema":1,"exhausted":{},"account":"unexpected"}"#,
+        ] {
+            fs::write(&path, bytes)?;
+            assert!(load_notice_memory(home.path()).is_empty());
+        }
+        // Account data is never written.
+        assert!(
+            save_notice_memory(
+                home.path(),
+                BTreeMap::from([("codex".to_owned(), "cx-account-id".to_owned())])
+            )
+            .is_err()
+        );
+        save_notice_memory(home.path(), BTreeMap::new())?;
+        assert!(load_notice_memory(home.path()).is_empty());
+        assert_eq!(fs::read_dir(home.path().join("state"))?.count(), 1);
         Ok(())
     }
 
