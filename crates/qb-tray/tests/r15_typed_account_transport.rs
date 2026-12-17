@@ -40,7 +40,8 @@ fn account(source: Value) -> Value {
         "windows":[{"name":"7d","used_pct":37.5,"reset_at":null,"observed_at":null,"status":null}],
         "credits":{"has_credits":null,"unlimited":false,"balance":12.5},
         "last_used_at":null,"bound_sessions":4,"token_expires_at":null,"drain":false,
-        "allow_credits":true,"refresh_attention":true,"active_sessions":2,"spread_threshold":3
+        "allow_credits":true,"reserve_5h":0,"reserve_7d":0,"reserve_blocked":false,
+        "refresh_attention":true,"active_sessions":2,"spread_threshold":3
     });
     account["source"] = source;
     account

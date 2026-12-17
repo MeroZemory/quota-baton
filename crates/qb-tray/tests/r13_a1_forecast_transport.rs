@@ -166,9 +166,16 @@ fn r15_live_complete_account_keeps_required_keys_and_rejects_malformed_fields() 
         serde_json::to_value(decoded).unwrap()["accounts"][0],
         account
     );
-    assert_eq!(account.as_object().unwrap().len(), 32);
-    // A missing required nullable member must not silently become null.
-    for key in account.as_object().unwrap().keys() {
+    assert_eq!(account.as_object().unwrap().len(), 35);
+    // A missing required nullable member must not silently become null. The
+    // reserve fields are emitted by every current core but default for older
+    // cores (qb-proto `reserve_fields_default_for_older_cores_and_remain_numeric`).
+    for key in account.as_object().unwrap().keys().filter(|key| {
+        !matches!(
+            key.as_str(),
+            "reserve_5h" | "reserve_7d" | "reserve_blocked"
+        )
+    }) {
         let mut missing = account.clone();
         missing.as_object_mut().unwrap().remove(key);
         assert!(
