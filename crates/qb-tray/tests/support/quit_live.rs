@@ -529,3 +529,37 @@ fn quit_live_installer_close_wins_over_an_open_confirm() -> Result<()> {
     ensure!(live.recorded()?.is_empty(), "WM_CLOSE sent a shutdown");
     Ok(())
 }
+
+/// Review S1: holding Enter after the phrase never quits. The first key-down
+/// moves focus to [quit]; the auto-repeats that follow are not a press.
+#[test]
+#[ignore = "spawned synthetic Windows core/tray; tray-quit live scenario"]
+fn quit_live_held_enter_does_not_quit() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = Live::start_recorded("quit-held-enter")?;
+    let (dialog, phrase) = live.open_confirm()?;
+    let field = item(dialog, FIELD)?;
+    let quit = item(dialog, QUIT)?;
+    type_text(field, phrase);
+    post(field, WM_KEYDOWN, VK_RETURN, 1)?;
+    thread::sleep(Duration::from_millis(300));
+    for _ in 0..5 {
+        post(quit, WM_KEYDOWN, VK_RETURN, (1 << 30) | 1)?;
+        thread::sleep(Duration::from_millis(40));
+    }
+    thread::sleep(Duration::from_millis(600));
+    ensure!(
+        unsafe { IsWindow(Some(dialog)) }.as_bool(),
+        "a held Enter closed the dialog"
+    );
+    live.alive()?;
+    ensure!(live.recorded()?.is_empty(), "a held Enter sent a shutdown");
+    post(item(dialog, IDCANCEL)?, BM_CLICK, 0, 0)?;
+    let pid = live.tray_pid()?;
+    wait_for(Duration::from_secs(2), || {
+        dialogs(pid).is_empty().then_some(())
+    })
+    .context("cancel did not close the confirmation")?;
+    live.alive()?;
+    Ok(())
+}

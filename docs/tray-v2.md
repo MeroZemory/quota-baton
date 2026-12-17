@@ -343,13 +343,14 @@ A separate native window (dialog template 264) built on the reset dialogs' style
 | Instruction | `계속하려면 아래에 ‘종료합니다’를 직접 입력하세요.` | `To continue, type “quit” below.` |
 | Hint, paste refused | `붙여넣기는 쓸 수 없습니다. 직접 입력하세요.` | `Pasting is turned off. Type the phrase.` |
 | Hint, wrong keyboard mode | `영문으로 입력되고 있습니다. 한/영 키를 누른 뒤 다시 입력하세요.` | `You are typing in Korean. Press the 한/영 key, then type again.` |
+| Hint, Enter on an unfinished phrase | `아직 다 입력하지 않았습니다. ‘종료합니다’를 끝까지 입력하세요.` | `Not finished yet. Type “quit” in full.` |
 | Hint, Enter on a wrong phrase | `문구가 다릅니다. ‘종료합니다’를 그대로 입력하세요.` | `That does not match. Type “quit” exactly.` |
 | Buttons | `취소`, `종료` (red label) | `Cancel`, `Quit` |
 
   The 30 is `QUIT_DRAIN_SECS`, the same constant sent as `drain_timeout_secs`.
-- **Phrase.** `종료합니다` or `quit`, compared after: full-width forms to ASCII and U+3000 to a space; conjoining jamo composed to syllables; both ends trimmed; ASCII lowercased. Interior spaces, punctuation, a prefix or suffix, and the other language's phrase do not match. The field holds at most 32 characters. [종료] is enabled while the text matches and the text is checked again when it is activated.
+- **Phrase.** `종료합니다` or `quit`, compared after: full-width forms to ASCII and U+3000 to a space; conjoining jamo composed to syllables; both ends trimmed; ASCII lowercased. Interior spaces, punctuation, a prefix or suffix, and the other language's phrase do not match. The field holds at most 32 characters. [종료] is enabled while the text matches and the text is checked again when it is activated. The syllable an input method is still composing counts: a plain EDIT leaves it out of its text, so the compared text adds the IMM composition at the caret unless the field already shows it as the selection. A correct start of the phrase (its last syllable may still lack the final consonant) gets the "unfinished" hint, anything else the "wrong phrase" hint.
 - **Paste.** `WM_PASTE` (Ctrl+V, Shift+Insert, tools) and the context menu are dropped, with the paste hint. Programmatic text setting and synthetic keystrokes are not blocked (input methods and accessibility tools use them).
-- **Keys.** Enter in the field moves focus to [종료] when the text matches, shows the mismatch hint when it does not, and never quits; Enter on [종료] quits, on [취소] cancels. Esc, Alt+F4 or the caption close button cancel. Tab order: field, [취소], [종료].
+- **Keys.** Enter in the field moves focus to [종료] when the text matches, shows the mismatch hint when it does not, and never quits; Enter on [종료] quits, on [취소] cancels; an auto-repeated Enter (a held key) is ignored on [종료], so holding Enter after the phrase never quits. Esc, Alt+F4 or the caption close button cancel. Tab order: field, [취소], [종료].
 - **After a confirmed quit.** One `POST /admin/v1/lifecycle/shutdown` with `drain_timeout_secs` 30. Accepted, or no core listening (connection refused): the tray exits 0. Any other failure shows the existing message box and keeps the tray.
 
 ## 9. Buttons

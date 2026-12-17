@@ -47,6 +47,22 @@ pub fn canonical(input: &str) -> String {
     text.trim_matches(char::is_whitespace).to_ascii_lowercase()
 }
 
+/// The field text as the user sees it while an input method composes. A plain
+/// EDIT may leave the composing syllable out of its text (the Korean IME on a
+/// Win32 EDIT does), so it is inserted at the caret, unless the field already
+/// shows it inline as the selection. `selection` is in UTF-16 units.
+pub fn with_composition(text: &[u16], selection: (usize, usize), composition: &[u16]) -> String {
+    let end = selection.1.min(text.len());
+    let start = selection.0.min(end);
+    if composition.is_empty() || &text[start..end] == composition {
+        return String::from_utf16_lossy(text);
+    }
+    let mut composed = text[..end].to_vec();
+    composed.extend_from_slice(composition);
+    composed.extend_from_slice(&text[end..]);
+    String::from_utf16_lossy(&composed)
+}
+
 /// True only for the configured language's phrase.
 pub fn matches(input: &str, language: UiLanguage) -> bool {
     canonical(input) == phrase(language)
@@ -58,11 +74,32 @@ pub enum Hint {
     None,
     PasteRefused,
     WrongKeyboardMode,
+    /// Enter on a correct start of the phrase that is not complete yet.
+    Unfinished,
     Mismatch,
 }
 
 fn hangul(c: char) -> bool {
     matches!(c as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF)
+}
+
+/// True when `text` is the phrase cut short. The last syllable may still lack
+/// the phrase syllable's final consonant, as while a Korean IME composes it.
+fn unfinished(text: &str, phrase: &str) -> bool {
+    let (text, phrase): (Vec<char>, Vec<char>) = (text.chars().collect(), phrase.chars().collect());
+    let Some((&last, head)) = text.split_last() else {
+        return false;
+    };
+    if text.len() > phrase.len() || head != &phrase[..head.len()] {
+        return false;
+    }
+    let target = phrase[head.len()];
+    let syllable = |c: char| (0xAC00..=0xD7A3).contains(&(c as u32));
+    last == target
+        || (syllable(last)
+            && syllable(target)
+            && (last as u32 - 0xAC00).is_multiple_of(28)
+            && (last as u32 - 0xAC00) / 28 == (target as u32 - 0xAC00) / 28)
 }
 
 /// Hint priority: refused paste, wrong keyboard mode, Enter on a mismatch.
@@ -83,7 +120,11 @@ pub fn hint(
     if wrong_mode {
         Hint::WrongKeyboardMode
     } else if enter_on_mismatch && !text.is_empty() && text != phrase(language) {
-        Hint::Mismatch
+        if unfinished(&text, phrase(language)) {
+            Hint::Unfinished
+        } else {
+            Hint::Mismatch
+        }
     } else {
         Hint::None
     }
@@ -135,14 +176,70 @@ mod tests {
         assert!(!matches(&padded, En));
     }
 
+    /// Review M1: the composing syllable counts, exactly once.
+    #[test]
+    fn a_composing_syllable_counts_once() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let typed = w("종료합니");
+        // Left out of the text, caret at the end: inserted.
+        assert_eq!(with_composition(&typed, (4, 4), &w("다")), "종료합니다");
+        assert!(matches(&with_composition(&typed, (4, 4), &w("다")), Ko));
+        // Shown inline as the selection: not doubled.
+        let inline = w("종료합니다");
+        assert_eq!(with_composition(&inline, (4, 5), &w("다")), "종료합니다");
+        // Caret in the middle, and no composition at all.
+        assert_eq!(
+            with_composition(&w("종합니다"), (1, 1), &w("료")),
+            "종료합니다"
+        );
+        assert_eq!(with_composition(&typed, (4, 4), &[]), "종료합니");
+        // A selection that is not the composition is kept, the composition
+        // goes to the caret (selection end).
+        assert_eq!(
+            with_composition(&w("종료합니"), (0, 4), &w("다")),
+            "종료합니다"
+        );
+        // Out-of-range selections never panic.
+        assert_eq!(with_composition(&typed, (9, 7), &w("다")), "종료합니다");
+    }
+
+    /// Review S2: an unfinished correct phrase is not called wrong.
+    #[test]
+    fn an_unfinished_phrase_is_not_a_mismatch() {
+        for input in [
+            "종",
+            "조",
+            "종료",
+            "종료합",
+            "종료합니",
+            "종료하",
+            " 종료합니 ",
+        ] {
+            assert_eq!(hint(input, Ko, false, true), Hint::Unfinished, "{input:?}");
+        }
+        for input in ["q", "qu", "QUI", " qui"] {
+            assert_eq!(hint(input, En, false, true), Hint::Unfinished, "{input:?}");
+        }
+        for input in ["종료합니다다", "종료함", "종료 합", "료", "주"] {
+            assert_eq!(hint(input, Ko, false, true), Hint::Mismatch, "{input:?}");
+        }
+        for input in ["quix", "uit", "quitt", "q u"] {
+            assert_eq!(hint(input, En, false, true), Hint::Mismatch, "{input:?}");
+        }
+        assert_eq!(hint("종료", Ko, false, false), Hint::None);
+    }
+
     #[test]
     fn hints_follow_their_priority() {
         assert_eq!(hint("", Ko, false, false), Hint::None);
         assert_eq!(hint("종료", Ko, true, true), Hint::PasteRefused);
         assert_eq!(hint("whdfy", Ko, false, true), Hint::WrongKeyboardMode);
         assert_eq!(hint("벼ㅑㅅ", En, false, true), Hint::WrongKeyboardMode);
-        assert_eq!(hint("종료", Ko, false, true), Hint::Mismatch);
-        assert_eq!(hint("qui", En, false, true), Hint::Mismatch);
+        assert_eq!(hint("종료", Ko, false, true), Hint::Unfinished);
+        assert_eq!(hint("qui", En, false, true), Hint::Unfinished);
+        assert_eq!(hint("종", Ko, false, true), Hint::Unfinished);
+        assert_eq!(hint("하", Ko, false, true), Hint::Mismatch);
+        assert_eq!(hint("quix", En, false, true), Hint::Mismatch);
         assert_eq!(hint("종료", Ko, false, false), Hint::None);
         assert_eq!(hint("종료합니다", Ko, false, true), Hint::None);
         assert_eq!(hint("", Ko, false, true), Hint::None);

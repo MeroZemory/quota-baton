@@ -22,7 +22,10 @@ use windows::{
                 NotificationKind_ActionAborted, NotificationProcessing_ImportantMostRecent,
                 UiaHostProviderFromHwnd, UiaRaiseNotificationEvent,
             },
-            Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, IsWindowEnabled},
+            Input::{
+                Ime::{GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext},
+                KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, IsWindowEnabled},
+            },
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -43,9 +46,13 @@ const QUIT: i32 = 207;
 const ENTER: i32 = 208;
 const TEMPLATE: usize = 264;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
+const EM_GETSEL: u32 = 0x00B0;
 const VK_INSERT: usize = 0x2D;
 const VK_SHIFT: i32 = 0x10;
 const CTRL_V: usize = 0x16;
+const VK_RETURN: usize = 0x0D;
+/// lParam bit 30 of a key message: the key was already down (auto-repeat).
+const KEY_WAS_DOWN: isize = 1 << 30;
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(super) enum Answer {
@@ -93,6 +100,7 @@ struct Text {
     instruction: &'static str,
     paste: &'static str,
     wrong_mode: &'static str,
+    unfinished: &'static str,
     mismatch: &'static str,
     cancel: &'static str,
     quit: &'static str,
@@ -110,6 +118,7 @@ fn text(language: UiLanguage) -> Text {
             instruction: "To continue, type “quit” below.",
             paste: "Pasting is turned off. Type the phrase.",
             wrong_mode: "You are typing in Korean. Press the 한/영 key, then type again.",
+            unfinished: "Not finished yet. Type “quit” in full.",
             mismatch: "That does not match. Type “quit” exactly.",
             cancel: "Cancel",
             quit: "Quit",
@@ -125,6 +134,7 @@ fn text(language: UiLanguage) -> Text {
             instruction: "계속하려면 아래에 ‘종료합니다’를 직접 입력하세요.",
             paste: "붙여넣기는 쓸 수 없습니다. 직접 입력하세요.",
             wrong_mode: "영문으로 입력되고 있습니다. 한/영 키를 누른 뒤 다시 입력하세요.",
+            unfinished: "아직 다 입력하지 않았습니다. ‘종료합니다’를 끝까지 입력하세요.",
             mismatch: "문구가 다릅니다. ‘종료합니다’를 그대로 입력하세요.",
             cancel: "취소",
             quit: "종료",
@@ -138,6 +148,7 @@ impl Text {
             Hint::None => "",
             Hint::PasteRefused => self.paste,
             Hint::WrongKeyboardMode => self.wrong_mode,
+            Hint::Unfinished => self.unfinished,
             Hint::Mismatch => self.mismatch,
         }
     }
@@ -159,7 +170,35 @@ impl Prompt {
         // a match.
         let mut input = [0u16; 64];
         let len = unsafe { GetDlgItemTextW(hwnd, EDIT, &mut input) } as usize;
-        String::from_utf16_lossy(&input[..len.min(input.len())])
+        let text = &input[..len.min(input.len())];
+        let Ok(edit) = (unsafe { GetDlgItem(Some(hwnd), EDIT) }) else {
+            return String::from_utf16_lossy(text);
+        };
+        // Review M1: the syllable a Korean IME is still composing is not in
+        // the EDIT text; count it where the caret is (`with_composition`).
+        let (mut start, mut end) = (0u32, 0u32);
+        let mut composing = [0u16; 16];
+        let mut composed = 0;
+        unsafe {
+            SendMessageW(
+                edit,
+                EM_GETSEL,
+                Some(WPARAM(&mut start as *mut u32 as usize)),
+                Some(LPARAM(&mut end as *mut u32 as isize)),
+            );
+            let context = ImmGetContext(edit);
+            if !context.is_invalid() {
+                let bytes = ImmGetCompositionStringW(
+                    context,
+                    GCS_COMPSTR,
+                    Some(composing.as_mut_ptr().cast()),
+                    std::mem::size_of_val(&composing) as u32,
+                );
+                composed = (bytes.max(0) as usize / 2).min(composing.len());
+                let _ = ImmReleaseContext(edit, context);
+            }
+        }
+        quit_phrase::with_composition(text, (start as usize, end as usize), &composing[..composed])
     }
 
     fn matches(&self, hwnd: HWND) -> bool {
@@ -267,6 +306,42 @@ unsafe extern "system" fn edit_proc(
         if msg == WM_CONTEXTMENU {
             return LRESULT(0);
         }
+        // Composing changes what the user sees but sends no EN_CHANGE: refresh
+        // so [종료] enables on the last jamo without another key.
+        if matches!(msg, WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION) {
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            if let Ok(dialog) = GetParent(hwnd)
+                && let Some(p) = prompt_of(dialog)
+            {
+                p.refresh(dialog);
+            }
+            return result;
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+/// Review S1: holding Enter must not quit. The dialog manager turns every Enter
+/// key-down, auto-repeats included, into the default command, so a held Enter
+/// would first move focus to [종료] and then press it. [종료] claims a repeated
+/// Enter instead; a button ignores Enter, so only a fresh key-down quits.
+unsafe extern "system" fn quit_button_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_GETDLGCODE
+            && let Some(key) = (lp.0 as *const MSG).as_ref()
+            && key.message == WM_KEYDOWN
+            && key.wParam.0 == VK_RETURN
+            && key.lParam.0 & KEY_WAS_DOWN != 0
+        {
+            return LRESULT(DefSubclassProc(hwnd, msg, wp, lp).0 | DLGC_WANTMESSAGE as isize);
+        }
         DefSubclassProc(hwnd, msg, wp, lp)
     }
 }
@@ -333,7 +408,7 @@ fn layout(hwnd: HWND, p: &Prompt) -> windows::core::Result<()> {
         y += 38 + 6;
         // Reserve the tallest hint so the window never resizes when one shows.
         let mut hint_height = 0;
-        for value in [t.paste, t.wrong_mode, t.mismatch] {
+        for value in [t.paste, t.wrong_mode, t.unfinished, t.mismatch] {
             hint_height = hint_height.max(measure(hwnd, &s, value, Font::Small, inner)?);
         }
         SetDlgItemTextW(hwnd, HINT, PCWSTR(wide(t.hint(p.hint.get())).as_ptr()))?;
@@ -363,6 +438,8 @@ fn initialize(hwnd: HWND, p: &Prompt) -> windows::core::Result<()> {
         let edit = GetDlgItem(Some(hwnd), EDIT)?;
         SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(32)), None);
         SetWindowSubclass(edit, Some(edit_proc), 1, 0).ok()?;
+        let quit = GetDlgItem(Some(hwnd), QUIT)?;
+        SetWindowSubclass(quit, Some(quit_button_proc), 7, 0).ok()?;
         // The tray resolves its theme asynchronously; check the palette while open.
         if SetTimer(Some(hwnd), 1, 500, None) == 0 {
             return Err(windows::core::Error::from_thread());
@@ -494,6 +571,86 @@ mod tests {
         } else {
             Answer::Cancel
         };
+        if mode.ends_with("-ime") {
+            // SAFETY: a thread timer on this thread fires inside the modal loop.
+            unsafe { SetTimer(None, 0, 300, Some(ime_tick)) };
+        }
         assert_eq!(Prompt::new(language).show(None), expected);
+        if mode.ends_with("-ime") {
+            let (text, enabled) = IME.with(|r| r.take()).expect("the IME probe did not run");
+            println!("edit text while composing: {text:?}; [quit] enabled: {enabled}");
+            assert!(
+                enabled,
+                "[quit] stayed disabled while the IME composed the last syllable"
+            );
+        }
+    }
+
+    thread_local! {
+        static IME: std::cell::RefCell<Option<(String, bool)>> = const { std::cell::RefCell::new(None) };
+        static STAGE: Cell<u8> = const { Cell::new(0) };
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadKeyboardLayoutW(id: PCWSTR, flags: u32) -> isize;
+    }
+
+    /// Review M1 probe: type "종료합니", then let the Korean IME compose "다"
+    /// without committing it, and record whether [종료] is enabled.
+    unsafe extern "system" fn ime_tick(_: HWND, _: u32, id: usize, _: u32) {
+        use windows::Win32::UI::Input::{
+            Ime::{ImmSetCompositionStringW, ImmSetOpenStatus, SCS_SETSTR},
+            KeyboardAndMouse::SetFocus,
+        };
+        unsafe {
+            let dialog = HWND(OPEN.with(|o| o.get()) as *mut _);
+            let (Ok(edit), Ok(quit)) = (
+                GetDlgItem(Some(dialog), EDIT),
+                GetDlgItem(Some(dialog), QUIT),
+            ) else {
+                return;
+            };
+            if STAGE.replace(STAGE.get() + 1) == 0 {
+                for unit in "종료합니".encode_utf16() {
+                    SendMessageW(edit, WM_CHAR, Some(WPARAM(unit as usize)), Some(LPARAM(1)));
+                }
+                let korean = wide("00000412");
+                assert_ne!(
+                    LoadKeyboardLayoutW(PCWSTR(korean.as_ptr()), 1),
+                    0,
+                    "Korean layout"
+                );
+                let _ = SetFocus(Some(edit));
+                let context = ImmGetContext(edit);
+                assert!(!context.is_invalid(), "no input context");
+                let _ = ImmSetOpenStatus(context, true);
+                let syllable = wide("다");
+                assert!(
+                    ImmSetCompositionStringW(
+                        context,
+                        SCS_SETSTR,
+                        Some(syllable.as_ptr().cast()),
+                        2,
+                        None,
+                        0
+                    )
+                    .as_bool(),
+                    "the IME refused the composition"
+                );
+                let _ = ImmReleaseContext(edit, context);
+                return;
+            }
+            let mut text = [0u16; 64];
+            let len = GetWindowTextW(edit, &mut text) as usize;
+            IME.with(|r| {
+                *r.borrow_mut() = Some((
+                    String::from_utf16_lossy(&text[..len]),
+                    IsWindowEnabled(quit).as_bool(),
+                ))
+            });
+            let _ = KillTimer(None, id);
+            let _ = EndDialog(dialog, CANCEL as isize);
+        }
     }
 }

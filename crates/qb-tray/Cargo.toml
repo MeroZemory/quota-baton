@@ -25,7 +25,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-windows = { workspace = true, features = ["Win32_UI_Controls"] }
+windows = { workspace = true, features = ["Win32_UI_Controls", "Win32_UI_Input_Ime"] }
 windows-numerics.workspace = true
 
 [features]
