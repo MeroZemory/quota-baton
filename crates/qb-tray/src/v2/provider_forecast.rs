@@ -102,11 +102,22 @@ pub(super) fn line(
                 left.strip_suffix(" 남음").unwrap_or(&left)
             )
         });
-    } else if summary.subscription == SubscriptionOutlook::NoExhaustionBeforeReset {
-        result.push_str(if english {
-            " · no exhaustion before reset"
+    } else if summary.subscription == SubscriptionOutlook::Exhausted {
+        let n = summary.exhausted;
+        result.push_str(&if english {
+            format!(
+                " · subscription limit reached on {n} account{}",
+                if n == 1 { "" } else { "s" }
+            )
         } else {
-            " · 초기화 전 소진 없음"
+            format!(" · {n}개 계정 구독 한도 소진")
+        });
+    } else if summary.subscription == SubscriptionOutlook::NoExhaustionBeforeReset {
+        result.push_str(match (english, summary.exhausted > 0) {
+            (true, true) => " · no further exhaustion before reset",
+            (false, true) => " · 초기화 전 추가 소진 없음",
+            (true, false) => " · no exhaustion before reset",
+            (false, false) => " · 초기화 전 소진 없음",
         });
     } else {
         result.push_str(if english {
@@ -535,6 +546,104 @@ mod tests {
     }
 
     #[test]
+    fn spent_subscription_keeps_credit_pace_and_other_accounts_measurement_separate() {
+        let mut weekly = window("7d", Some(0));
+        weekly.used_pct = 100.;
+        weekly.recent_pct_per_hour = None;
+        weekly.outcome = ForecastOutcome::Exhausted;
+        let mut spent = account("spent", vec![weekly]);
+        spent["plan"] = json!("prolite");
+        spent["allow_credits"] = json!(true);
+        spent["credits_in_use"] = json!(false);
+        spent["credits"] = json!({"balance":30000.,"has_credits":true,"unlimited":false});
+        spent["recent_credits_per_hour"] = json!(4000.);
+        let mut idle = window("5h", None);
+        idle.outcome = ForecastOutcome::NoFiniteForecast;
+        let mut other = account("other", vec![idle]);
+        other["pool_eligible"] = json!(false);
+        for language in [UiLanguage::Ko, UiLanguage::En] {
+            let english = language == UiLanguage::En;
+            let exhausted = if english {
+                "subscription limit reached on 1 account"
+            } else {
+                "1개 계정 구독 한도 소진"
+            };
+            let measuring = if english {
+                "next exhaustion: Measuring"
+            } else {
+                "다음 소진: 측정 중"
+            };
+            let paid = if english {
+                "credits continue on spent"
+            } else {
+                "spent 크레딧으로 계속 사용"
+            };
+            let view = project(vec![spent.clone(), other.clone()], Some(1), language, now());
+            let line = &view.summaries[1].forecast_line;
+            assert!(line.contains(exhausted), "{line}");
+            assert!(!line.contains(measuring), "{line}");
+            assert!(!line.contains(paid), "{line}");
+            assert!(
+                line.contains(if english {
+                    "1 account measuring"
+                } else {
+                    "1개 계정 측정 중"
+                }),
+                "{line}"
+            );
+            let row = view.sections[1]
+                .rows
+                .iter()
+                .find(|r| r.raw.id == "spent")
+                .unwrap();
+            assert_eq!(row.windows[0].remaining, Some(0));
+            let credits = row.credits.as_ref().unwrap();
+            assert!(!credits.actually_serving);
+            assert!(
+                credits.text.contains(if english {
+                    "4,000/hour"
+                } else {
+                    "시간당 4,000 차감"
+                }),
+                "{}",
+                credits.text
+            );
+
+            let mut confirmed = spent.clone();
+            confirmed["credits_in_use"] = json!(true);
+            let view = project(vec![confirmed], Some(1), language, now());
+            let line = &view.summaries[1].forecast_line;
+            assert!(
+                line.contains(exhausted) && line.contains(paid) && !line.contains(measuring),
+                "{line}"
+            );
+            let mut available = other.clone();
+            available["pool_eligible"] = json!(true);
+            let view = project(vec![spent.clone(), available], Some(2), language, now());
+            let line = &view.summaries[1].forecast_line;
+            assert!(
+                line.contains(measuring) && !line.contains(exhausted),
+                "{line}"
+            );
+            let view = project(
+                vec![spent.clone(), account("safe", vec![window("5h", None)])],
+                Some(2),
+                language,
+                now(),
+            );
+            let line = &view.summaries[1].forecast_line;
+            assert!(
+                line.contains(if english {
+                    "no further exhaustion before reset"
+                } else {
+                    "초기화 전 추가 소진 없음"
+                }),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn r163_exhausted_account_needs_no_rate_samples_and_counts_as_measured() {
         let mut exhausted = window("7d", None);
         exhausted.used_pct = 100.;
@@ -602,6 +711,16 @@ mod tests {
                 let reverse = project(accounts, Some(0), language, now());
                 let text = &forward.summaries[1].forecast_line;
                 assert_eq!(text, &reverse.summaries[1].forecast_line);
+                if forward.raw.accounts.len() == 2 {
+                    assert!(
+                        text.contains(if english {
+                            "subscription limit reached on 2 accounts"
+                        } else {
+                            "2개 계정 구독 한도 소진"
+                        }),
+                        "{text}"
+                    );
+                }
                 let expected = format!(
                     "{} {}",
                     if english {

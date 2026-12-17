@@ -1118,11 +1118,25 @@ pub(crate) fn provider_list_line(
                 )
             });
         }
-        SubscriptionOutlook::NoExhaustionBeforeReset => result.push_str(if english {
-            " · no exhaustion before reset"
-        } else {
-            " · 초기화 전 소진 없음"
-        }),
+        SubscriptionOutlook::Exhausted => {
+            let n = summary.exhausted;
+            result.push_str(&if english {
+                format!(
+                    " · subscription limit reached on {n} account{}",
+                    if n == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(" · {n}개 계정 구독 한도 소진")
+            });
+        }
+        SubscriptionOutlook::NoExhaustionBeforeReset => {
+            result.push_str(match (english, summary.exhausted > 0) {
+                (true, true) => " · no further exhaustion before reset",
+                (false, true) => " · 초기화 전 추가 소진 없음",
+                (true, false) => " · no exhaustion before reset",
+                (false, false) => " · 초기화 전 소진 없음",
+            })
+        }
         SubscriptionOutlook::Unknown => result.push_str(if english {
             " · next exhaustion: Measuring"
         } else {
@@ -2268,6 +2282,57 @@ mod r13f_provider_list_tests {
             );
             assert!(!line.contains("next out:"));
             assert!(line.contains("1 of 1 usable")); // Authoritative count never forecast-derived.
+        }
+    }
+    #[test]
+    fn subscription_exhaustion_does_not_imply_credit_continuation() {
+        let mut a = row("spent");
+        let mut estimates = Forecasts::default();
+        estimates.observe(
+            "spent",
+            "5h",
+            100.,
+            Some(now() + chrono::Duration::hours(3)),
+            now(),
+        );
+        a["windows"][0]["used_pct"] = json!(100.);
+        a["usage_forecast"] = json!(estimates.view("spent", now(), None));
+        a["allow_credits"] = json!(true);
+        a["credits"] = json!({"balance":30000.,"has_credits":true});
+        a["credits_in_use"] = json!(false);
+        for english in [true, false] {
+            let spent = if english {
+                "subscription limit reached on 1 account"
+            } else {
+                "1개 계정 구독 한도 소진"
+            };
+            let measuring = if english {
+                "next exhaustion: Measuring"
+            } else {
+                "다음 소진: 측정 중"
+            };
+            let paid = if english {
+                "credits continue on spent"
+            } else {
+                "spent 크레딧으로 계속 사용"
+            };
+            let line = codex(Some(&snapshot(vec![a.clone()], json!(1))), &[], english);
+            assert!(
+                line.contains(spent) && !line.contains(measuring) && !line.contains(paid),
+                "{line}"
+            );
+            let mut confirmed = a.clone();
+            confirmed["credits_in_use"] = json!(true);
+            let line = codex(Some(&snapshot(vec![confirmed], json!(1))), &[], english);
+            assert!(
+                line.contains(spent) && !line.contains(measuring) && line.contains(paid),
+                "{line}"
+            );
+            let offline = codex(None, std::slice::from_ref(&a), english);
+            assert!(
+                !offline.contains(spent) && !offline.contains(paid),
+                "{offline}"
+            );
         }
     }
     #[test]

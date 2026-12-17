@@ -48,6 +48,9 @@ pub struct NextExhaustion {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubscriptionOutlook {
     Unknown,
+    /// Every usable account is already at its subscription limit. With no
+    /// usable accounts, require that fact for every active, non-drained row.
+    Exhausted,
     NoExhaustionBeforeReset,
     Next(NextExhaustion),
 }
@@ -89,6 +92,9 @@ pub struct ProviderSummary {
     pub configured: usize,
     pub usable: Option<u64>,
     pub coverage: MeasuredCoverage,
+    /// Active, non-drained accounts at an observed limit, including cooling
+    /// accounts. An exhausted subscription does not establish paid serving.
+    pub exhausted: usize,
     pub subscription: SubscriptionOutlook,
     pub earliest_recovery: Option<DateTime<Utc>>,
     /// Stable display-name/id order; callers can show the first name and count.
@@ -156,18 +162,22 @@ pub fn summarize(
             measured: 0,
             total: 0,
         },
+        exhausted: 0,
         subscription: SubscriptionOutlook::Unknown,
         earliest_recovery: None,
         credit_continuations: Vec::new(),
         pooled_runway: PooledRunway::Unavailable,
     };
     let mut next: Option<NextExhaustion> = None;
+    let mut usable = 0u64;
+    let mut exhausted_usable = 0u64;
     let mut safe_usable = 0u64;
     for account in accounts {
         if account.user_state != UserState::Active || account.drain {
             continue;
         }
         result.coverage.total += 1;
+        usable += u64::from(account.usable);
         // Reject a future DTO, but age all other estimates at the caller's time.
         let forecast = account.forecast.filter(|f| f.as_of <= now).map(|f| {
             let mut f = f.clone();
@@ -181,6 +191,9 @@ pub fn summarize(
             .filter(|w| w.outcome == ForecastOutcome::Exhausted)
             .and_then(|w| w.reset_at)
         {
+            // Count this fact even when paid credits also keep the account usable.
+            result.exhausted += 1;
+            exhausted_usable += u64::from(account.usable);
             recovery = Some(recovery.map_or(at, |previous| previous.max(at)));
         }
         if let Some(at) = recovery {
@@ -236,7 +249,15 @@ pub fn summarize(
                 .map_or(next.reset_at, |at| at.min(next.reset_at)),
         );
         SubscriptionOutlook::Next(next)
-    } else if eligible.is_some_and(|n| n > 0 && n == safe_usable) {
+    } else if eligible != Some(usable) {
+        // Individual forecasts remain useful without a complete pool, but an
+        // unknown or inconsistent membership cannot support an all-clear.
+        SubscriptionOutlook::Unknown
+    } else if (usable > 0 && exhausted_usable == usable)
+        || (usable == 0 && result.exhausted > 0 && result.exhausted == result.coverage.total)
+    {
+        SubscriptionOutlook::Exhausted
+    } else if safe_usable > 0 && safe_usable + exhausted_usable == usable {
         SubscriptionOutlook::NoExhaustionBeforeReset
     } else {
         SubscriptionOutlook::Unknown
@@ -401,7 +422,121 @@ mod tests {
             }
         );
         assert_eq!(result.earliest_recovery, Some(at(180)));
+        assert_eq!(result.exhausted, 2);
+        assert_eq!(result.subscription, SubscriptionOutlook::Exhausted);
         assert_eq!(result, summary(&[b, a], Some(0)));
+    }
+
+    #[test]
+    fn already_exhausted_accounts_leave_the_next_forecast_to_other_usable_accounts() {
+        let spent = forecast(vec![
+            window(18000, ForecastOutcome::Measuring, 0, 60),
+            window(604800, ForecastOutcome::Exhausted, 0, 180),
+        ]);
+        let unknown = forecast(vec![window(
+            18000,
+            ForecastOutcome::NoFiniteForecast,
+            0,
+            60,
+        )]);
+        let safe = forecast(vec![window(
+            18000,
+            ForecastOutcome::NoExhaustionBeforeReset,
+            0,
+            60,
+        )]);
+        let next = forecast(vec![window(18000, ForecastOutcome::Exhaustion, 15, 90)]);
+        let a = account("spent", Some(&spent));
+        let mut b = account("other", Some(&unknown));
+        b.usable = false;
+        let result = summary(&[a, b], Some(1));
+        assert_eq!(result.subscription, SubscriptionOutlook::Exhausted);
+        assert_eq!(result.exhausted, 1);
+        assert_eq!(
+            result.coverage,
+            MeasuredCoverage {
+                measured: 1,
+                total: 2
+            }
+        );
+        assert_eq!(result.earliest_recovery, Some(at(180)));
+        for eligible in [None, Some(0), Some(2)] {
+            assert_eq!(
+                summary(&[a, b], eligible).subscription,
+                SubscriptionOutlook::Unknown
+            );
+        }
+        b.usable = true;
+        for eligible in [Some(1), Some(2)] {
+            assert_eq!(
+                summary(&[a, b], eligible).subscription,
+                SubscriptionOutlook::Unknown
+            );
+        }
+        b.forecast = Some(&safe);
+        assert_eq!(
+            summary(&[a, b], Some(2)).subscription,
+            SubscriptionOutlook::NoExhaustionBeforeReset
+        );
+        assert_eq!(
+            summary(&[a, b], Some(1)).subscription,
+            SubscriptionOutlook::Unknown
+        );
+        b.forecast = Some(&next);
+        let result = summary(&[a, b], Some(2));
+        assert!(
+            matches!(&result.subscription, SubscriptionOutlook::Next(n) if n.account.id == "other" && n.at == at(15))
+        );
+        assert_eq!(result.earliest_recovery, Some(at(90)));
+        assert_eq!(result, summary(&[b, a], Some(2)));
+    }
+
+    #[test]
+    fn zero_usable_requires_exhaustion_evidence_for_every_active_account() {
+        let spent = forecast(vec![window(18000, ForecastOutcome::Exhausted, 0, 60)]);
+        let mut a = account("spent", Some(&spent));
+        a.usable = false;
+        let mut b = account("unknown", None);
+        b.usable = false;
+        assert_eq!(
+            summary(&[a, b], Some(0)).subscription,
+            SubscriptionOutlook::Unknown
+        );
+        b.drain = true;
+        assert_eq!(
+            summary(&[a, b], Some(0)).subscription,
+            SubscriptionOutlook::Exhausted
+        );
+        assert_eq!(
+            summary(&[b], Some(0)).subscription,
+            SubscriptionOutlook::Unknown
+        );
+    }
+
+    #[test]
+    fn subscription_exhaustion_and_paid_serving_require_independent_evidence() {
+        let spent = forecast(vec![window(604800, ForecastOutcome::Exhausted, 0, 90)]);
+        let mut a = account("spent", Some(&spent));
+        a.allow_credits = true;
+        a.credits_unlimited = Some(true);
+        let result = summary(&[a], Some(1));
+        assert_eq!(result.subscription, SubscriptionOutlook::Exhausted);
+        assert!(result.credit_continuations.is_empty());
+        a.credits_in_use = true;
+        let result = summary(&[a], Some(1));
+        assert_eq!(result.subscription, SubscriptionOutlook::Exhausted);
+        assert_eq!(
+            result.credit_continuations[0].runway,
+            CreditRunway::Unlimited
+        );
+        let claude = summarize(Provider::Claude, &[a], Some(1), now());
+        assert_eq!(claude.subscription, SubscriptionOutlook::Exhausted);
+        assert!(claude.credit_continuations.is_empty());
+        let reset = summarize(Provider::Codex, &[a], Some(1), at(90));
+        assert_eq!(reset.subscription, SubscriptionOutlook::Unknown);
+        assert_eq!(reset.exhausted, 0);
+        assert_eq!(reset.earliest_recovery, None);
+        assert_eq!(reset.credit_continuations.len(), 1);
     }
 
     #[test]
