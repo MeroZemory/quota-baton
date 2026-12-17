@@ -161,7 +161,9 @@ The account menu hides the option to lift the hold while this protection is acti
 
 The hourly spending rate is calculated from changes in the account’s total credit balance. It needs at least ten minutes of readings and two balance drops within the past 30 minutes. A detected top-up restarts measurement.
 
-The published v0.8.6 release does not preserve these readings across restarts. Builds from the current source reuse recent quota and credit readings from `state/usage-forecast-v1.json` unless the file is missing, damaged or stale.
+Starting with v0.9.0, quota-baton resumes estimates after a restart using recent readings from `state/usage-forecast-v1.json`. If the file is missing, damaged or stale, measurement starts over.
+
+If you select **Refresh usage** too soon, the tray shows how long to wait before trying again. The default interval is five minutes per account. A failed check can extend the wait. You can keep working while you wait if the account is available.
 
 </details>
 
