@@ -59,9 +59,7 @@ impl ReserveWatch {
                     let key = (block.weekly, block.cause, block.reset_at);
                     if previous == Some(key) {
                         let tracked = states.get_mut(&account.id).expect("tracked state");
-                        if block.cause != ReserveCause::Crossed
-                            && !tracked.warned
-                            && now - tracked.since > stale_after
+                        if !block.crossed() && !tracked.warned && now - tracked.since > stale_after
                         {
                             tracked.warned = true;
                             tracing::warn!(

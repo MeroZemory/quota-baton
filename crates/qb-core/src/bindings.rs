@@ -3144,6 +3144,7 @@ impl BindingTable {
                 pinned,
                 request_bytes,
                 hold_timed_out,
+                refreshed: observations.refreshed,
                 now,
                 label: reason,
             };

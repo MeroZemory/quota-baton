@@ -37,6 +37,20 @@ impl Fixture {
         age: Duration,
         reset: DateTime<Utc>,
     ) -> Account {
+        self.account_with(provider, name, weekly, 30, used, age, reset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn account_with(
+        &self,
+        provider: Provider,
+        name: &str,
+        weekly: bool,
+        floor: u8,
+        used: f64,
+        age: Duration,
+        reset: DateTime<Utc>,
+    ) -> Account {
         let mut account = crate::accounts::health::tests::fixture();
         if provider == Provider::Claude {
             account.provider = Provider::Claude;
@@ -50,9 +64,9 @@ impl Fixture {
         }
         account.id = account.identity.id();
         if weekly {
-            account.reserve_7d = 30;
+            account.reserve_7d = floor;
         } else {
-            account.reserve_5h = 30;
+            account.reserve_5h = floor;
         }
         let account = self
             .runtime
@@ -231,5 +245,33 @@ async fn d41_refused_move_off_a_reserve_answers_row_14_at_the_earlier_deadline()
                 .await
                 .is_none()
         );
+    }
+}
+
+/// Review should-fix 3: a 100 % reserve never ends by itself. With nothing
+/// else eligible the account is unusable for routing: the row 15 terminal 400,
+/// never a 429 that the client would retry forever.
+#[tokio::test]
+async fn d41_full_reserve_answers_row_15_not_a_retry_loop() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        for weekly in [false, true] {
+            let f = Fixture::new();
+            let now = Utc::now();
+            f.account_with(
+                provider,
+                "full",
+                weekly,
+                100,
+                10.0,
+                Duration::seconds(5),
+                now + Duration::hours(2),
+            );
+            for websocket in [false, true] {
+                let label = format!("{provider:?} weekly={weekly} ws={websocket}");
+                let response = f.runtime.unavailable_known(provider, websocket, None).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+                assert!(response.headers().get("retry-after").is_none(), "{label}");
+            }
+        }
     }
 }

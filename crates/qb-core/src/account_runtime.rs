@@ -3679,6 +3679,11 @@ impl AccountRuntime {
             return None;
         }
         let block = a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)?;
+        // A 100 % reserve never ends by itself: the account is unusable for
+        // routing (row 15), not a limit to retry against (D41).
+        if block.cause == crate::accounts::health::ReserveCause::Full {
+            return None;
+        }
         let until = block
             .reset_at
             .filter(|reset| {
@@ -3924,7 +3929,7 @@ impl AccountRuntime {
         } else {
             if candidates.iter().any(|a| {
                 a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)
-                    .is_some()
+                    .is_some_and(|block| block.cause != crate::accounts::health::ReserveCause::Full)
             }) {
                 tracing::warn!(
                     provider = provider.as_str(),

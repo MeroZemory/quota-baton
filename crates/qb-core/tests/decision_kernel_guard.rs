@@ -1969,7 +1969,7 @@ const RESERVE_SEAMS: &[(&str, &str)] = &[
     self.reserve_slots().any(|(weekly, floor)| {
         let state = reserve_slot(self.provider, snapshot, weekly, floor, now, 600);
         match state.block {
-            Some(block) => block.cause != ReserveCause::Crossed,
+            Some(block) => !matches!(block.cause, ReserveCause::Crossed | ReserveCause::Full),
             None => state.refresh,
         }
     })
@@ -1982,9 +1982,24 @@ const RESERVE_SEAMS: &[(&str, &str)] = &[
     snapshot: Option<&serde_json::Value>,
     now: DateTime<Utc>,
 ) -> Option<ReserveBlock> {
-    self.reserve_slots().find_map(|(weekly, floor)| {
-        reserve_slot(self.provider, snapshot, weekly, floor, now, 900).block
-    })
+    let end = |block: &ReserveBlock| {
+        (
+            block.crossed(),
+            block.reset_at.is_none(),
+            block.reset_at.unwrap_or(now),
+        )
+    };
+    self.reserve_slots()
+        .filter_map(|(weekly, floor)| {
+            reserve_slot(self.provider, snapshot, weekly, floor, now, 900).block
+        })
+        .reduce(|first, next| {
+            if end(&next) > end(&first) {
+                next
+            } else {
+                first
+            }
+        })
 }"#,
     ),
     (
@@ -2052,22 +2067,27 @@ const RESERVE_SEAMS: &[(&str, &str)] = &[
     (
         "ReserveBlock",
         r#"pub(crate) fn identity(&self) -> (bool, Option<DateTime<Utc>>, bool) {
-    (
-        self.weekly,
-        self.reset_at,
-        matches!(self.cause, ReserveCause::Crossed | ReserveCause::Expired),
-    )
+    (self.weekly, self.reset_at, self.crossed())
 }"#,
     ),
     (
         "ReserveBlock",
         r#"pub(crate) fn crossed(&self) -> bool {
-    matches!(self.cause, ReserveCause::Crossed | ReserveCause::Expired)
+    matches!(
+        self.cause,
+        ReserveCause::Crossed | ReserveCause::Expired | ReserveCause::Full
+    )
 }"#,
     ),
     (
         "ReserveBlock",
-        r#"pub(crate) fn movable(&self, strict: bool, hold_secs: u64, now: DateTime<Utc>) -> bool {
+        r#"pub(crate) fn movable(
+    &self,
+    strict: bool,
+    hold_secs: u64,
+    refreshed: bool,
+    now: DateTime<Utc>,
+) -> bool {
     if strict {
         return false;
     }
@@ -2075,8 +2095,9 @@ const RESERVE_SEAMS: &[(&str, &str)] = &[
         ReserveCause::Crossed | ReserveCause::Expired => self
             .reset_at
             .is_none_or(|reset| (reset - now).num_seconds().unsigned_abs() > hold_secs),
-        ReserveCause::Stale => true,
-        ReserveCause::Missing => self.observed,
+        ReserveCause::Full => true,
+        ReserveCause::Stale => refreshed,
+        ReserveCause::Missing => refreshed && self.observed,
     }
 }"#,
     ),
@@ -2123,6 +2144,12 @@ const RESERVE_SEAMS: &[(&str, &str)] = &[
         }),
         refresh: true,
     };
+    if floor >= 100 {
+        return ReserveSlot {
+            refresh: false,
+            ..blocked(ReserveCause::Full, None, None)
+        };
+    }
     let Some(windows) = snapshot.and_then(|s| s["windows"].as_array()) else {
         return blocked(ReserveCause::Missing, None, None);
     };

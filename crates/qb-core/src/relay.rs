@@ -1599,6 +1599,7 @@ impl RelayState {
             );
             let hold_allowed = !completion.reset_hold_used;
             let hold_timed_out = completion.reset_hold_timed_out;
+            let usage_prepolled = completion.usage_prepolled;
             let root_hint = completion.root_hint().cloned();
             let admit = admit.clone();
             let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1632,6 +1633,7 @@ impl RelayState {
                             crate::bindings::MoveObservations {
                                 source: source_observed,
                                 target: target_observed,
+                                refreshed: usage_prepolled,
                             },
                             pinned.as_deref(),
                             bytes,

@@ -102,6 +102,9 @@ impl Observation {
 pub(crate) struct Observations {
     pub source: Observation,
     pub target: Observation,
+    /// This request already refreshed usage (the pre-poll ran). Stale or
+    /// missing C7.5 evidence moves a bound group only after that (D41/M1).
+    pub refreshed: bool,
 }
 
 impl Observations {
@@ -109,6 +112,15 @@ impl Observations {
         Self {
             source: observation,
             target: observation,
+            refreshed: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_refresh(self) -> Self {
+        Self {
+            refreshed: true,
+            ..self
         }
     }
 

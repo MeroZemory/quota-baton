@@ -1,6 +1,8 @@
 #![cfg(windows)]
 
 //! C7/C8 regressions through loopback HTTP and the runtime admin router.
+#[path = "support/d41_reserve_relay.rs"]
+mod d41_reserve_relay;
 #[path = "support/n5c_launch_http.rs"]
 mod n5c_launch_http;
 #[path = "support/routing_http.rs"]
@@ -215,6 +217,14 @@ impl Harness {
     }
 
     async fn restart_with_fixture(self, edit: impl FnOnce(&Path)) -> Self {
+        self.restart_with_config(edit, |_| {}).await
+    }
+
+    async fn restart_with_config(
+        self,
+        edit: impl FnOnce(&Path),
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
         self.state.bindings.flush().unwrap();
         self.obs.flush().unwrap();
         let Self {
@@ -262,6 +272,7 @@ impl Harness {
         config.server.admin_port = 0;
         config.upstream.anthropic_base = fake.url.clone();
         config.upstream.codex_base = fake.url.clone();
+        configure(&mut config);
         let obs = Arc::new(Observability::new(&home, None).unwrap());
         let state = Arc::new(
             RelayState::new(

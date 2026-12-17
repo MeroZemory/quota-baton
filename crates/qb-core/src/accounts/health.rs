@@ -717,6 +717,9 @@ pub(crate) enum ReserveCause {
     /// The reset time has passed, yet a reading taken after it still shows the
     /// reserve crossed (reporting lag): blocked until the next observation.
     Expired,
+    /// The whole window is reserved (100 %): never dispatched through QB, so
+    /// routing treats the account as unusable, not as a limit that resets.
+    Full,
 }
 
 impl ReserveCause {
@@ -726,6 +729,7 @@ impl ReserveCause {
             Self::Stale => "stale",
             Self::Missing => "missing",
             Self::Expired => "expired",
+            Self::Full => "full",
         }
     }
 }
@@ -751,24 +755,30 @@ impl ReserveBlock {
     /// (account, window, reset_at, crossed|evidence-missing). The remaining
     /// percentage is excluded so one incident is shared by every leaving group.
     pub(crate) fn identity(&self) -> (bool, Option<DateTime<Utc>>, bool) {
-        (
-            self.weekly,
-            self.reset_at,
-            matches!(self.cause, ReserveCause::Crossed | ReserveCause::Expired),
-        )
+        (self.weekly, self.reset_at, self.crossed())
     }
 
     /// A crossing is changed source evidence that can override the ping-pong
     /// guard once; stale or missing evidence is an absence, never fresh.
     pub(crate) fn crossed(&self) -> bool {
-        matches!(self.cause, ReserveCause::Crossed | ReserveCause::Expired)
+        matches!(
+            self.cause,
+            ReserveCause::Crossed | ReserveCause::Expired | ReserveCause::Full
+        )
     }
 
     /// D41/A': whether this block alone may move a bound group. `strict`
     /// groups never move, a block within `hold_secs` of its window reset is a
-    /// hold, and missing evidence moves only once a quota reading exists (the
-    /// first poll answers before any move).
-    pub(crate) fn movable(&self, strict: bool, hold_secs: u64, now: DateTime<Utc>) -> bool {
+    /// hold, and stale or missing evidence moves only after this request has
+    /// refreshed usage and the evidence is still insufficient (`refreshed`);
+    /// missing evidence also needs a quota reading to exist at all.
+    pub(crate) fn movable(
+        &self,
+        strict: bool,
+        hold_secs: u64,
+        refreshed: bool,
+        now: DateTime<Utc>,
+    ) -> bool {
         if strict {
             return false;
         }
@@ -776,8 +786,9 @@ impl ReserveBlock {
             ReserveCause::Crossed | ReserveCause::Expired => self
                 .reset_at
                 .is_none_or(|reset| (reset - now).num_seconds().unsigned_abs() > hold_secs),
-            ReserveCause::Stale => true,
-            ReserveCause::Missing => self.observed,
+            ReserveCause::Full => true,
+            ReserveCause::Stale => refreshed,
+            ReserveCause::Missing => refreshed && self.observed,
         }
     }
 
@@ -802,6 +813,7 @@ impl ReserveBlock {
     pub(crate) fn detail(&self) -> String {
         let name = self.window();
         match (self.cause, self.remaining) {
+            (ReserveCause::Full, _) => format!("{name} reserve 100% (never dispatched)"),
             (ReserveCause::Crossed | ReserveCause::Expired, Some(remaining)) => format!(
                 "{name} remaining {remaining:.0}% <= reserve {}%",
                 self.reserve
@@ -848,6 +860,12 @@ fn reserve_slot(
         }),
         refresh: true,
     };
+    if floor >= 100 {
+        return ReserveSlot {
+            refresh: false,
+            ..blocked(ReserveCause::Full, None, None)
+        };
+    }
     let Some(windows) = snapshot.and_then(|s| s["windows"].as_array()) else {
         return blocked(ReserveCause::Missing, None, None);
     };
@@ -977,22 +995,40 @@ impl Account {
         self.reserve_slots().any(|(weekly, floor)| {
             let state = reserve_slot(self.provider, snapshot, weekly, floor, now, 600);
             match state.block {
-                Some(block) => block.cause != ReserveCause::Crossed,
+                Some(block) => !matches!(block.cause, ReserveCause::Crossed | ReserveCause::Full),
                 None => state.refresh,
             }
         })
     }
 
-    /// The first protected window that blocks dispatch now (5h before 7d), or
-    /// None when C7.5 does not block this account.
+    /// The protected window that keeps this account blocked longest, or None
+    /// when C7.5 does not block it. A crossing outlasts stale or missing
+    /// evidence; of two crossings the later reset wins, so a near 5h reset is
+    /// never a hold while the 7d reserve still blocks after it. Ties keep 5h
+    /// before 7d.
     pub(crate) fn reserve_block(
         &self,
         snapshot: Option<&serde_json::Value>,
         now: DateTime<Utc>,
     ) -> Option<ReserveBlock> {
-        self.reserve_slots().find_map(|(weekly, floor)| {
-            reserve_slot(self.provider, snapshot, weekly, floor, now, 900).block
-        })
+        let end = |block: &ReserveBlock| {
+            (
+                block.crossed(),
+                block.reset_at.is_none(),
+                block.reset_at.unwrap_or(now),
+            )
+        };
+        self.reserve_slots()
+            .filter_map(|(weekly, floor)| {
+                reserve_slot(self.provider, snapshot, weekly, floor, now, 900).block
+            })
+            .reduce(|first, next| {
+                if end(&next) > end(&first) {
+                    next
+                } else {
+                    first
+                }
+            })
     }
 
     /// C7 reset hold for a crossed reserve (D41/A'): the window resets within
@@ -2110,7 +2146,8 @@ pub(crate) mod tests {
     }
 
     /// D41/A': strict never moves, a block within the hold bound of its reset
-    /// holds, stale evidence moves, missing evidence moves only with a reading.
+    /// holds, stale evidence moves after a refresh, missing evidence moves only
+    /// after a refresh and with a reading, a full reserve always moves.
     #[test]
     fn d41_reserve_block_movability() {
         let now = Utc::now();
@@ -2122,14 +2159,42 @@ pub(crate) mod tests {
             reset_at: reset.map(|s| now + Duration::seconds(s)),
             observed,
         };
-        assert!(block(ReserveCause::Crossed, Some(3600), true).movable(false, 60, now));
-        assert!(!block(ReserveCause::Crossed, Some(3600), true).movable(true, 60, now));
-        assert!(!block(ReserveCause::Crossed, Some(30), true).movable(false, 60, now));
-        assert!(!block(ReserveCause::Expired, Some(-30), true).movable(false, 60, now));
-        assert!(block(ReserveCause::Expired, Some(-3600), true).movable(false, 60, now));
-        assert!(block(ReserveCause::Stale, Some(3600), true).movable(false, 60, now));
-        assert!(block(ReserveCause::Missing, None, true).movable(false, 60, now));
-        assert!(!block(ReserveCause::Missing, None, false).movable(false, 60, now));
+        for refreshed in [false, true] {
+            let movable = |b: ReserveBlock, strict| b.movable(strict, 60, refreshed, now);
+            assert!(movable(
+                block(ReserveCause::Crossed, Some(3600), true),
+                false
+            ));
+            assert!(!movable(
+                block(ReserveCause::Crossed, Some(3600), true),
+                true
+            ));
+            assert!(!movable(
+                block(ReserveCause::Crossed, Some(30), true),
+                false
+            ));
+            assert!(!movable(
+                block(ReserveCause::Expired, Some(-30), true),
+                false
+            ));
+            assert!(movable(
+                block(ReserveCause::Expired, Some(-3600), true),
+                false
+            ));
+            assert!(movable(block(ReserveCause::Full, None, true), false));
+            assert!(!movable(block(ReserveCause::Full, None, true), true));
+            // M1: stale or missing evidence moves only after this request's
+            // usage refresh left it insufficient.
+            assert_eq!(
+                movable(block(ReserveCause::Stale, Some(3600), true), false),
+                refreshed
+            );
+            assert_eq!(
+                movable(block(ReserveCause::Missing, None, true), false),
+                refreshed
+            );
+            assert!(!movable(block(ReserveCause::Missing, None, false), false));
+        }
         // The move identity ignores the remaining percentage.
         let mut other = block(ReserveCause::Crossed, Some(3600), true);
         other.remaining = Some(2.0);

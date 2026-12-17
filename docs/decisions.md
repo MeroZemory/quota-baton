@@ -1091,3 +1091,9 @@ Decisions:
 - Reserve transitions are visible as activity events with cause, remaining, reserve and overshoot, and as log lines; the tray marks a reserve-blocked account.
 
 The reserve stays a soft stop: requests already running and usage outside QB can take the window below it. The cost of the reserve is one batch of rereads per 5h window when groups leave the account at the reserve.
+
+Follow-up after the implementation review (`.sandbox/reviews/2026-12-18-reserve-move-fix.md`, 2026-12-18):
+- Stale or missing evidence moves a bound group only after the request's own usage pre-poll left it insufficient (review M1, option a). Before this, a reload after PC sleep or a stop longer than 15 minutes made every persisted reading stale, and the first request of each bound group moved it with a full reread although the account was still above its reserve. A Codex launch, which has no request pre-poll, keeps the earlier rule.
+- When both reserves block, the longer block decides, so a near 5h reset is no hold while the 7d reserve still blocks.
+- A reserve of 100 is permanent for routing: the account is unusable (row 15 when nothing else is eligible), not a limit answered with a 429 every 30 seconds or at each reset.
+- Clock skew. `observed_at` comes from the local clock and `reset_at` from the provider. With the local clock behind by d seconds, a lagging reading taken in the first d seconds after a reset counts as taken before it and unblocks the account; with the clock ahead by d, the reserve ends d seconds early. Both are bounded by the system clock synchronisation (normally under one second), so no margin was added.

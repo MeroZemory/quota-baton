@@ -177,7 +177,8 @@ fn r14_old_ready_destination_before_departure_cannot_prove_recovery() {
             &cs,
             MoveObservations {
                 source: source_observed,
-                target: old_observed
+                target: old_observed,
+                refreshed: false,
             },
             later,
             &calls
@@ -200,7 +201,8 @@ fn r14_old_ready_destination_before_departure_cannot_prove_recovery() {
             &cs,
             MoveObservations {
                 source: source_observed,
-                target: recovered_observed
+                target: recovered_observed,
+                refreshed: false,
             },
             later,
             &calls
@@ -700,6 +702,19 @@ fn d41_next(
     hold_allowed: bool,
     now: DateTime<Utc>,
 ) -> Decision {
+    d41_next_after(table, key, cs, hold_allowed, true, now)
+}
+
+/// `refreshed`: this request already ran its usage pre-poll (D41/M1).
+fn d41_next_after(
+    table: &Arc<BindingTable>,
+    key: &str,
+    cs: &[Candidate],
+    hold_allowed: bool,
+    refreshed: bool,
+    now: DateTime<Utc>,
+) -> Decision {
+    let observations = MoveObservations::same(MoveObservation::before_collection());
     table.choose_with_hold_at_admitted_proof(
         Provider::Claude,
         Some(key),
@@ -707,7 +722,11 @@ fn d41_next(
         None,
         cs,
         cs,
-        MoveObservations::same(MoveObservation::before_collection()),
+        if refreshed {
+            observations.after_refresh()
+        } else {
+            observations
+        },
         None,
         100,
         hold_allowed,
@@ -806,6 +825,87 @@ fn d41_missing_reserve_evidence_without_any_reading_does_not_move() {
         d41_next(&table, key, &cs, false, now),
         Decision::Selected { ref account, .. } if account == "cl-b8da25"
     ));
+}
+
+/// Review M1 (PC wake): stale or missing evidence never moves a group before
+/// this request has refreshed usage; the relay then polls and reselects.
+#[test]
+fn d41_stale_reserve_evidence_moves_only_after_this_requests_refresh() {
+    for weekly in [false, true] {
+        let root = fixture_dir();
+        let table = BindingTable::new(root.path(), RoutingConfig::default()).unwrap();
+        let mut cs = vec![
+            candidate("cl-b8da25", 10., 40, 3),
+            candidate("cl-a7d3f0", 20., 40, 3),
+        ];
+        if weekly {
+            cs[1].account.reserve_7d = 30;
+        } else {
+            cs[1].account.reserve_5h = 30;
+        }
+        let now = Utc::now();
+        let key = "claude:d41-wake";
+        assert_eq!(
+            selected(pick(&table, key, &cs, "cl-a7d3f0", now, |_| true)),
+            "cl-a7d3f0"
+        );
+        // The state was saved before a 40-minute sleep: every reading is stale.
+        let later = now + chrono::Duration::minutes(40);
+        for refreshed in [false, true] {
+            let decision = d41_next_after(&table, key, &cs, false, refreshed, later);
+            let moved =
+                matches!(&decision, Decision::Selected { account, .. } if account == "cl-b8da25");
+            assert_eq!(
+                moved, refreshed,
+                "weekly {weekly} refreshed {refreshed}: {decision:?}"
+            );
+            if !refreshed {
+                assert!(matches!(decision, Decision::None), "{decision:?}");
+                assert_eq!(table.current(Some(key)).as_deref(), Some("cl-a7d3f0"));
+            }
+        }
+    }
+}
+
+/// Review should-fix 4: with both reserves crossed, a near 5h reset is no hold
+/// while the 7d reserve still blocks after it; the group moves directly.
+#[test]
+fn d41_near_5h_reset_does_not_hold_while_the_7d_reserve_still_blocks() {
+    let key = "claude:d41-both";
+    let (_root, table, mut cs, now) = d41_arrived(false, key);
+    cs[1].account.reserve_7d = 30;
+    let near = d41_window(&mut cs[1], false);
+    near["used_pct"] = serde_json::json!(75.0);
+    near["reset_at"] = serde_json::json!(now + chrono::Duration::seconds(5));
+    d41_window(&mut cs[1], true)["used_pct"] = serde_json::json!(80.0);
+    let block = cs[1]
+        .account
+        .reserve_block(cs[1].quota.as_ref(), now)
+        .unwrap();
+    assert!(block.weekly, "the 7d block outlasts the 5h one");
+    d41_moved_back(d41_next(&table, key, &cs, true, now));
+}
+
+/// Review should-fix 3: a 100 % reserve never resets, so a bound group leaves
+/// it at once, with or without a refresh, and it is never a hold.
+#[test]
+fn d41_full_reserve_moves_a_bound_group_without_holding() {
+    for weekly in [false, true] {
+        let key = "claude:d41-full";
+        let (_root, table, mut cs, now) = d41_arrived(weekly, key);
+        if weekly {
+            cs[1].account.reserve_7d = 100;
+        } else {
+            cs[1].account.reserve_5h = 100;
+        }
+        let block = cs[1]
+            .account
+            .reserve_block(cs[1].quota.as_ref(), now)
+            .unwrap();
+        assert_eq!(block.cause, crate::accounts::health::ReserveCause::Full);
+        assert!(!cs[1].account.reserve_refresh_due(cs[1].quota.as_ref(), now));
+        d41_moved_back(d41_next_after(&table, key, &cs, true, false, now));
+    }
 }
 
 /// D41/A'(2): many groups leave one reserve-blocked source within ten minutes.

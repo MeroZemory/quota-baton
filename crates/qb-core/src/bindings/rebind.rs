@@ -36,6 +36,8 @@ pub(super) struct RebindContext<'a> {
     pub pinned: Option<&'a str>,
     pub request_bytes: u64,
     pub hold_timed_out: bool,
+    /// This request already refreshed usage (see `Observations::refreshed`).
+    pub refreshed: bool,
     pub now: DateTime<Utc>,
     pub label: &'a str,
 }
@@ -283,6 +285,7 @@ impl BindingTable {
                         proof.block().movable(
                             plan.settings.mode == crate::routing::Mode::Strict,
                             plan.settings.reset_wait_secs,
+                            cx.refreshed,
                             cx.now,
                         )
                     })
@@ -1066,6 +1069,7 @@ mod tests {
             pinned: None,
             request_bytes: 0,
             hold_timed_out: false,
+            refreshed: false,
             now,
             label: "forced",
         };
@@ -1171,6 +1175,7 @@ mod tests {
                 pinned: None,
                 request_bytes: 0,
                 hold_timed_out: false,
+                refreshed: false,
                 now,
                 label: caller_label,
             };
