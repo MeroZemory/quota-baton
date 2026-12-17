@@ -1,5 +1,7 @@
 //! Worker-only, per-home tray preferences and notice memory. No account data is
-//! persisted here: notice memory holds only provider names and opaque digests.
+//! persisted here: notice memory holds only provider names, opaque digests and
+//! the last announced reset times.
+use crate::notices::ExhaustedMemory;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -141,38 +143,46 @@ const NOTICE_MEMORY: &str = "tray-notices.json";
 struct NoticeFile {
     schema: u8,
     exhausted: BTreeMap<String, String>,
+    // Added after the first schema-1 files; older files simply have no reset times.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exhausted_reset: BTreeMap<String, i64>,
 }
 
-fn valid_notice_memory(memory: &BTreeMap<String, String>) -> bool {
-    memory.iter().all(|(provider, digest)| {
+fn valid_notice_memory(memory: &ExhaustedMemory) -> bool {
+    memory.digests.iter().all(|(provider, digest)| {
         matches!(provider.as_str(), "claude" | "codex")
             && digest.len() == 32
             && digest
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    }) && memory
+        .resets
+        .keys()
+        .all(|provider| memory.digests.contains_key(provider))
 }
 
 /// A missing, corrupt or unknown file is empty memory.
-pub(crate) fn load_notice_memory(home: &Path) -> BTreeMap<String, String> {
+pub(crate) fn load_notice_memory(home: &Path) -> ExhaustedMemory {
     read_state_file(home, NOTICE_MEMORY, 4096)
         .and_then(|bytes| serde_json::from_slice::<NoticeFile>(&bytes).ok())
-        .filter(|file| file.schema == 1 && valid_notice_memory(&file.exhausted))
-        .map(|file| file.exhausted)
+        .filter(|file| file.schema == 1)
+        .map(|file| ExhaustedMemory {
+            digests: file.exhausted,
+            resets: file.exhausted_reset,
+        })
+        .filter(valid_notice_memory)
         .unwrap_or_default()
 }
 
-pub(crate) fn save_notice_memory(
-    home: &Path,
-    exhausted: BTreeMap<String, String>,
-) -> std::io::Result<()> {
+pub(crate) fn save_notice_memory(home: &Path, memory: ExhaustedMemory) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if !valid_notice_memory(&exhausted) {
+    if !valid_notice_memory(&memory) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let bytes = serde_json::to_vec(&NoticeFile {
         schema: 1,
-        exhausted,
+        exhausted: memory.digests,
+        exhausted_reset: memory.resets,
     })?;
     write_state_file(home, NOTICE_MEMORY, "tray-notices", &bytes, &NEXT)
 }
@@ -220,11 +230,17 @@ mod tests {
     #[test]
     fn notice_memory_survives_restart_and_broken_files_read_as_empty() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
-        assert!(load_notice_memory(home.path()).is_empty());
-        let memory = BTreeMap::from([(
-            "codex".to_owned(),
-            "0123456789abcdef0123456789abcdef".to_owned(),
-        )]);
+        assert_eq!(load_notice_memory(home.path()), ExhaustedMemory::default());
+        let mut memory = ExhaustedMemory {
+            digests: BTreeMap::from([(
+                "codex".to_owned(),
+                "0123456789abcdef0123456789abcdef".to_owned(),
+            )]),
+            resets: BTreeMap::new(),
+        };
+        save_notice_memory(home.path(), memory.clone())?;
+        assert_eq!(load_notice_memory(home.path()), memory);
+        memory.resets.insert("codex".to_owned(), 4_070_908_800);
         save_notice_memory(home.path(), memory.clone())?;
         assert_eq!(load_notice_memory(home.path()), memory);
         // The preferences file is independent.
@@ -236,20 +252,31 @@ mod tests {
             br#"{"schema":1,"exhausted":{"codex":"cx-account-id"}}"#,
             br#"{"schema":1,"exhausted":{"other":"0123456789abcdef0123456789abcdef"}}"#,
             br#"{"schema":1,"exhausted":{},"account":"unexpected"}"#,
+            br#"{"schema":1,"exhausted":{},"exhausted_reset":{"codex":1}}"#,
+            br#"{"schema":1,"exhausted":{"codex":"0123456789abcdef0123456789abcdef"},"exhausted_reset":{"codex":"soon"}}"#,
         ] {
             fs::write(&path, bytes)?;
-            assert!(load_notice_memory(home.path()).is_empty());
+            assert_eq!(load_notice_memory(home.path()), ExhaustedMemory::default());
         }
+        // An older schema-1 file without reset times still loads.
+        fs::write(
+            &path,
+            br#"{"schema":1,"exhausted":{"codex":"0123456789abcdef0123456789abcdef"}}"#,
+        )?;
+        assert_eq!(load_notice_memory(home.path()).digests.len(), 1);
         // Account data is never written.
         assert!(
             save_notice_memory(
                 home.path(),
-                BTreeMap::from([("codex".to_owned(), "cx-account-id".to_owned())])
+                ExhaustedMemory {
+                    digests: BTreeMap::from([("codex".to_owned(), "cx-account-id".to_owned())]),
+                    resets: BTreeMap::new(),
+                }
             )
             .is_err()
         );
-        save_notice_memory(home.path(), BTreeMap::new())?;
-        assert!(load_notice_memory(home.path()).is_empty());
+        save_notice_memory(home.path(), ExhaustedMemory::default())?;
+        assert_eq!(load_notice_memory(home.path()), ExhaustedMemory::default());
         assert_eq!(fs::read_dir(home.path().join("state"))?.count(), 1);
         Ok(())
     }

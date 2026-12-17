@@ -225,13 +225,23 @@ fn publish_read(read: super::client::TrayRead) -> Result<()> {
         );
         notices.exhausted_memory_to_save()
     };
-    // Callers are worker tasks, never the UI thread. A failed write only means
-    // a later tray restart may announce the unchanged state once more.
+    // Callers are worker tasks, never the UI thread. Memory counts as saved only
+    // after a successful write, so a failed write is retried on the next read.
+    // Until then a tray restart may announce the unchanged state once more.
     if let Some(memory) = memory
         && let Ok(home) = qb_core::home()
-        && crate::tray_preferences::save_notice_memory(&home, memory).is_err()
     {
-        tracing::warn!("Could not save tray notice memory");
+        static SAVE_FAILED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if crate::tray_preferences::save_notice_memory(&home, memory.clone()).is_ok() {
+            SAVE_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+            notices()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .exhausted_memory_saved(memory);
+        } else if !SAVE_FAILED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!("Could not save tray notice memory; retrying on later reads");
+        }
     }
     *model().lock().unwrap_or_else(|e| e.into_inner()) = (rows, read.snapshot.0.version, core_ok);
     *LAST_SUCCESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);

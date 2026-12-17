@@ -8,7 +8,7 @@ use crate::{
 };
 use qb_tray::i18n;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, SystemTime},
 };
 
@@ -16,6 +16,8 @@ const MAX_PENDING: usize = 32;
 const BALLOON_FALLBACK: Duration = Duration::from_secs(30);
 /// 바뀐 '모두 한도 도달' 상태를 다시 알리기 전 최소 간격(기존 30분 디바운스와 같은 값).
 const EXHAUSTED_CHANGE_GAP: Duration = Duration::from_secs(30 * 60);
+/// 관측마다 흔들리는 초기화 시각을 같은 상태로 보는 허용 오차(초).
+const EXHAUSTED_RESET_TOLERANCE_SECS: u64 = 120;
 
 /// 계정 ID를 저장하지 않도록 '모두 한도 도달' 상태는 요약값으로만 기억한다.
 fn exhausted_digest(state: &str) -> String {
@@ -24,6 +26,33 @@ fn exhausted_digest(state: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// 트레이를 다시 띄워도 남기는 '모두 한도 도달' 기억. 계정 ID 대신 요약값만 둔다.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExhaustedMemory {
+    /// 공급자별 상태 요약값(한도로 쉬는 알림 대상 계정 목록과 모델 한도 여부).
+    pub digests: BTreeMap<String, String>,
+    /// 공급자별로 마지막에 알린 가장 빠른 초기화 시각(유닉스 초). 모르면 넣지 않는다.
+    pub resets: BTreeMap<String, i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExhaustedState {
+    digest: String,
+    reset: Option<i64>,
+}
+
+impl ExhaustedState {
+    /// 초기화 시각은 허용 오차 안이면 같다고 본다. 어느 한쪽이라도 모르면
+    /// 시각으로는 바뀌었다고 판단할 수 없으므로 나머지 요약값만 비교한다.
+    fn same(&self, other: &Self) -> bool {
+        self.digest == other.digest
+            && match (self.reset, other.reset) {
+                (Some(a), Some(b)) => a.abs_diff(b) <= EXHAUSTED_RESET_TOLERANCE_SECS,
+                _ => true,
+            }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -62,11 +91,13 @@ pub struct Controller {
     active: Option<Notice>,
     shown_at: Option<Duration>,
     presentation: Presentation,
-    // 공급자별로 마지막에 알린 '모두 한도 도달' 상태의 요약값과 그 시각. 같은 상태는
+    // 공급자별로 마지막에 실제로 표시한 '모두 한도 도달' 상태와 그 시각. 같은 상태는
     // 다시 알리지 않는다. 시각이 None이면 이전 트레이 프로세스에서 복원한 기억이다.
-    exhausted_shown: HashMap<String, (String, Option<Duration>)>,
-    // 마지막으로 저장(또는 복원)한 기억과 다르면 저장할 때가 된 것이다.
-    exhausted_saved: std::collections::BTreeMap<String, String>,
+    exhausted_shown: HashMap<String, (ExhaustedState, Option<Duration>)>,
+    // 대기열에 넣었지만 아직 표시하지 않은 상태. 표시할 때 `exhausted_shown`으로 옮긴다.
+    exhausted_queued: HashMap<String, ExhaustedState>,
+    // 마지막으로 저장에 성공했거나 복원한 기억. 지금 기억과 다르면 저장할 때가 된 것이다.
+    exhausted_saved: ExhaustedMemory,
 }
 
 /// NUL-terminated shell text with no split UTF-16 surrogate pair.
@@ -94,7 +125,8 @@ impl Default for Controller {
             shown_at: None,
             presentation: presentation(Badge::Error, 0),
             exhausted_shown: HashMap::new(),
-            exhausted_saved: std::collections::BTreeMap::new(),
+            exhausted_queued: HashMap::new(),
+            exhausted_saved: ExhaustedMemory::default(),
         }
     }
 }
@@ -418,7 +450,7 @@ impl Controller {
         }
         // '모두 한도 도달'은 공급자 단위 알림이다. 30분 디바운스(계정별 키)만으로는
         // 같은 상태가 30분마다, 계정 수만큼 반복된다. 상태가 바뀌거나 끝났을 때만 다시 알린다.
-        let mut exhausted_state: HashMap<&str, String> = HashMap::new();
+        let mut exhausted_state: HashMap<&str, ExhaustedState> = HashMap::new();
         for provider in ["claude", "codex"] {
             let mut limited: Vec<&str> = snapshot
                 .accounts
@@ -440,31 +472,34 @@ impl Controller {
                 .and_then(|pool| pool.eligible)
                 .is_some_and(|n| n > 0);
             match exhausted_contexts.get(provider) {
-                // 쓸 수 있는 계정이 생겼거나, 한도로 쉬는 알림 대상 계정이 없으면 상태가 끝난 것이다.
-                _ if room => {
-                    self.exhausted_shown.remove(provider);
+                // 코어는 예약분, 모델 권한, drain 등으로 쓸 수 없는 계정을 빼고 판단하고,
+                // 쓸 수 있는 계정이 생기면 이 맥락을 스스로 지운다. 풀의 `eligible`은
+                // 건강 상태만 세므로 맥락이 있는 동안에는 상태가 끝났다는 근거가 아니다.
+                Some(contexts) => {
+                    let reset = contexts
+                        .iter()
+                        .filter_map(|c| c.reset_at)
+                        .min()
+                        .map(|r| r.timestamp());
+                    let model_limited = contexts.iter().any(|c| c.model_limited);
+                    // 가장 빠른 계정 이름은 초기화 시각이 거의 같을 때 흔들리므로 넣지 않는다.
+                    // 초기화 시각은 요약값 밖에서 허용 오차로 비교한다.
+                    exhausted_state.insert(
+                        provider,
+                        ExhaustedState {
+                            digest: exhausted_digest(&format!("{limited:?}|{model_limited}")),
+                            reset,
+                        },
+                    );
                 }
-                None if limited.is_empty() => {
+                // 맥락이 없을 때만 풀 요약으로 판단한다. 쓸 수 있는 계정이 생겼거나,
+                // 한도로 쉬는 알림 대상 계정이 없으면 상태가 끝난 것이다.
+                None if room || limited.is_empty() => {
                     self.exhausted_shown.remove(provider);
+                    self.exhausted_queued.remove(provider);
                 }
                 // 코어의 맥락이 잠시 사라진 것(재시작, 상태 재계산)만으로는 다시 알리지 않는다.
                 None => {}
-                Some(contexts) => {
-                    let reset = contexts.iter().filter_map(|c| c.reset_at).min();
-                    let earliest = contexts
-                        .iter()
-                        .find(|c| c.reset_at == reset)
-                        .and_then(|c| c.earliest_account.as_deref());
-                    let model_limited = contexts.iter().any(|c| c.model_limited);
-                    // 초기화 시각은 관측마다 초 단위로 흔들릴 수 있어 분 단위로 비교한다.
-                    let reset = reset.map(|r| r.timestamp().div_euclid(60));
-                    exhausted_state.insert(
-                        provider,
-                        exhausted_digest(&format!(
-                            "{limited:?}|{reset:?}|{earliest:?}|{model_limited}"
-                        )),
-                    );
-                }
             }
         }
         for (signal, message) in found {
@@ -480,14 +515,13 @@ impl Controller {
                 if queued {
                     // 아직 보이지 않은 알림은 최신 내용으로만 바꾼다.
                     self.enqueue_message(signal, message, elapsed, false);
-                    if let Some(entry) = self.exhausted_shown.get_mut(provider) {
-                        entry.0 = state.clone();
-                    }
+                    self.exhausted_queued
+                        .insert(provider.to_owned(), state.clone());
                     continue;
                 }
                 let due = match self.exhausted_shown.get(provider) {
                     None => true,
-                    Some((shown, _)) if shown == state => false,
+                    Some((shown, _)) if shown.same(state) => false,
                     // 시계가 뒤로 가면 알리지 않는다(기존 디바운스와 같은 방향).
                     // 복원한 기억과 다른 상태는 이 프로세스에서 아직 알리지 않았다.
                     Some((_, None)) => true,
@@ -495,9 +529,11 @@ impl Controller {
                         .checked_sub(*at)
                         .is_some_and(|age| age >= EXHAUSTED_CHANGE_GAP),
                 };
+                // '알렸다'는 실제로 표시할 때(`dispatch`) 확정한다. 표시 전에 버려진
+                // 알림은 다음 읽기에서 다시 대기열에 들어간다.
                 if due && self.enqueue_message(signal, message, elapsed, false) {
-                    self.exhausted_shown
-                        .insert(provider.to_owned(), (state.clone(), Some(elapsed)));
+                    self.exhausted_queued
+                        .insert(provider.to_owned(), state.clone());
                 }
                 continue;
             }
@@ -532,28 +568,45 @@ impl Controller {
 
     /// 트레이를 다시 띄워도 같은 '모두 한도 도달'을 또 알리지 않도록 이전 기억을 넣는다.
     /// 이 프로세스가 이미 판단한 공급자는 덮어쓰지 않는다.
-    pub fn restore_exhausted(&mut self, memory: std::collections::BTreeMap<String, String>) {
-        for (provider, digest) in &memory {
+    pub fn restore_exhausted(&mut self, memory: ExhaustedMemory) {
+        for (provider, digest) in &memory.digests {
             self.exhausted_shown
                 .entry(provider.clone())
-                .or_insert_with(|| (digest.clone(), None));
+                .or_insert_with(|| {
+                    (
+                        ExhaustedState {
+                            digest: digest.clone(),
+                            reset: memory.resets.get(provider).copied(),
+                        },
+                        None,
+                    )
+                });
         }
         self.exhausted_saved = memory;
     }
 
-    /// 지난 저장 뒤 기억이 바뀌었으면 저장할 내용을 돌려주고 저장한 것으로 본다.
-    pub fn exhausted_memory_to_save(
-        &mut self,
-    ) -> Option<std::collections::BTreeMap<String, String>> {
-        let current: std::collections::BTreeMap<String, String> = self
-            .exhausted_shown
-            .iter()
-            .map(|(provider, (digest, _))| (provider.clone(), digest.clone()))
-            .collect();
-        (current != self.exhausted_saved).then(|| {
-            self.exhausted_saved = current.clone();
-            current
-        })
+    fn exhausted_memory(&self) -> ExhaustedMemory {
+        let mut memory = ExhaustedMemory::default();
+        for (provider, (state, _)) in &self.exhausted_shown {
+            memory
+                .digests
+                .insert(provider.clone(), state.digest.clone());
+            if let Some(reset) = state.reset {
+                memory.resets.insert(provider.clone(), reset);
+            }
+        }
+        memory
+    }
+
+    /// 마지막 저장 뒤 기억이 바뀌었으면 저장할 내용을 돌려준다. 저장에 성공했을 때만
+    /// `exhausted_memory_saved`로 알린다. 실패하면 다음 읽기에서 다시 돌려준다.
+    pub fn exhausted_memory_to_save(&self) -> Option<ExhaustedMemory> {
+        let current = self.exhausted_memory();
+        (current != self.exhausted_saved).then_some(current)
+    }
+
+    pub fn exhausted_memory_saved(&mut self, memory: ExhaustedMemory) {
+        self.exhausted_saved = memory;
     }
 
     fn enqueue_message(
@@ -631,6 +684,13 @@ impl Controller {
             });
             self.pending.pop_front()?
         };
+        if notice.kind == Kind::QuotaExhausted
+            && let Target::Provider(provider) = &notice.target
+            && let Some(state) = self.exhausted_queued.remove(provider)
+        {
+            self.exhausted_shown
+                .insert(provider.clone(), (state, Some(elapsed)));
+        }
         self.active = Some(notice.clone());
         self.shown_at = Some(elapsed);
         Some(notice)
@@ -693,6 +753,123 @@ mod tests {
         shown
     }
 
+    /// 코어가 쓰지 않는 ready 계정이 있으면 풀 `eligible`은 0이 아니어도 코어는
+    /// '모두 한도 도달' 맥락을 보낸다. 그래도 같은 상태는 한 번만 알린다.
+    fn exhausted_with_excluded_ready(
+        extra: serde_json::Value,
+        model: Option<&str>,
+    ) -> TraySnapshot {
+        let health = match model {
+            Some(model) => {
+                json!({"kind":"cooling","reason":"quota","scope":format!("model:{model}"),
+                "until":"2099-01-01T00:00:00Z"})
+            }
+            None => json!({"kind":"cooling","reason":"quota","scope":"account",
+                "until":"2099-01-01T00:00:00Z"}),
+        };
+        let limited = |id: &str| {
+            json!({"id":id,"provider":"codex","email":format!("{id}@example.test"),
+                "user_state":"active","health":health,
+                "quota_notice":{"window":"7d","reset_at":"2099-01-01T00:00:00Z",
+                    "action":"exhausted","next_account":null,"earliest_account":"a",
+                    "model_limited":model.is_some(),"observed_at":"2026-01-01T00:00:00Z"}})
+        };
+        let mut ready = json!({"id":"c","provider":"codex","email":"c@example.test",
+            "user_state":"active","health":{"kind":"ready"}});
+        for (key, value) in extra.as_object().unwrap() {
+            ready[key] = value.clone();
+        }
+        serde_json::from_value(json!({"accounts":[limited("a"),limited("b"),ready],
+            "pools":{"codex":{"eligible":1}}}))
+        .unwrap()
+    }
+
+    #[test]
+    fn exhausted_once_when_the_pool_counts_an_account_the_core_does_not_use() {
+        for (case, extra, model) in [
+            (
+                "reserve-held",
+                json!({"reserve_7d":20,"reserve_blocked":true}),
+                None,
+            ),
+            ("model not entitled", json!({}), Some("gpt-synthetic")),
+            ("draining", json!({"drain":true}), None),
+        ] {
+            let s = exhausted_with_excluded_ready(extra, model);
+            let mut c = Controller::default();
+            assert_eq!(shown_over(&mut c, &s, 0, 7_200), 1, "{case}");
+        }
+    }
+
+    #[test]
+    fn exhausted_toast_dropped_before_display_is_shown_on_next_reread() {
+        let s = exhausted_pool(&["a", "b"]);
+        let mut gap = s.clone();
+        for a in &mut gap.accounts {
+            a.quota_notice = None;
+        }
+        let mut c = Controller::default();
+        // 대기열에 들어갔지만 아직 표시되지 않았다. 아직 알린 것이 아니므로 저장하지 않는다.
+        observe(&mut c, &s, 0);
+        assert!(c.exhausted_memory_to_save().is_none());
+        // 다음 읽기에서 맥락이 잠시 빠져 대기 알림이 버려진다.
+        observe(&mut c, &gap, 10);
+        assert!(c.next(Duration::from_secs(10)).is_none());
+        // 맥락이 돌아오면 한 번 알린다.
+        observe(&mut c, &s, 20);
+        assert_eq!(
+            c.next(Duration::from_secs(20)).map(|n| n.kind),
+            Some(Kind::QuotaExhausted)
+        );
+        c.finish();
+        assert_eq!(shown_over(&mut c, &s, 30, 7_200), 0);
+    }
+
+    #[test]
+    fn exhausted_reset_jitter_across_a_minute_boundary_is_the_same_state() {
+        let set = |s: &mut TraySnapshot, at: &str| {
+            for a in &mut s.accounts {
+                a.quota_notice.as_mut().unwrap().reset_at = Some(at.parse().unwrap());
+            }
+        };
+        let mut c = Controller::default();
+        let mut s = exhausted_pool(&["a", "b"]);
+        set(&mut s, "2099-01-01T12:00:59Z");
+        assert_eq!(shown_over(&mut c, &s, 0, 0), 1);
+        let mut shown = 0;
+        for (i, t) in (10..=7_200).step_by(10).enumerate() {
+            set(
+                &mut s,
+                [
+                    "2099-01-01T12:01:00Z",
+                    "2099-01-01T12:00:58Z",
+                    "2099-01-01T12:02:59Z",
+                ][i % 3],
+            );
+            shown += shown_over(&mut c, &s, t, t);
+        }
+        assert_eq!(shown, 0, "jitter within 120 s is the same state");
+        // 마지막으로 알린 시각에서 120초를 넘게 바뀌면 새 상태다(30분 간격은 그대로).
+        set(&mut s, "2099-01-01T12:03:00Z");
+        assert_eq!(shown_over(&mut c, &s, 7_210, 7_210 + 3_600), 1);
+    }
+
+    #[test]
+    fn failed_notice_memory_save_is_retried_on_the_next_read() {
+        let s = exhausted_pool(&["a"]);
+        let mut c = Controller::default();
+        assert_eq!(shown_over(&mut c, &s, 0, 0), 1);
+        assert!(c.exhausted_memory_to_save().is_some());
+        // 저장이 확인되지 않았으면 다음 읽기에서 다시 저장을 요청한다.
+        observe(&mut c, &s, 10);
+        let memory = c
+            .exhausted_memory_to_save()
+            .expect("unsaved memory is offered again");
+        c.exhausted_memory_saved(memory);
+        observe(&mut c, &s, 20);
+        assert!(c.exhausted_memory_to_save().is_none());
+    }
+
     #[test]
     fn exhausted_toast_once_across_two_hours_of_rereads() {
         for limited in [&["a"][..], &["a", "b"]] {
@@ -737,10 +914,22 @@ mod tests {
         let memory = first
             .exhausted_memory_to_save()
             .expect("announced state is saved");
-        assert_eq!(memory.len(), 1);
-        // Only an opaque digest is kept, never account IDs or e-mail addresses.
-        assert_eq!(memory["codex"].len(), 32);
-        assert!(memory["codex"].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(memory.digests.len(), 1);
+        // Only an opaque digest and the reset time are kept, never account IDs or e-mail addresses.
+        assert_eq!(memory.digests["codex"].len(), 32);
+        assert!(
+            memory.digests["codex"]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
+        assert_eq!(
+            memory.resets["codex"],
+            "2099-01-01T00:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+                .timestamp()
+        );
+        first.exhausted_memory_saved(memory.clone());
         assert!(
             first.exhausted_memory_to_save().is_none(),
             "unchanged memory is not rewritten"
@@ -751,6 +940,15 @@ mod tests {
         restarted.restore_exhausted(memory.clone());
         assert_eq!(shown_over(&mut restarted, &s, 0, 7_200), 0);
         assert!(restarted.exhausted_memory_to_save().is_none());
+        // Reset jitter within the tolerance after restart is the same state.
+        let mut jitter = s.clone();
+        for a in &mut jitter.accounts {
+            a.quota_notice.as_mut().unwrap().reset_at =
+                Some("2099-01-01T00:01:30Z".parse().unwrap());
+        }
+        let mut restarted = Controller::default();
+        restarted.restore_exhausted(memory.clone());
+        assert_eq!(shown_over(&mut restarted, &jitter, 0, 7_200), 0);
 
         // Changed state after restart: one toast.
         let mut changed = s.clone();
@@ -780,7 +978,7 @@ mod tests {
         let cleared = first
             .exhausted_memory_to_save()
             .expect("cleared state is saved");
-        assert!(cleared.is_empty());
+        assert_eq!(cleared, ExhaustedMemory::default());
         let mut restarted = Controller::default();
         restarted.restore_exhausted(cleared);
         assert_eq!(shown_over(&mut restarted, &s, 0, 30), 1);
