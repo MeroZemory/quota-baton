@@ -2024,6 +2024,12 @@
       "count": 1
     },
     {
+      "path": "crates/qb-core/src/bindings/rebind.rs",
+      "function": "BindingTable::rebind",
+      "expression": "opaque-macro: tracing :Joint :Alone warn !Alone Parenthesis( from =Alone cx .Alone from .Alone unwrap_or_default Parenthesis( ) ,Alone to =Alone cx .Alone account ,Alone evidence =Alone proof .Alone block Parenthesis( ) .Alone detail Parenthesis( ) ,Alone \"Moving a session group off a reserve-blocked account\" )",
+      "count": 1
+    },
+    {
       "path": "crates/qb-core/src/bindings/selection.rs",
       "function": "BindingTable::selection_from_snapshot",
       "expression": "opaque-macro: tracing :Joint :Alone debug !Alone Parenthesis( account =Alone %Alone diagnostic .Alone account ,Alone reason =Alone diagnostic .Alone reason ,Alone \"reset hold skipped\" )",

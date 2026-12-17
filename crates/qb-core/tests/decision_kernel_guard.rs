@@ -64,6 +64,7 @@ const PERMIT_PATHS: &[&str] = &[
     "super::accepted_in",
     "super::semantic_evidence",
     "crate::accounts::health::UnusableEvidence::observe",
+    "crate::accounts::health::ReserveBlockedEvidence::observe",
     "u64::MAX",
     "GLOBAL_RECORDS",
     "RECORDS",
@@ -90,6 +91,14 @@ const PERMIT_METHODS: &[&str] = &[
     "find",
     "collect",
     "into",
+    "map",
+    "and_then",
+    "get",
+    "map_or",
+    "applies_to_context",
+    "block",
+    "departure_evidence",
+    "crossed",
 ];
 
 const PERMIT_TYPES: &[&str] = &[
@@ -259,6 +268,14 @@ impl<'ast> Visit<'ast> for Boundary {
                     && compact(&tokens(call)) != "proof.applies_to(from,inputs.now)"
                 {
                     self.errors.push("non-account health proof receiver".into());
+                }
+                if self.permit
+                    && call.method == "applies_to_context"
+                    && compact(&tokens(call))
+                        != "proof.applies_to_context(from,inputs.model.as_deref(),inputs.now)"
+                {
+                    self.errors
+                        .push("non-account reserve proof receiver".into());
                 }
             }
             Expr::Call(call) if !matches!(&*call.func, Expr::Path(_)) => {
@@ -1390,6 +1407,20 @@ impl Readset {
                 "crate::accounts::health::UnusableEvidence::observe",
                 [Object("Account"), Shape::Optional(s), Scalar, Scalar],
             ) if **s == Scalar => Object("UnusableEvidence").optional(),
+            // D41: the reserve rule reads only the captured quota through the
+            // pinned RESERVE_SEAMS; the proof carries no account value.
+            (
+                "crate::accounts::health::ReserveBlockedEvidence::observe",
+                [
+                    Object("Account"),
+                    Shape::Optional(q),
+                    Shape::Optional(m),
+                    Scalar,
+                    Scalar,
+                ],
+            ) if !self.native && **q == Object("Quota") && **m == Scalar => {
+                Object("ReserveBlockedEvidence").optional()
+            }
             ("crate::credits::entitled", [Object("NormalizedQuota")]) if self.native => Scalar,
             ("available_in" | "explicitly_absent", [Object("Credits")]) if self.native => Scalar,
             ("serving_ended", [Object("NormalizedQuota")]) if self.native => Scalar,
@@ -1571,6 +1602,14 @@ impl Readset {
             ) if self.native && **s == Scalar => Scalar,
             ("cool", Object("Account"), [Scalar, Scalar, Scalar]) if self.native => Scalar,
             ("applies_to", Object("UnusableEvidence"), [Scalar, Scalar]) => Scalar,
+            (
+                "applies_to_context",
+                Object("ReserveBlockedEvidence"),
+                [Scalar, Shape::Optional(m), Scalar],
+            ) if **m == Scalar => Scalar,
+            ("block", Object("ReserveBlockedEvidence"), []) => Object("ReserveBlock"),
+            ("crossed", Object("ReserveBlock"), []) => Scalar,
+            ("departure_evidence", Object("ReserveBlock"), [Scalar]) => Scalar,
             ("bounded", Object("Limits"), []) => base,
             ("is_null", JsonScalar, []) if self.native => Scalar,
             ("as_str" | "as_bool" | "as_f64", JsonScalar, []) => Scalar.optional(),
@@ -1906,86 +1945,284 @@ fn native_file_readset(
     errors
 }
 
-// Pin the audited value-only reserve seams, including signatures and bodies.
+// Pin the audited value-only reserve seams (C7.5, D41), including signatures
+// and bodies: the Account gates, the per-window rule and the evidence values
+// that the permit and selection kernels read.
+const RESERVE_SEAMS: &[(&str, &str)] = &[
+    (
+        "Account",
+        r#"pub(crate) fn reserve_eligible_at(
+    &self,
+    snapshot: Option<&serde_json::Value>,
+    now: DateTime<Utc>,
+) -> bool {
+    self.reserve_block(snapshot, now).is_none()
+}"#,
+    ),
+    (
+        "Account",
+        r#"pub(crate) fn reserve_refresh_due(
+    &self,
+    snapshot: Option<&serde_json::Value>,
+    now: DateTime<Utc>,
+) -> bool {
+    self.reserve_slots().any(|(weekly, floor)| {
+        let state = reserve_slot(self.provider, snapshot, weekly, floor, now, 600);
+        match state.block {
+            Some(block) => block.cause != ReserveCause::Crossed,
+            None => state.refresh,
+        }
+    })
+}"#,
+    ),
+    (
+        "Account",
+        r#"pub(crate) fn reserve_block(
+    &self,
+    snapshot: Option<&serde_json::Value>,
+    now: DateTime<Utc>,
+) -> Option<ReserveBlock> {
+    self.reserve_slots().find_map(|(weekly, floor)| {
+        reserve_slot(self.provider, snapshot, weekly, floor, now, 900).block
+    })
+}"#,
+    ),
+    (
+        "Account",
+        r#"pub(crate) fn reserve_hold_until(
+    &self,
+    snapshot: Option<&serde_json::Value>,
+    now: DateTime<Utc>,
+    hold_secs: u64,
+) -> Option<DateTime<Utc>> {
+    let block = self.reserve_block(snapshot, now)?;
+    let reset = block.reset_at?;
+    (block.cause == ReserveCause::Crossed
+        && reset > now
+        && (reset - now).num_seconds().unsigned_abs() <= hold_secs)
+        .then_some(reset)
+}"#,
+    ),
+    (
+        "Account",
+        r#"fn reserve_slots(&self) -> impl Iterator<Item = (bool, u8)> {
+    [(false, self.reserve_5h), (true, self.reserve_7d)]
+        .into_iter()
+        .filter(|(_, floor)| *floor > 0)
+}"#,
+    ),
+    (
+        "ReserveBlockedEvidence",
+        r#"pub(crate) fn observe(
+    account: &Account,
+    snapshot: Option<&serde_json::Value>,
+    model: Option<&str>,
+    accepted: bool,
+    now: DateTime<Utc>,
+) -> Option<Self> {
+    if UnusableEvidence::observe(account, model, accepted, now).is_some() {
+        return None;
+    }
+    let block = account.reserve_block(snapshot, now)?;
+    Some(Self {
+        account: account.id.clone(),
+        model: model.map(str::to_owned),
+        at: now,
+        block,
+    })
+}"#,
+    ),
+    (
+        "ReserveBlockedEvidence",
+        r#"pub(crate) fn applies_to_context(
+    &self,
+    account: &str,
+    model: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    self.account == account && self.at == now && self.model.as_deref() == model
+}"#,
+    ),
+    (
+        "ReserveBlockedEvidence",
+        r#"pub(crate) fn block(&self) -> &ReserveBlock {
+    &self.block
+}"#,
+    ),
+    (
+        "ReserveBlock",
+        r#"pub(crate) fn identity(&self) -> (bool, Option<DateTime<Utc>>, bool) {
+    (
+        self.weekly,
+        self.reset_at,
+        matches!(self.cause, ReserveCause::Crossed | ReserveCause::Expired),
+    )
+}"#,
+    ),
+    (
+        "ReserveBlock",
+        r#"pub(crate) fn crossed(&self) -> bool {
+    matches!(self.cause, ReserveCause::Crossed | ReserveCause::Expired)
+}"#,
+    ),
+    (
+        "ReserveBlock",
+        r#"pub(crate) fn movable(&self, strict: bool, hold_secs: u64, now: DateTime<Utc>) -> bool {
+    if strict {
+        return false;
+    }
+    match self.cause {
+        ReserveCause::Crossed | ReserveCause::Expired => self
+            .reset_at
+            .is_none_or(|reset| (reset - now).num_seconds().unsigned_abs() > hold_secs),
+        ReserveCause::Stale => true,
+        ReserveCause::Missing => self.observed,
+    }
+}"#,
+    ),
+    (
+        "ReserveBlock",
+        r#"pub(crate) fn departure_evidence(&self, base: u64) -> u64 {
+    use sha2::{Digest, Sha256};
+    if base == 0 {
+        return 0;
+    }
+    let value =
+        serde_json::to_vec(&(base, self.identity())).expect("reserve identity serializes");
+    u64::from_be_bytes(Sha256::digest(value)[..8].try_into().unwrap()).max(1)
+}"#,
+    ),
+    (
+        "",
+        r#"fn reserve_slot(
+    provider: super::Provider,
+    snapshot: Option<&serde_json::Value>,
+    weekly: bool,
+    floor: u8,
+    now: DateTime<Utc>,
+    max_age: i64,
+) -> ReserveSlot {
+    let date = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+    };
+    let fresh = |observed: Option<DateTime<Utc>>| {
+        observed
+            .is_some_and(|observed| observed <= now && now - observed <= Duration::seconds(max_age))
+    };
+    let blocked = |cause, remaining, reset_at| ReserveSlot {
+        block: Some(ReserveBlock {
+            weekly,
+            cause,
+            remaining,
+            reserve: floor,
+            reset_at,
+            observed: snapshot.is_some(),
+        }),
+        refresh: true,
+    };
+    let Some(windows) = snapshot.and_then(|s| s["windows"].as_array()) else {
+        return blocked(ReserveCause::Missing, None, None);
+    };
+    let mut found = false;
+    let mut refresh = false;
+    for window in windows
+        .iter()
+        .filter(|w| crate::bindings::account_window(provider, w) == Some(weekly))
+    {
+        found = true;
+        let used = window["used_pct"]
+            .as_f64()
+            .filter(|used| used.is_finite() && (0.0..=100.0).contains(used));
+        let observed = date(&window["observed_at"]).filter(|observed| *observed <= now);
+        let reset = date(&window["reset_at"]);
+        let remaining = used.map(|used| 100.0 - used);
+        let (Some(used), Some(observed)) = (used, observed) else {
+            return blocked(ReserveCause::Missing, remaining, reset);
+        };
+        match reset {
+            // The reading belongs to a window that has since reset.
+            Some(reset) if reset <= now && observed < reset => {
+                refresh = true;
+                continue;
+            }
+            // An unstarted window reports no reset.
+            None if used == 0.0 => {}
+            None => return blocked(ReserveCause::Missing, remaining, None),
+            Some(_) => {}
+        }
+        if !fresh(Some(observed)) {
+            return blocked(ReserveCause::Stale, remaining, reset);
+        }
+        if 100.0 - used <= f64::from(floor) {
+            let cause = if reset.is_some_and(|reset| reset <= now) {
+                ReserveCause::Expired
+            } else {
+                ReserveCause::Crossed
+            };
+            return blocked(cause, remaining, reset);
+        }
+    }
+    if !found {
+        // A fresh observation without this window shows it unstarted.
+        let observed = snapshot.and_then(|s| date(&s["observed_at"]));
+        if !fresh(observed) {
+            return blocked(ReserveCause::Missing, None, None);
+        }
+    }
+    ReserveSlot {
+        block: None,
+        refresh,
+    }
+}"#,
+    ),
+];
+
 fn reserve_seams(health: &str, bindings: &str) -> Vec<String> {
     let mut errors = Vec::new();
     let file = syn::parse_file(health).expect("reserve health syntax");
-    let mut methods = Vec::new();
-    for item in file.items {
-        if let Item::Impl(i) = item
-            && compact(&tokens(&i.self_ty)) == "Account"
-            && i.trait_.is_none()
-        {
-            for item in i.items {
-                if let syn::ImplItem::Fn(mut f) = item
-                    && (f.sig.ident == "reserve_eligible_at"
-                        || f.sig.ident == "reserve_windows_match")
-                {
-                    f.attrs.retain(|a| !a.path().is_ident("doc"));
-                    methods.push(f);
-                }
-            }
-        }
-    }
-    for expected in [
-        r#"pub(crate) fn reserve_eligible_at(
-        &self,
-        snapshot: Option<&serde_json::Value>,
-        now: DateTime<Utc>,
-    ) -> bool {
-        self.reserve_windows_match(snapshot, now, 900, |used, floor| {
-            100.0 - used > f64::from(floor)
+    let pinned = |owner: &str, name: &syn::Ident| {
+        RESERVE_SEAMS.iter().any(|(o, code)| {
+            *o == owner
+                && code
+                    .split_once("fn ")
+                    .is_some_and(|(_, rest)| rest.starts_with(&format!("{name}(")))
         })
-    }"#,
-        r#"fn reserve_windows_match(
-        &self,
-        snapshot: Option<&serde_json::Value>,
-        now: DateTime<Utc>,
-        max_age: i64,
-        accept: impl Fn(f64, u8) -> bool,
-    ) -> bool {
-        [(false, self.reserve_5h), (true, self.reserve_7d)]
-            .into_iter()
-            .all(|(weekly, floor)| {
-                if floor == 0 {
-                    return true;
-                }
-                let Some(windows) = snapshot.and_then(|s| s["windows"].as_array()) else {
-                    return false;
-                };
-                let mut found = false;
-                for window in windows
-                    .iter()
-                    .filter(|w| crate::bindings::account_window(self.provider, w) == Some(weekly))
-                {
-                    found = true;
-                    let date = |key: &str| {
-                        window[key]
-                            .as_str()
-                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                            .map(|d| d.with_timezone(&Utc))
-                    };
-                    if !window["used_pct"].as_f64().is_some_and(|used| {
-                        used.is_finite() && (0.0..=100.0).contains(&used) && accept(used, floor)
-                    }) || date("reset_at").is_none_or(|reset| reset <= now)
-                        || !date("observed_at").is_some_and(|observed| {
-                            observed <= now && now - observed <= Duration::seconds(max_age)
-                        })
+    };
+    let mut found: Vec<(String, String)> = Vec::new();
+    for item in file.items {
+        match item {
+            Item::Impl(i) if i.trait_.is_none() => {
+                let owner = compact(&tokens(&i.self_ty));
+                for item in i.items {
+                    if let syn::ImplItem::Fn(mut f) = item
+                        && pinned(&owner, &f.sig.ident)
                     {
-                        return false;
+                        f.attrs.retain(|a| !a.path().is_ident("doc"));
+                        found.push((format!("{owner}::{}", f.sig.ident), compact(&tokens(&f))));
                     }
                 }
-                found
-            })
-    }"#,
-    ] {
-        let expected: syn::ImplItemFn = syn::parse_str(expected).expect("reserve seam syntax");
-        let found: Vec<_> = methods
-            .iter()
-            .filter(|f| f.sig.ident == expected.sig.ident)
-            .collect();
-        if found.len() != 1 || compact(&tokens(found[0])) != compact(&tokens(&expected)) {
-            errors.push(format!("changed reserve seam {}", expected.sig.ident));
+            }
+            Item::Fn(mut f) if pinned("", &f.sig.ident) => {
+                f.attrs.retain(|a| !a.path().is_ident("doc"));
+                found.push((format!("::{}", f.sig.ident), compact(&tokens(&f))));
+            }
+            _ => {}
+        }
+    }
+    for (owner, code) in RESERVE_SEAMS {
+        let (name, expected) = if owner.is_empty() {
+            let f: syn::ItemFn = syn::parse_str(code).expect("reserve seam syntax");
+            (format!("::{}", f.sig.ident), compact(&tokens(&f)))
+        } else {
+            let f: syn::ImplItemFn = syn::parse_str(code).expect("reserve seam syntax");
+            (format!("{owner}::{}", f.sig.ident), compact(&tokens(&f)))
+        };
+        let matches: Vec<_> = found.iter().filter(|(n, _)| *n == name).collect();
+        if matches.len() != 1 || matches[0].1 != expected {
+            errors.push(format!("changed reserve seam {name}"));
         }
     }
     let file = syn::parse_file(bindings).expect("bindings syntax");
@@ -2024,7 +2261,7 @@ fn reserve_seams(health: &str, bindings: &str) -> Vec<String> {
 #[test]
 fn reserve_seams_reject_hidden_calls() {
     let changed = HEALTH_SOURCE.replacen(
-        "100.0 - used > f64::from(floor)",
+        "100.0 - used <= f64::from(floor)",
         "hidden_call(used, floor)",
         1,
     );
@@ -2273,7 +2510,7 @@ fn captured_account_fields_patterns_and_aliases_are_closed() {
     ] {
         let fixture = plant_after(
             PERMIT_SOURCE,
-            "let source_unusable = source_account.as_ref().is_some_and(|account| {",
+            "let health_unusable = source_account.as_ref().is_some_and(|account| {",
             planted,
         );
         assert_readset_rejected(permit_guard(&fixture), planted);
@@ -2903,8 +3140,8 @@ pub(super) fn candidate_facts(
 // this syntax guard does NOT prove purity of infinitely many possible callees.
 // No native BindingTable/Data/PolicyStore type is allowed inside evaluation.
 const SELECTION_TYPES: &str = "Account AffinityInput BindingInput BTreeMap BTreeSet CandidateInput ChurnLimits DateTime DecisionInputs GroupInput Health HealthReason HoldDiagnostic LaunchInput MetricInputs Metrics Mode MovementInput On5hLimit Option Ordering OverloadInput PlacementAsOfInput PlacementEvidence PlacementInput PlacementState PlacementWindow PlacementWindowInput Plan PolicyInputRefusal PolicyKeyInput PolicyRowsInput PreferenceInput Provider Result RootHintInput RoutingConfig SelectionBinding SelectionChoice SelectionDecision SelectionEntry SelectionEvaluation SelectionEvidence SelectionInputError SelectionInputs SelectionLabel SelectionPolicyInput SelectionReturnInput SessionInput Settings String T UsageObservationAsOf UserState Utc Value Vec bool f64 i64 str u64 usize super::DecisionInputs super::permit::SoleTargetInput m::Metrics crate::routing::Plan std::cmp::Ordering super::selection_capacity::CapacityFacts";
-const SELECTION_PATHS: &str = "Some None Ok Err self CAPACITY IDLE_SECS Duration::from_secs Health::Cooling HealthReason::Quota SelectionChoice::Hold SelectionChoice::None SelectionChoice::Selected SelectionEntry::Ordered SelectionEntry::ReturnGuard SelectionInputError::AccountOrder SelectionInputError::MissingPool SelectionInputError::MissingReturnHistory SelectionInputError::MissingSelection SelectionInputError::MissingCapacityFacts SelectionInputError::PolicyScope SelectionLabel::ColdRebalance SelectionLabel::Forced SelectionLabel::Inherited SelectionLabel::MarkWait SelectionLabel::New SelectionLabel::Overload UserState::Active UserState::Disabled UserState::Paused Health::NeedsRelogin Vec::new affinity::protected_source affinity::retained_binding chrono::Duration::minutes chrono::Duration::seconds crate::accounts::health::UnusableEvidence::observe crate::routing::Mode::Rebalance crate::routing::Mode::Strict f64::total_cmp f64::INFINITY m::active_sessions m::compare_gated m::has_overload_mark m::metrics_for m::placement_capped_for m::placement_evidence_for m::rebalance_target_base_for m::rebalance_target_for m::rebalance_target_waiting_for m::reserved m::spread_threshold super::accepted_in super::candidate_facts super::effective_account super::semantic_evidence super::stale_window super::group String::as_str str::to_owned PlacementEvidence::Fresh PlacementEvidence::Weak PlacementState::default usize::from Mode::Rebalance Mode::Strict PolicyInputRefusal::MissingTargetPool super::selection_capacity::remaining_tokens BTreeMap::new";
-const SELECTION_METHODS: &str = "and_then any append as_array as_deref as_f64 as_ref as_str checked_sub clone cloned cmp collect contains contains_key copied count discretionary_allowed eligible_at reserve_eligible_at expect filter filter_map find first flatten get get_or_insert_with into into_iter is_empty is_err is_finite is_none is_none_or is_ok_and is_some is_some_and iter len map map_or map_or_else max min min_by num_seconds observe charge_count weak ok_or or or_else permits_dispatch placement_plan plan policy_id position push retain rev saturating_add selected_id settings signed_duration_since sort_by strip_prefix then then_with to_owned to_std total_cmp transpose unwrap_or zip fold insert";
+const SELECTION_PATHS: &str = "Some None Ok Err self CAPACITY IDLE_SECS Duration::from_secs Health::Cooling HealthReason::Quota SelectionChoice::Hold SelectionChoice::None SelectionChoice::Selected SelectionEntry::Ordered SelectionEntry::ReturnGuard SelectionInputError::AccountOrder SelectionInputError::MissingPool SelectionInputError::MissingReturnHistory SelectionInputError::MissingSelection SelectionInputError::MissingCapacityFacts SelectionInputError::PolicyScope SelectionLabel::ColdRebalance SelectionLabel::Forced SelectionLabel::Inherited SelectionLabel::MarkWait SelectionLabel::New SelectionLabel::Overload UserState::Active UserState::Disabled UserState::Paused Health::NeedsRelogin Vec::new affinity::protected_source affinity::retained_binding chrono::Duration::minutes chrono::Duration::seconds crate::accounts::health::UnusableEvidence::observe crate::routing::Mode::Rebalance crate::routing::Mode::Strict f64::total_cmp f64::INFINITY m::active_sessions m::compare_gated m::has_overload_mark m::metrics_for m::placement_capped_for m::placement_evidence_for m::rebalance_target_base_for m::rebalance_target_for m::rebalance_target_waiting_for m::reserved m::spread_threshold super::accepted_in super::candidate_facts super::effective_account super::semantic_evidence super::stale_window super::group String::as_str str::to_owned PlacementEvidence::Fresh PlacementEvidence::Weak PlacementState::default usize::from f64::from crate::accounts::health::ReserveBlockedEvidence::observe Mode::Rebalance Mode::Strict PolicyInputRefusal::MissingTargetPool super::selection_capacity::remaining_tokens BTreeMap::new";
+const SELECTION_METHODS: &str = "and_then any append as_array as_deref as_f64 as_ref as_str checked_sub clone cloned cmp collect contains contains_key copied count discretionary_allowed eligible_at reserve_eligible_at reserve_hold_until expect filter filter_map find first flatten get get_or_insert_with into into_iter is_empty is_err is_finite is_none is_none_or is_ok_and is_some is_some_and iter len map map_or map_or_else max min min_by num_seconds observe charge_count weak ok_or or or_else permits_dispatch placement_plan plan policy_id position push retain rev saturating_add selected_id settings signed_duration_since sort_by strip_prefix then then_with to_owned to_std total_cmp transpose unwrap_or zip fold insert";
 
 fn listed(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|allowed| allowed == name)

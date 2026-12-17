@@ -128,9 +128,9 @@ pub fn decide_move(inputs: &super::DecisionInputs) -> PermitDecision {
         .is_some_and(|proof| proof.applies_to(from, inputs.now))
     });
     // D41: a source blocked only by its C7.5 reserve is unusable for the group.
-    let reserve = (!health_unusable)
-        .then_some(source_account.as_ref())
-        .flatten()
+    let reserve = source_account
+        .as_ref()
+        .filter(|_| !health_unusable)
         .and_then(|account| {
             crate::accounts::health::ReserveBlockedEvidence::observe(
                 account,
