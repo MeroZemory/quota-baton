@@ -5,7 +5,7 @@ This is the single normative tray presentation and interaction spec, recording t
 This spec supersedes the untracked design mockups and the old tray layout in architecture §10. Delete confirmation and login geometry are recorded here in §18. Behaviour and credit entitlement are owned by contract C5; mockups are reference material only.
 
 All sizes are DIPs at 100 % scale; multiply by the monitor scale. Coordinates are relative to the flyout's top-left (0,0). The width is 360.
-- **Mockup URL.** `mockup.html?state=<name>&theme=light|dark` reproduces each PNG. The states are overview, relogin, exhausted, credits, menu, empty, quit, settings and tooltip. Add `&debug=1` to outline the boxes. With no parameters the page shows a gallery.
+- **Mockup URL.** `mockup.html?state=<name>&theme=light|dark` reproduces each PNG. The states are overview, relogin, exhausted, credits, menu, empty, settings and tooltip. (The former quit state is obsolete: [종료] now opens a separate confirmation window, §8.3.) Add `&debug=1` to outline the boxes. With no parameters the page shows a gallery.
 - **PNG margin.** Each PNG has a 32 DIP desktop margin, so the flyout origin is at (32,32) at 1x and at (64,64) at 2x.
 - **Sample clock.** The mockup's "now" is 2026-10-18 (Sun) 21:05 local time.
 - **Shadow.** The window shadow in the PNGs stands in for the DWM shadow. Do not draw it.
@@ -277,6 +277,7 @@ The rules below describe one usage line and apply to each line. Each additional 
   - Content: a 14 DIP icon, a 6 gap, then the label in 13/18.
   - **[+ 계정 추가]** (U+E710) at the left. It opens the add menu: "Claude 계정 로그인" and "Codex 계정 로그인". Claude starts its existing login panel; Codex first shows the explicit method chooser (§18.3).
   - **[⚙ 설정]** (U+E713) and **[⏻ 종료]** (U+E7E8) are right-aligned to 352, 2 apart.
+  - [종료] opens no menu. It hides the list and opens the quit confirmation window (§8.3).
 - **Stale notice.** When the last successful `/state` is more than 60 s old, show "N분 전 정보" (12/16 secondary) right-aligned against [설정], 4 gap. Show "1분 전 정보" for anything under 2 min.
 - **Login panel open.** [계정 추가] is disabled (text-disabled).
 
@@ -326,13 +327,30 @@ A toggle shows "변경 중…" in place of its label while its PATCH is pending 
 - **로그 폴더 열기** (U+E838).
 - A separator, then an info block (12/16 secondary): "quota-baton <version> · 코어 실행 중" (or "코어 연결 끊김"), and on the next line "설정 파일: config.toml".
 
-### 8.3 Quit menu (width 300), from [종료]
+### 8.3 Quit confirmation window, from [종료]
 
-- **Placement.** As for the settings menu.
-- **Items.** Two two-line items, each 52 high. The title is 13/18 text, the subtitle 12/16 secondary with 2 gap, both left at item x + 12.
-  - "트레이만 닫기" / "프록시는 계속 실행됩니다. CLI는 그대로 작동합니다."
-  - "트레이와 프록시 종료" / "quota-baton을 거치는 CLI 요청이 멈춥니다."
-- **Keyboard focus.** It starts on the first item.
+A separate native window (dialog template 264) built on the reset dialogs' style. Quitting needs the configured language's phrase typed into it; there is no tray-only close.
+
+- **Entry.** Click, Enter or Space on [종료], or its UIA Invoke. The list hides first. While the window is open, a tray-icon click, double click, notification click or a second quit request brings it to the front; there is never a second window.
+- **Text, by the tray's language setting.**
+
+| Element | Korean | English |
+|---|---|---|
+| Caption | `quota-baton 종료` | `Quit quota-baton` |
+| Heading | `quota-baton을 종료할까요?` | `Quit quota-baton?` |
+| Effect | `트레이와 프록시가 함께 꺼집니다.` | `The tray and the proxy both stop.` |
+| Detail | `새 요청은 바로 받지 않습니다. 처리 중인 요청은 30초까지 기다리고, 그보다 오래 걸리는 요청은 중간에 끊깁니다. 다시 켤 때까지 quota-baton을 거치는 Claude Code와 Codex 요청은 실패합니다.` | `New requests are refused right away. Requests in progress get up to 30 seconds to finish; anything longer is cut off. Until you start quota-baton again, Claude Code and Codex requests routed through it fail.` |
+| Instruction | `계속하려면 아래에 ‘종료합니다’를 직접 입력하세요.` | `To continue, type “quit” below.` |
+| Hint, paste refused | `붙여넣기는 쓸 수 없습니다. 직접 입력하세요.` | `Pasting is turned off. Type the phrase.` |
+| Hint, wrong keyboard mode | `영문으로 입력되고 있습니다. 한/영 키를 누른 뒤 다시 입력하세요.` | `You are typing in Korean. Press the 한/영 key, then type again.` |
+| Hint, Enter on a wrong phrase | `문구가 다릅니다. ‘종료합니다’를 그대로 입력하세요.` | `That does not match. Type “quit” exactly.` |
+| Buttons | `취소`, `종료` (red label) | `Cancel`, `Quit` |
+
+  The 30 is `QUIT_DRAIN_SECS`, the same constant sent as `drain_timeout_secs`.
+- **Phrase.** `종료합니다` or `quit`, compared after: full-width forms to ASCII and U+3000 to a space; conjoining jamo composed to syllables; both ends trimmed; ASCII lowercased. Interior spaces, punctuation, a prefix or suffix, and the other language's phrase do not match. The field holds at most 32 characters. [종료] is enabled while the text matches and the text is checked again when it is activated.
+- **Paste.** `WM_PASTE` (Ctrl+V, Shift+Insert, tools) and the context menu are dropped, with the paste hint. Programmatic text setting and synthetic keystrokes are not blocked (input methods and accessibility tools use them).
+- **Keys.** Enter in the field moves focus to [종료] when the text matches, shows the mismatch hint when it does not, and never quits; Enter on [종료] quits, on [취소] cancels. Esc, Alt+F4 or the caption close button cancel. Tab order: field, [취소], [종료].
+- **After a confirmed quit.** One `POST /admin/v1/lifecycle/shutdown` with `drain_timeout_secs` 30. Accepted, or no core listening (connection refused): the tray exits 0. Any other failure shows the existing message box and keeps the tray.
 
 ## 9. Buttons
 
@@ -384,6 +402,7 @@ The "(요일)" weekday form appears only in tooltips.
   - Left and Right on a disclosure line collapse and expand it.
 - **Row activation.** Enter, Space, Shift+F10 or Apps open the row menu. Inside a menu the arrows move the highlight, Enter activates, and Esc closes the menu and returns focus to the row.
 - **Esc.** With no menu open, Esc closes the flyout.
+- **Alt+F4.** Alt+F4 and every other `SC_CLOSE` on the flyout hide the list, as a tray-icon click does; the tray keeps running. Only a bare `WM_CLOSE` (the installer's `Close-Tray`) exits the tray.
 - **Focus ring.** As in the old spec §12: an inner 1 DIP focus-inner ring and an outer 2 DIP focus-outer ring, 3 DIP outside the control. A row's ring follows its hover rect (x 4–356, radius 6).
 - **Hit targets.**
   - **Row.** The whole row rect, x 4–356 × the full row height including padding. A click or right-click anywhere opens the row menu. Hover draws the overlay on that rect at radius 6.
@@ -614,9 +633,9 @@ Keep Settings in its existing footer position and add a single “계정 전환 
 
 Use the tray palette, readable account names and clear keyboard focus across both dialogs. The manual dialog identifies the affected account, scope, expiration and the irreversible cost of **one** credit. Cancel is the safe default. The settings window labels the recurring permission separately and keeps Stop all available while the user inspects account details or history. Opening either window, selecting an account or starting setup must never authorize a use. Keep native text editing for Korean input and screen readers. Recheck the control state after theme changes, scaling, expiry or account refresh.
 
-### Windows release checks for both dialogs
+### Windows release checks for the three dialogs
 
-Launch the built tray on a clean Windows desktop using its normal activation context. A development process may load a newer common-controls library and hide an unavailable entry point. Verify that the tray starts and can open settings before replacing an installed copy.
+Launch the built tray on a clean Windows desktop using its normal activation context. A development process may load a newer common-controls library and hide an unavailable entry point. Verify that the tray starts and can open settings and the quit confirmation (§8.3) before replacing an installed copy.
 
 Use synthetic accounts for consent and expiry checks. Inspect Korean and English text, light and dark palettes, and 100%, 150% and 200% scaling. Include an unbroken account name, the complete safety warning and a history long enough to scroll. Verify that changing the selected account or opening history clears partial consent. With settings closed, check for one reminder, one mock redemption and one completion notification. On a live installation only open and close the unselected settings view.
 
