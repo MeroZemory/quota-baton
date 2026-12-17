@@ -1068,3 +1068,12 @@ The initial engineering thresholds are 5% used in at least one affected window t
 Two short Codex detours in December followed the same sequence. Account B reported 99–100% weekly use with credit use off, so the C5 preventive hold rested it and moved its conversations to A. Seconds later the user enabled credits on B, which released the hold. The conversations returned to B only when A hit its five-hour limit. The investigation (`.sandbox/reports/rca-short-detours-20261217.md`) found no misclassification. Raising the 99% threshold would risk unconsented credit spending.
 
 The user kept the current behavior. Enabling credits on a resting account does not pull back conversations that recently left it. Free subscription quota on the destination is used before paid credits on the origin. The cost is one uncached first request per moved conversation on the destination. Upload volume is not part of the cost, because Codex HTTP resends the full input on every turn on either account.
+
+<a id="d40"></a>
+## D40. Match the official one-hour main-conversation cache in claude-qb — Accepted (user direction, 2026-12-17)
+
+Claude Code requests a one-hour prompt cache for the main conversation only when it is signed in to a Claude subscription and within plan usage. claude-qb connects with `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`, so Claude Code treats it as an API-key client and requests five minutes ([official page](https://code.claude.com/docs/en/prompt-caching)). Requests that resume after a 5–60 minute pause on the same account therefore recompute their context, which costs far more than the recomputation after an account change.
+
+The user chose parity with direct subscription use. The dedicated claude-qb home gets `promptCacheTtl: "1h"` for the main conversation. Subagents keep the official five-minute default. QB first records one-hour and five-minute cache writes separately in the ledger, then compares the same aggregates after two weeks. It reverts to five minutes if they are worse.
+
+The user also dropped the proposed rule that prefers an account whose cache is still warm when a move happens. It would have changed no routing result in the measured period and returns only if moves start to land on accounts whose cache is still warm. Sending only the new turns to a previous account is not built: Claude and Codex HTTP keep no provider-side state to append to.
