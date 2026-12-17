@@ -678,6 +678,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r16_snapshot_preserves_observed_credit_pace_without_paid_signal() {
+        let mut raw = wire_bundle();
+        let account = &mut raw["state"]["accounts"][0];
+        account["credits_in_use"] = json!(false);
+        account["recent_credits_per_hour"] = json!(4000.);
+        account["windows"][0]["used_pct"] = json!(100.);
+        account["usage_forecast"]["windows"][0]["used_pct"] = json!(100.);
+        account["usage_forecast"]["windows"][0]["outcome"] = json!("exhausted");
+        let (client, server) = server(&raw);
+        let captured = capture(&client).await.unwrap();
+        server.join().unwrap();
+        let decoded = decode(&encode(&captured).unwrap()).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-10-23T12:00:00Z").unwrap();
+        let projected = decoded.project(now.to_utc().into()).unwrap();
+        let row = projected
+            .accounts
+            .sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .find(|a| a.raw.id == "cx-000001")
+            .unwrap();
+        assert_eq!(row.raw.credits_in_use, Some(false));
+        assert_eq!(row.raw.recent_credits_per_hour, Some(4000.));
+        assert!(row.credits.as_ref().unwrap().text.contains("4,000"));
+    }
+
+    #[tokio::test]
     async fn r16_snapshot_actual_admin_dto_roundtrip_preserves_rendered_facts() {
         let (client, server) = server(&wire_bundle());
         let captured = capture(&client).await.unwrap();

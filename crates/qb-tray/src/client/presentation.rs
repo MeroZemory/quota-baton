@@ -67,6 +67,10 @@ pub struct PresentationAccount {
     pub reset_credits: Option<qb_proto::reset_credits::ResetCreditInventory>,
     #[serde(default)]
     pub credits_in_use: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_credits_per_hour: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub credit_protected: bool,
     #[serde(default)]
     pub pool_eligible: Option<bool>,
     #[serde(default)]
