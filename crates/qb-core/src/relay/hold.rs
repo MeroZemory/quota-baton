@@ -634,6 +634,25 @@ mod tests {
         }
     }
 
+    /// An untyped body that stalls after `data: {` is held only up to the hold
+    /// timeout, then committed with exactly the bytes received.
+    #[tokio::test(start_paused = true)]
+    async fn untyped_body_stalled_inside_its_first_event_ends_in_hold_timeout() {
+        let chunks = vec![Ok(Bytes::from_static(b"data: {"))];
+        let stream = futures_util::stream::iter(chunks).chain(futures_util::stream::pending());
+        let started = tokio::time::Instant::now();
+        let held = hold(
+            StatusCode::OK,
+            &HeaderMap::new(),
+            Box::pin(stream),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(held.decision, CommitDecision::HoldTimeout);
+        assert_eq!(held.prefix.as_ref(), b"data: {");
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+    }
+
     #[tokio::test]
     async fn unknown_and_stacked_encodings_commit_before_polling_delayed_stream() {
         for values in [

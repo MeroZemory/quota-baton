@@ -1956,6 +1956,69 @@ async fn c6_row_12a_untyped_or_identity_stacked_sse_first_error_fails_over_befor
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+// Negative control for the test above (review 2026-12-17 hold-observer 2.1):
+// an untyped successful stream must never be retried on another account.
+#[tokio::test]
+async fn c6_row_12a_untyped_or_identity_stacked_successful_sse_never_fails_over() {
+    let stream = [
+        Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_synthetic\"}}\n\n",
+        ),
+        Bytes::from_static(
+            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_synthetic\",\"status\":\"completed\"}}\n\n",
+        ),
+    ];
+    let raw = stream.concat();
+    let mut failures = Vec::new();
+    for shape in ["no-content-type", "octet-stream", "identity-twice"] {
+        let h = Harness::new(Provider::Codex, 2, 384, 1024).await;
+        let mut success = ScriptedResponse::sse(
+            stream
+                .iter()
+                .map(|chunk| (Duration::ZERO, chunk.clone()))
+                .collect(),
+        );
+        match shape {
+            "no-content-type" => {
+                success.headers.remove("content-type");
+            }
+            "octet-stream" => {
+                success
+                    .headers
+                    .insert("content-type", "application/octet-stream".parse().unwrap());
+            }
+            _ => {
+                success
+                    .headers
+                    .append("content-encoding", "identity".parse().unwrap());
+                success
+                    .headers
+                    .append("content-encoding", "identity".parse().unwrap());
+            }
+        }
+        h.fake.state.push(success);
+        // A second scripted reply would only be used by a wrong failover.
+        h.fake.state.push(ok());
+        let response = h.send(Provider::Codex, "{}").await;
+        let status = response.status();
+        let body = response.bytes().await.unwrap();
+        let dials = h.fake.state.requests().len();
+        let cooling = h
+            .store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|a| matches!(a.health, Health::Cooling { .. }))
+            .count();
+        if status != 200 || body.as_ref() != raw.as_slice() || dials != 1 || cooling != 0 {
+            failures.push(format!(
+                "{shape}: status={status} identical={} dials={dials} cooling={cooling}",
+                body.as_ref() == raw.as_slice()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
 #[tokio::test]
 async fn c6_row_14_replays_earliest_genuine_compressed_limit_with_retry_after() {
     use std::io::Write;
