@@ -3,7 +3,7 @@ use super::*;
 // Only child processes see these paths. In particular, CutoverPaths must never
 // discover the developer's session map, other clients or plaintext reports.
 fn r3_wire_command(home: &Path) -> Command {
-    let profile = home.join("synthetic-profile").canonicalize().unwrap();
+    let profile = r3_profile(home).canonicalize().unwrap();
     let appdata = profile.join("AppData/Roaming");
     let mut cmd = command(home);
     cmd.env("USERPROFILE", &profile)
@@ -23,9 +23,43 @@ const R3_SECRETS: &[&str] = &[
     "synthetic-r3-provider-secret",
 ];
 
-fn r3_wire_fixture(codex: bool) -> tempfile::TempDir {
+// The synthetic profile is a sibling of QB_HOME, never inside it: `wire --apply`
+// refuses a QB_HOME that contains or is contained in the profile's Codex homes.
+struct R3Home {
+    home: tempfile::TempDir,
+    _profile: tempfile::TempDir,
+}
+
+impl R3Home {
+    fn path(&self) -> &Path {
+        self.home.path()
+    }
+}
+
+fn r3_profile(home: &Path) -> std::path::PathBuf {
+    let name = home.file_name().unwrap().to_str().unwrap();
+    home.with_file_name(format!("{name}-synthetic-profile"))
+}
+
+fn r3_wire_fixture(codex: bool) -> R3Home {
     let home = fixture();
-    let profile = home.path().join("synthetic-profile");
+    let name = home
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let profile_dir = qb_testkit::fixture::prepare_tempdir(
+        tempfile::Builder::new()
+            .prefix(&format!("{name}-synthetic-profile"))
+            .rand_bytes(0)
+            .tempdir_in(home.path().parent().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let profile = r3_profile(home.path());
+    assert_eq!(profile_dir.path(), profile);
     std::fs::create_dir_all(profile.join(".claude")).unwrap();
     std::fs::create_dir_all(profile.join("AppData/Roaming/herdr")).unwrap();
     std::fs::write(
@@ -67,7 +101,10 @@ fn r3_wire_fixture(codex: bool) -> tempfile::TempDir {
         )
         .unwrap();
     }
-    home
+    R3Home {
+        home,
+        _profile: profile_dir,
+    }
 }
 
 fn r3_tree(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
@@ -94,6 +131,17 @@ fn r3_tree(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option
     }
     let mut tree = std::collections::BTreeMap::new();
     visit(root, root, &mut tree);
+    let profile = r3_profile(root);
+    if profile.is_dir() {
+        let mut nested = std::collections::BTreeMap::new();
+        visit(&profile, &profile, &mut nested);
+        tree.insert("synthetic-profile".into(), None);
+        tree.extend(
+            nested
+                .into_iter()
+                .map(|(path, value)| (Path::new("synthetic-profile").join(path), value)),
+        );
+    }
     tree
 }
 
@@ -205,7 +253,7 @@ fn r3_wire_dedicated_and_auto_dry_runs_leave_source_and_launcher_untouched() {
 #[test]
 fn r3_wire_explicit_default_preserves_legacy_preview() {
     let home = r3_wire_fixture(true);
-    let codex = home.path().join("synthetic-profile/.codex");
+    let codex = r3_profile(home.path()).join(".codex");
     // Old preview fixtures need not describe the new automatic CPA detection.
     std::fs::write(
         codex.join("config.toml"),
@@ -243,7 +291,7 @@ fn r3_wire_explicit_default_preserves_legacy_preview() {
 // roots. No parent-process environment discovery or mutation is needed.
 #[cfg(debug_assertions)]
 fn r3_apply_command(home: &Path) -> Command {
-    let profile = home.join("synthetic-profile").canonicalize().unwrap();
+    let profile = r3_profile(home).canonicalize().unwrap();
     let mut cmd = r3_wire_command(home);
     cmd.env("USERPROFILE", &profile)
         .env("HOME", &profile)
@@ -255,7 +303,7 @@ fn r3_apply_command(home: &Path) -> Command {
 }
 
 #[cfg(debug_assertions)]
-fn r3_apply_fixture(upstream: &str) -> tempfile::TempDir {
+fn r3_apply_fixture(upstream: &str) -> R3Home {
     // Seed Codex source files too: None must leave them byte-exact even though
     // the only imported/eligible account below is Claude.
     let home = r3_wire_fixture(true);
@@ -272,7 +320,7 @@ fn r3_apply_fixture(upstream: &str) -> tempfile::TempDir {
     config.routing.validate().unwrap();
     // The copied preview source contains a legacy CPA URL. Replace it in this
     // fixture too, so every configured endpoint is synthetic numeric loopback.
-    let source = home.path().join("synthetic-profile/.codex/config.toml");
+    let source = r3_profile(home.path()).join(".codex/config.toml");
     let text = std::fs::read_to_string(&source).unwrap();
     std::fs::write(source, text.replace("http://127.0.0.1:10100/v1", upstream)).unwrap();
     let cpa = home.path().join("synthetic-r3-cpa");
@@ -420,11 +468,7 @@ async fn r3_wire_none_apply_with_real_claude_only_core_and_exact_unwire() {
     let real_run_before = status_platform::real_run_snapshot().unwrap();
     let fake = qb_testkit::ScriptedUpstream::start().await.unwrap();
     let home = r3_apply_fixture(&fake.url);
-    let profile = home
-        .path()
-        .join("synthetic-profile")
-        .canonicalize()
-        .unwrap();
+    let profile = r3_profile(home.path()).canonicalize().unwrap();
     // No npm installation or APPDATA variable may be required for None.
     std::fs::remove_file(profile.join("AppData/Roaming/npm/codex.cmd")).unwrap();
     std::fs::remove_dir(profile.join("AppData/Roaming/npm")).unwrap();
@@ -508,7 +552,7 @@ async fn r3_wire_dedicated_refuses_real_healthy_claude_only_core_without_mutatio
     let home = r3_apply_fixture(&fake.url);
     let core = r2a_core(home.path()).await;
     r3_apply_core_state(home.path(), 0).await;
-    let profile = home.path().join("synthetic-profile");
+    let profile = r3_profile(home.path());
     let before = r3_apply_profile(&profile);
     let config_before = std::fs::read(home.path().join("config.toml")).unwrap();
     let output = r3_apply_command(home.path())
@@ -575,11 +619,7 @@ async fn r3_wire_dedicated_apply_with_both_providers_and_unwire_preserves_sessio
         if claude_mode == "dedicated" {
             r3_claude_launcher_fixture(home.path());
         }
-        let profile = home
-            .path()
-            .join("synthetic-profile")
-            .canonicalize()
-            .unwrap();
+        let profile = r3_profile(home.path()).canonicalize().unwrap();
         let direct_sessions = profile.join(".codex/sessions");
         std::fs::create_dir(&direct_sessions).unwrap();
         let direct_session = direct_sessions.join("synthetic-direct.jsonl");
@@ -812,11 +852,7 @@ async fn r4_wire_apply_quota_cooling_binary_regressions() {
                 }
             }
             r3_claude_launcher_fixture(home.path());
-            let profile = home
-                .path()
-                .join("synthetic-profile")
-                .canonicalize()
-                .unwrap();
+            let profile = r3_profile(home.path()).canonicalize().unwrap();
             let before = r3_apply_profile(&profile);
             let config_before = std::fs::read(home.path().join("config.toml")).unwrap();
             let config = qb_core::config::Config::load(home.path()).unwrap();
@@ -1514,7 +1550,7 @@ fn offline_status_and_actions_use_synthetic_metadata_and_quota() {
     for expected in [
         "중지됨",
         "CPA는 계속 실행되어야 합니다 (연결 계정 1개의 토큰 갱신)",
-        "대기 중",
+        "계정 한도 도달",
         "할당량 소진",
         "합성 계정",
         "62.5%",
@@ -1840,7 +1876,7 @@ async fn r2a_cli_refreshes_disabled_owned_account_online_and_offline() {
 
 // R3 Claude opt-in: fake PATH entries are never executed by wire.
 fn r3_claude_command(home: &Path) -> Command {
-    let profile = home.join("synthetic-profile").canonicalize().unwrap();
+    let profile = r3_profile(home).canonicalize().unwrap();
     let mut command = r3_wire_command(home);
     command
         .env("PATH", profile.join("AppData/Roaming/npm"))
@@ -1849,7 +1885,7 @@ fn r3_claude_command(home: &Path) -> Command {
 }
 
 fn r3_claude_launcher_fixture(home: &Path) -> std::path::PathBuf {
-    let npm = home.join("synthetic-profile/AppData/Roaming/npm");
+    let npm = r3_profile(home).join("AppData/Roaming/npm");
     std::fs::create_dir_all(&npm).unwrap();
     let command = npm.join("claude.cmd");
     std::fs::write(
@@ -1893,7 +1929,7 @@ fn r3_claude_dedicated_default_preview_writes_nothing_and_preserves_default_sett
 #[test]
 fn r3_claude_dedicated_missing_command_and_invalid_mode_refuse_without_writes() {
     let home = r3_wire_fixture(false);
-    std::fs::create_dir_all(home.path().join("synthetic-profile/AppData/Roaming/npm")).unwrap();
+    std::fs::create_dir_all(r3_profile(home.path()).join("AppData/Roaming/npm")).unwrap();
     let before = r3_tree(home.path());
     let output = r3_claude_command(home.path())
         .args(["wire", "--codex-mode", "none"])
@@ -1918,7 +1954,7 @@ fn r3_claude_dedicated_missing_command_and_invalid_mode_refuse_without_writes() 
 #[test]
 fn r3_claude_none_skips_missing_claude_settings_and_command() {
     let home = r3_wire_fixture(true);
-    std::fs::remove_file(home.path().join("synthetic-profile/.claude/settings.json")).unwrap();
+    std::fs::remove_file(r3_profile(home.path()).join(".claude/settings.json")).unwrap();
     let before = r3_tree(home.path());
     let output = r3_claude_command(home.path())
         .args(["wire", "--codex-mode", "dedicated", "--claude-mode", "none"])
@@ -1941,11 +1977,7 @@ async fn r3_claude_dedicated_apply_real_core_exact_payload_launcher_and_round_tr
     let fake = qb_testkit::ScriptedUpstream::start().await.unwrap();
     let home = r3_apply_fixture(&fake.url);
     let resolved = r3_claude_launcher_fixture(home.path());
-    let profile = home
-        .path()
-        .join("synthetic-profile")
-        .canonicalize()
-        .unwrap();
+    let profile = r3_profile(home.path()).canonicalize().unwrap();
     let before = r3_apply_profile(&profile);
     let source_before = std::fs::read(profile.join(".claude/settings.json")).unwrap();
     let core = r2a_core_in(home.path(), &profile).await;
