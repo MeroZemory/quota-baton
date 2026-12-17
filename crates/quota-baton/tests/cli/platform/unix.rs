@@ -6,10 +6,13 @@ pub(super) fn configure_test_registry(_command: &mut std::process::Command) -> s
     Ok(())
 }
 
-pub(super) fn real_run_snapshot() -> std::io::Result<()> {
-    Ok(())
+/// Unix has no login autostart values to protect; the snapshot is empty.
+pub(super) struct RunSnapshot;
+
+pub(super) fn real_run_snapshot() -> std::io::Result<RunSnapshot> {
+    Ok(RunSnapshot)
 }
 
-pub(super) fn verify_real_run_unchanged(_before: &()) -> std::io::Result<()> {
+pub(super) fn verify_real_run_unchanged(_before: &RunSnapshot) -> std::io::Result<()> {
     Ok(())
 }

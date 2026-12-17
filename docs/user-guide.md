@@ -43,6 +43,8 @@ codex-qb
 
 같은 설치 명령을 다시 실행하면 `%LOCALAPPDATA%\Programs\quota-baton`에 설치된 버전을 업데이트합니다. 사용 중인 이전 실행 파일은 다음 설치 때 정리합니다. 업데이트 도중 트레이가 종료됐다면 설치 프로그램이 다시 실행을 시도합니다. 아이콘이 보이지 않으면 `quota-baton-tray.exe`를 실행하고, 실패하면 데이터 폴더의 `logs`에서 `tray_startup_failed`를 찾으세요.
 
+Claude Code를 올린 뒤에는 공식 문서의 캐시 수명 결정 순서와 설정 출처가 `claude-qb`의 확인 규칙([주 대화의 1시간 캐시](#claude-qb-주-대화의-1시간-캐시))과 같은지 한 번 대조하세요. 새 출처가 생겼으면 규칙을 고칠 때까지 `wire --claude-main-cache-ttl default --apply`로 끄는 것을 고려하세요.
+
 기본 데이터 폴더는 `%LOCALAPPDATA%\quota-baton`입니다. 설정은 이 폴더의 `config.toml`에 저장됩니다. 테스트 환경을 분리하려면 `QB_HOME`에 다른 경로를 지정하세요.
 
 <details>
@@ -439,6 +441,38 @@ quota-baton.exe unwire --apply
 ```
 
 `unwire`는 자신이 만든 파일과 연결의 변경 여부를 확인해 제거합니다. 별도 홈의 `~/.codex-acct/qb/sessions` 대화 기록은 남깁니다. 사용자가 수정한 파일은 자동으로 덮어쓰지 않으므로, 변경 내용을 확인한 뒤 필요한 경우에만 강제 적용 옵션을 사용하세요. 연결과 해제는 [C11 관리 API](contract.md#c11-admin-api)와 [C12 저장 형식](contract.md#c12-persistence-formats)에 따라 변경 기록과 함께 처리합니다.
+
+### claude-qb 주 대화의 1시간 캐시
+
+구독으로 직접 로그인한 Claude Code는 주 대화에 1시간, 하위 에이전트에 5분짜리 프롬프트 캐시를 요청합니다. `claude-qb`도 같은 구독 계정을 쓰므로 같은 방식을 따릅니다. Windows의 `claude-qb`는 실행할 때마다 사용자가 캐시 수명을 어딘가에 정해 두었는지 확인합니다. 아무 데도 없으면 그 실행의 Claude Code 프로세스에만 `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`와 표시 변수 `QB_PROMPT_CACHE_TTL_SOURCE=launcher`를 넣습니다. 하위 에이전트는 공식 기본값인 5분 그대로입니다. quota-baton은 이 일로 설정 파일을 쓰지 않습니다.
+
+사용자가 정한 값이 항상 이깁니다. 실행기는 다음 출처를 읽기만 하고, 하나라도 수명을 정했으면 넣지 않습니다.
+
+1. 환경 변수 `CLAUDE_CODE_PROMPT_CACHE_TTL`, `FORCE_PROMPT_CACHING_5M`, `ENABLE_PROMPT_CACHING_1H`
+2. 사용자 설정(`CLAUDE_CONFIG_DIR` 또는 `%USERPROFILE%\.claude`의 `settings.json`)과 현재 폴더의 `.claude\settings.json`, `.claude\settings.local.json`. 최상위 `promptCacheTtl`이나 `env` 블록의 위 변수가 있으면 선택으로 봅니다.
+3. 관리 설정(`managed-settings.json`, `managed-settings.d`, 레지스트리 `SOFTWARE\Policies\ClaudeCode`, `remote-settings.json`). 내용과 관계없이 있기만 하면 넣지 않습니다.
+4. `claude-qb`에 직접 넘긴 `--settings`나 `--setting-sources`
+
+설정 파일을 읽지 못하거나 JSON 객체가 아니면, 판단할 수 없으므로 넣지 않고 공식 기본 동작을 따릅니다. 연결 기록이 없거나 설치가 끝나지 않은 경우도 같습니다.
+
+끄는 방법은 세 가지입니다.
+
+```powershell
+quota-baton.exe wire --claude-main-cache-ttl default          # 미리보기
+quota-baton.exe wire --claude-main-cache-ttl default --apply  # 이후 모든 claude-qb 실행에서 끔
+```
+
+- 실행할 때 `CLAUDE_CODE_PROMPT_CACHE_TTL=5m`이나 `FORCE_PROMPT_CACHING_5M=1`을 지정합니다.
+- 사용자 설정이나 프로젝트 설정에 `"promptCacheTtl": "5m"`을 둡니다.
+
+다시 켜려면 `--claude-main-cache-ttl 1h --apply`를 씁니다. 이 결정은 Claude 전용 연결(`--claude-mode dedicated`)에만 있고, 설치 갱신이나 `wire --apply --force`는 바꾸지 않습니다. 이전 버전에서 연결한 설치는 결정이 없음으로 남아 넣지 않으며, 위 명령으로 켜야 합니다. 바꾼 결정은 새로 시작한 `claude-qb` 세션부터 적용됩니다. 미리보기와 `quota-baton doctor`는 현재 결정과 현재 폴더에서 넣을지, 넣지 않으면 어느 종류의 출처 때문인지 보여 줍니다. 현재 폴더 판정은 실행기와 같은 기준으로 지금 설치 상태를 봅니다. 그래서 설치가 끝나지 않았거나 보존 상태인 연결의 미리보기에는 "넣지 않음"과 그 이유가 나오고, `--apply` 뒤에는 저장된 연결 기록으로 다시 판정합니다.
+
+알아 둘 점은 다음과 같습니다.
+
+- 세션이 시작된 뒤 설정에 새로 넣은 `promptCacheTtl` 키는 다음 실행부터 지켜집니다. 설정 `env` 블록에 넣은 TTL 변수는 실행 중에도 다시 적용되므로 그 세션에서도 이깁니다.
+- `claude-qb` 세션 안에서 일반 `claude`를 실행하면 바깥 세션의 `1h`를 그대로 물려받습니다. 그 폴더의 설정을 따르게 하려면 안에서도 `claude-qb`를 쓰거나 TTL 변수를 직접 지정하세요.
+- 유료 크레딧을 켠 Claude 계정이 요금제 사용량을 넘겨 쓰는 동안에는 주 대화의 캐시 쓰기가 1시간 단가(입력 단가의 2배)로 청구됩니다. 공식 클라이언트는 이때 5분으로 낮추지만 `claude-qb`는 실행할 때 한 번 정한 수명을 유지합니다.
+- `%USERPROFILE%\.claude-qb\settings.json`을 직접 고치지 마세요. 손으로 넣은 TTL 설정도 사용자 선택으로 취급되지만, 이후 `wire` 갱신이 그 파일을 교체하지 못하게 됩니다.
 
 ### Codex 실행 계정과 모델 고르기
 

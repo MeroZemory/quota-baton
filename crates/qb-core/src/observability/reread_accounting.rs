@@ -695,6 +695,7 @@ mod tests {
             input_tokens: Some(v),
             cached_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         }
     }
     fn normal(a: &mut Accounting, value: u64, at: i64) {
@@ -843,6 +844,7 @@ mod tests {
                         input_tokens: Some(u64::MAX),
                         cached_tokens: None,
                         cache_creation_input_tokens: creation,
+                        ..Default::default()
                     },
                     t(3),
                 )
@@ -865,6 +867,7 @@ mod tests {
             input_tokens: Some(20),
             cached_tokens: Some(12),
             cache_creation_input_tokens: Some(7),
+            ..Default::default()
         };
         assert_eq!(uncached(Provider::Codex, u), Some(8));
         assert_eq!(uncached(Provider::Claude, u), Some(27));
@@ -1443,6 +1446,7 @@ mod tests {
             input_tokens: Some(10),
             cached_tokens: Some(100),
             cache_creation_input_tokens: Some(20),
+            ..Default::default()
         };
         r.finish(ticket, true, Some(&usage), t(1)).unwrap();
         r.moved(Provider::Claude, "s", "b", None, t(2)).unwrap();

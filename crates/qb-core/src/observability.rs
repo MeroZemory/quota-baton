@@ -115,6 +115,12 @@ pub struct RequestRecord {
     /// or succeeded. A fixed category only (C12), never bytes or content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_observer: Option<String>,
+    /// Codex conversation digest (C12): 12 hex characters, never the raw header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv: Option<String>,
+    /// `thread` when `conv` was derived from the request headers, else `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_source: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -122,6 +128,28 @@ pub struct CacheUsage {
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
+    /// Claude cache writes split by lifetime (C12). Both are set together, only
+    /// from one usage event whose split adds up to that event's total, and only
+    /// when the pair still adds up to the row's final total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<u64>,
+}
+
+impl CacheUsage {
+    /// The row-level check: a split pair that no longer adds up to the final
+    /// total (or has no total) is dropped as a whole, never zero-filled.
+    pub fn settle_cache_creation_split(&mut self) {
+        let pair = self
+            .cache_creation_5m_input_tokens
+            .zip(self.cache_creation_1h_input_tokens)
+            .and_then(|(five, hour)| five.checked_add(hour));
+        if pair.is_none() || pair != self.cache_creation_input_tokens {
+            self.cache_creation_5m_input_tokens = None;
+            self.cache_creation_1h_input_tokens = None;
+        }
+    }
 }
 
 /// Only numerical usage fields cross the response observer into the ledger.
@@ -130,12 +158,21 @@ pub fn cache_usage(event: &serde_json::Value) -> Option<CacheUsage> {
         .get("usage")
         .or_else(|| event.get("response")?.get("usage"))
         .or_else(|| event.get("message")?.get("usage"))?;
+    let total = usage["cache_creation_input_tokens"].as_u64();
+    // One event's split is a pair only when both parts exist and add up to
+    // the same event's total.
+    let split = usage["cache_creation"]["ephemeral_5m_input_tokens"]
+        .as_u64()
+        .zip(usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64())
+        .filter(|(five, hour)| total.is_some() && five.checked_add(*hour) == total);
     let result = CacheUsage {
         input_tokens: usage["input_tokens"].as_u64(),
         cached_tokens: usage["cache_read_input_tokens"]
             .as_u64()
             .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64()),
-        cache_creation_input_tokens: usage["cache_creation_input_tokens"].as_u64(),
+        cache_creation_input_tokens: total,
+        cache_creation_5m_input_tokens: split.map(|(five, _)| five),
+        cache_creation_1h_input_tokens: split.map(|(_, hour)| hour),
     };
     (result.input_tokens.is_some()
         || result.cached_tokens.is_some()
@@ -144,7 +181,9 @@ pub fn cache_usage(event: &serde_json::Value) -> Option<CacheUsage> {
 }
 
 /// Merge cumulative numeric fields from ONE turn, replacing present fields, never adding.
-/// Claude message_start and message_delta may expose disjoint usage fields.
+/// Claude message_start and message_delta may expose disjoint usage fields. The
+/// 5m/1h split is replaced only by a whole valid pair, so a row never combines
+/// the two parts from different events.
 pub fn merge_cache_usage(target: &mut Option<CacheUsage>, incoming: CacheUsage) {
     let current = target.get_or_insert_with(CacheUsage::default);
     current.input_tokens = incoming.input_tokens.or(current.input_tokens);
@@ -152,6 +191,13 @@ pub fn merge_cache_usage(target: &mut Option<CacheUsage>, incoming: CacheUsage) 
     current.cache_creation_input_tokens = incoming
         .cache_creation_input_tokens
         .or(current.cache_creation_input_tokens);
+    if let (Some(five), Some(hour)) = (
+        incoming.cache_creation_5m_input_tokens,
+        incoming.cache_creation_1h_input_tokens,
+    ) {
+        current.cache_creation_5m_input_tokens = Some(five);
+        current.cache_creation_1h_input_tokens = Some(hour);
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1412,6 +1458,12 @@ impl Observability {
         record.session = record
             .session
             .filter(|v| v.len() == 12 && v.bytes().all(|c| c.is_ascii_hexdigit()));
+        record.conv = record
+            .conv
+            .filter(|v| v.len() == 12 && v.bytes().all(|c| c.is_ascii_hexdigit()));
+        record.conv_source = record
+            .conv_source
+            .filter(|v| matches!(v.as_str(), "thread" | "none"));
         record.ua = record.ua.as_deref().and_then(product);
         record.model = record.model.as_deref().and_then(safe_identifier);
         if let Some(id) = &record.account {
@@ -1421,6 +1473,9 @@ impl Observability {
                 .regime(id, None, record.model.as_deref());
         }
         record.originator = record.originator.as_deref().and_then(safe_identifier);
+        if let Some(usage) = record.cache_usage.as_mut() {
+            usage.settle_cache_creation_split();
+        }
         if let Ok(value) = serde_json::to_value(record) {
             self.enqueue(Command::Ledger(value));
         }
@@ -3084,6 +3139,153 @@ mod tests {
         );
     }
 
+    /// Run usage events through the observer's merge and the row-level check.
+    fn settled(events: &[serde_json::Value]) -> Option<CacheUsage> {
+        let mut merged = None;
+        for event in events {
+            if let Some(usage) = cache_usage(event) {
+                merge_cache_usage(&mut merged, usage);
+            }
+        }
+        merged.map(|mut usage: CacheUsage| {
+            usage.settle_cache_creation_split();
+            usage
+        })
+    }
+
+    fn split(usage: Option<CacheUsage>) -> (Option<u64>, Option<u64>) {
+        let usage = usage.unwrap();
+        (
+            usage.cache_creation_5m_input_tokens,
+            usage.cache_creation_1h_input_tokens,
+        )
+    }
+
+    #[test]
+    fn a1_a2_cache_write_split_is_kept_only_as_a_whole_pair() {
+        // A1: one event with a split that adds up to its total.
+        let usage = settled(&[
+            json!({"usage":{"input_tokens":5,"cache_creation_input_tokens":30,
+            "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}}),
+        ]);
+        assert_eq!(split(usage), (Some(10), Some(20)));
+        assert_eq!(usage.unwrap().cache_creation_input_tokens, Some(30));
+        // A2: no split object leaves both fields empty, not zero.
+        let usage =
+            settled(&[json!({"usage":{"input_tokens":5,"cache_creation_input_tokens":30}})]);
+        assert_eq!(split(usage), (None, None));
+        let text = serde_json::to_string(&usage.unwrap()).unwrap();
+        assert!(!text.contains("5m") && !text.contains("1h"), "{text}");
+    }
+
+    #[test]
+    fn a2b_split_parts_are_never_assembled_from_different_events() {
+        let start =
+            |usage: serde_json::Value| json!({"type":"message_start","message":{"usage":usage}});
+        let delta = |usage: serde_json::Value| json!({"type":"message_delta","usage":usage});
+        // 5m only in message_start, 1h only in message_delta.
+        let usage = settled(&[
+            start(json!({"input_tokens":5,"cache_creation_input_tokens":30,
+                "cache_creation":{"ephemeral_5m_input_tokens":30}})),
+            delta(json!({"cache_creation_input_tokens":30,
+                "cache_creation":{"ephemeral_1h_input_tokens":0}})),
+        ]);
+        assert_eq!(split(usage), (None, None));
+        // The split inside one event does not add up to its total.
+        let usage = settled(&[start(
+            json!({"input_tokens":5,"cache_creation_input_tokens":30,
+            "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":10}}),
+        )]);
+        assert_eq!(split(usage), (None, None));
+        // message_delta changes only the total: the earlier pair no longer adds up.
+        let usage = settled(&[
+            start(json!({"input_tokens":5,"cache_creation_input_tokens":30,
+                "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}})),
+            delta(json!({"cache_creation_input_tokens":40})),
+        ]);
+        assert_eq!(split(usage), (None, None));
+        assert_eq!(usage.unwrap().cache_creation_input_tokens, Some(40));
+        // A valid pair followed by another valid pair keeps the later one.
+        let usage = settled(&[
+            start(json!({"input_tokens":5,"cache_creation_input_tokens":30,
+                "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}})),
+            delta(json!({"cache_creation_input_tokens":40,
+                "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":40}})),
+        ]);
+        assert_eq!(split(usage), (Some(0), Some(40)));
+        // No total at all: no pair.
+        let usage = settled(&[json!({"usage":{"input_tokens":5,
+            "cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}})]);
+        assert_eq!(split(usage), (None, None));
+    }
+
+    #[test]
+    fn a2b_exhaustive_small_event_orders_never_mix_or_mismatch() {
+        // Same idea as the design's formal check: every order of 1..=3 events over a
+        // small value space; a kept pair must come whole from one event whose own
+        // split added up, and must add up to the final total.
+        let values = [None, Some(0u64), Some(1), Some(2)];
+        let mut events = Vec::new();
+        for total in values {
+            for five in values {
+                for hour in values {
+                    let mut usage = json!({"input_tokens":1});
+                    if let Some(total) = total {
+                        usage["cache_creation_input_tokens"] = total.into();
+                    }
+                    let mut split = serde_json::Map::new();
+                    if let Some(five) = five {
+                        split.insert("ephemeral_5m_input_tokens".into(), five.into());
+                    }
+                    if let Some(hour) = hour {
+                        split.insert("ephemeral_1h_input_tokens".into(), hour.into());
+                    }
+                    if !split.is_empty() {
+                        usage["cache_creation"] = split.into();
+                    }
+                    events.push(json!({"usage":usage}));
+                }
+            }
+        }
+        let own_pair = |event: &serde_json::Value| {
+            let u = &event["usage"];
+            let total = u["cache_creation_input_tokens"].as_u64();
+            let five = u["cache_creation"]["ephemeral_5m_input_tokens"].as_u64();
+            let hour = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64();
+            five.zip(hour)
+                .filter(|(f, h)| total.is_some() && Some(f + h) == total)
+        };
+        let mut checked = 0u64;
+        let mut check = |sequence: &[&serde_json::Value]| {
+            let owned: Vec<_> = sequence.iter().map(|e| (*e).clone()).collect();
+            let usage = settled(&owned).unwrap();
+            if let (Some(five), Some(hour)) = (
+                usage.cache_creation_5m_input_tokens,
+                usage.cache_creation_1h_input_tokens,
+            ) {
+                assert_eq!(Some(five + hour), usage.cache_creation_input_tokens);
+                let last_pair = sequence.iter().rev().find_map(|e| own_pair(e));
+                assert_eq!(last_pair, Some((five, hour)), "{sequence:?}");
+            } else {
+                assert!(
+                    usage.cache_creation_5m_input_tokens.is_none()
+                        && usage.cache_creation_1h_input_tokens.is_none()
+                );
+            }
+            checked += 1;
+        };
+        for a in &events {
+            check(&[a]);
+            for b in &events {
+                check(&[a, b]);
+                for c in events.iter().step_by(7) {
+                    check(&[a, b, c]);
+                }
+            }
+        }
+        assert_eq!(checked, 64 + 64 * 64 + 64 * 64 * 10);
+    }
+
     #[test]
     fn move_guard_refusals_hash_key_and_only_new_trip_broadcasts() {
         let dir = directory();
@@ -3131,6 +3333,7 @@ mod tests {
             input_tokens: Some(10),
             cached_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
         let baseline = obs
             .accounting_begin(Provider::Codex, "private-canonical-key", "a", Some("m"), at)
@@ -3279,6 +3482,8 @@ mod tests {
             cache_usage: None,
             after_move: false,
             stream_observer: None,
+            conv: None,
+            conv_source: None,
         }
     }
 

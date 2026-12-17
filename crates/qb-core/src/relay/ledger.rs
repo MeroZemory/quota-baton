@@ -15,6 +15,60 @@ use crate::{
     session::Session,
 };
 
+/// Conversation headers read for the ledger only (C8, C12). The raw values stay
+/// in this request's memory to be hashed and never reach a record or log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConvHeaders {
+    /// No `thread-id`, or a header that appeared more than once.
+    Absent,
+    Thread {
+        thread: Vec<u8>,
+        subagent: Option<Vec<u8>>,
+    },
+}
+
+impl ConvHeaders {
+    fn read(headers: &HeaderMap) -> Self {
+        let mut threads = headers.get_all("thread-id").iter();
+        let mut subagents = headers.get_all("x-openai-subagent").iter();
+        let (Some(thread), None) = (threads.next(), threads.next()) else {
+            return Self::Absent;
+        };
+        let subagent = subagents.next();
+        if subagents.next().is_some() {
+            return Self::Absent;
+        }
+        Self::Thread {
+            thread: thread.as_bytes().to_vec(),
+            subagent: subagent.map(|value| value.as_bytes().to_vec()),
+        }
+    }
+}
+
+/// `conv` digest (design 4.3): SHA-256 over `b"qb-conv-v1\0"`, then the group
+/// key, `thread-id` and optional `x-openai-subagent`, each length-prefixed as
+/// `<decimal byte length>:<bytes>`; an absent subagent is the single byte `-`.
+/// The first six bytes as lowercase hex, like the `session` field.
+pub(crate) fn conversation_digest(group: &str, thread: &[u8], subagent: Option<&[u8]>) -> String {
+    fn enc(hasher: &mut Sha256, value: &[u8]) {
+        hasher.update(value.len().to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(value);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"qb-conv-v1\0");
+    enc(&mut hasher, group.as_bytes());
+    enc(&mut hasher, thread);
+    match subagent {
+        Some(value) => enc(&mut hasher, value),
+        None => hasher.update(b"-"),
+    }
+    hasher.finalize()[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 // Codex can reuse the root session ID for worker requests. These markers
 // affect the displayed model only, never identity, placement or accounting.
 pub(super) fn codex_child_request(headers: &HeaderMap) -> bool {
@@ -55,6 +109,8 @@ pub(in crate::relay) struct Completion {
     accounting_model_hint: Option<String>,
     // Retries within one logical cold turn must never become typical samples.
     accounting_cold_consumed: bool,
+    // Codex only; `None` for other providers, which get no conversation fields.
+    conv_headers: Option<ConvHeaders>,
 }
 
 impl Completion {
@@ -136,7 +192,10 @@ impl Completion {
                 cache_usage: None,
                 after_move: false,
                 stream_observer: None,
+                conv: None,
+                conv_source: None,
             },
+            conv_headers: (provider == Provider::Codex).then(|| ConvHeaders::read(headers)),
         }
     }
 
@@ -173,6 +232,23 @@ impl Completion {
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         });
+        if let Some(headers) = &self.conv_headers {
+            // Observation only: never used for placement, moves or grouping.
+            self.record.conv = match (headers, session.key.as_deref()) {
+                (ConvHeaders::Thread { thread, subagent }, Some(group)) => {
+                    Some(conversation_digest(group, thread, subagent.as_deref()))
+                }
+                _ => None,
+            };
+            self.record.conv_source = Some(
+                if self.record.conv.is_some() {
+                    "thread"
+                } else {
+                    "none"
+                }
+                .into(),
+            );
+        }
         self.record.model = session.model.clone();
         self.dashboard_begin();
         if session
@@ -707,6 +783,7 @@ mod accounting_tests {
             input_tokens: Some(value),
             cached_tokens: Some(500),
             cache_creation_input_tokens: Some(0),
+            ..Default::default()
         }
     }
 
@@ -1049,5 +1126,65 @@ mod timeout_phase_tests {
         assert!(rows[0].get("timeout_phase").is_none());
         assert_eq!(rows[1]["status"], 504);
         assert_eq!(rows[1]["timeout_phase"], "source_model_admission");
+    }
+}
+
+#[cfg(test)]
+mod conv_tests {
+    use super::*;
+
+    #[test]
+    fn b8_conversation_digest_matches_hand_computed_vectors() {
+        // Expected values computed independently from design 4.3 (Python hashlib).
+        for (group, thread, subagent, expected) in [
+            ("codex:g", "a", Some("a"), "ced055f84838"),
+            ("codex:g", "aa", None, "1316b621927b"),
+            ("codex:g", "t", Some(""), "626a84b8604c"),
+            ("codex:g", "t", None, "4f4887522fac"),
+            ("codex:g", "1:-", Some("-"), "af276bfc382b"),
+            ("codex:g", "1:", Some("-:"), "18258ba3dcf5"),
+            ("codex:g2", "t", None, "f8d8b58adcea"),
+        ] {
+            assert_eq!(
+                conversation_digest(group, thread.as_bytes(), subagent.map(str::as_bytes)),
+                expected,
+                "{group:?} {thread:?} {subagent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn b9_repeated_conversation_headers_give_no_conv() {
+        let read = |pairs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.append(*name, value.parse().unwrap());
+            }
+            ConvHeaders::read(&headers)
+        };
+        assert_eq!(read(&[]), ConvHeaders::Absent);
+        assert_eq!(
+            read(&[("x-openai-subagent", "review")]),
+            ConvHeaders::Absent
+        );
+        assert_eq!(
+            read(&[("thread-id", "t"), ("thread-id", "t")]),
+            ConvHeaders::Absent
+        );
+        assert_eq!(
+            read(&[
+                ("thread-id", "t"),
+                ("x-openai-subagent", "review"),
+                ("x-openai-subagent", "compact")
+            ]),
+            ConvHeaders::Absent
+        );
+        assert_eq!(
+            read(&[("thread-id", "t"), ("x-openai-subagent", "")]),
+            ConvHeaders::Thread {
+                thread: b"t".to_vec(),
+                subagent: Some(Vec::new())
+            }
+        );
     }
 }

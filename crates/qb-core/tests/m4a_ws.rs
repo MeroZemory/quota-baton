@@ -4691,3 +4691,74 @@ async fn rca_stream_connection_age_limit_is_not_socket_capacity() {
         client.close(None).await.unwrap();
     }
 }
+
+// Design 6.1 B3 and B4 (WebSocket): every turn row on a socket carries the
+// conversation digest of that socket's upgrade headers; the relay forwards the
+// upgrade headers and messages unchanged.
+#[tokio::test]
+async fn b3_b4_ws_turn_rows_follow_the_upgrade_thread_id() {
+    let h = Harness::new(1).await;
+    let done = r#"{"type":"response.completed"}"#;
+    for _ in 0..4 {
+        h.fake.state.push_reply([Message::Text(done.into())]);
+    }
+    let mut sent = Vec::new();
+    for (thread, turns) in [("raw-ws-thread-one", 3), ("raw-ws-thread-two", 1)] {
+        let mut request = h.request();
+        request
+            .headers_mut()
+            .insert("thread-id", thread.parse().unwrap());
+        let (mut client, _) = connect_async(request).await.unwrap();
+        for _ in 0..turns {
+            let message =
+                json!({"type":"response.create","model":"fixture-model","input":[]}).to_string();
+            sent.push(message.clone());
+            client.send(Message::Text(message.into())).await.unwrap();
+            assert_eq!(receive(&mut client).await, Message::Text(done.into()));
+        }
+        client.close(None).await.unwrap();
+    }
+    let digest = |thread: &str| {
+        use sha2::Digest;
+        let group = "codex:synthetic-ws-session";
+        let mut input = b"qb-conv-v1\0".to_vec();
+        for value in [group, thread] {
+            input.extend(format!("{}:{value}", value.len()).as_bytes());
+        }
+        input.push(b'-');
+        sha2::Sha256::digest(&input)[..6]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let turns: Vec<_> = h
+        .ledger()
+        .into_iter()
+        .filter(|row| row["transport"] == "ws" && row["outcome"] == "ok")
+        .map(|row| (row["conv"].clone(), row["conv_source"].clone()))
+        .collect();
+    let one = (json!(digest("raw-ws-thread-one")), json!("thread"));
+    let two = (json!(digest("raw-ws-thread-two")), json!("thread"));
+    assert_ne!(one, two);
+    assert_eq!(turns, vec![one.clone(), one.clone(), one, two]);
+    let upgrades = h.fake.state.requests();
+    assert_eq!(upgrades.len(), 2);
+    assert_eq!(upgrades[0].headers["thread-id"], "raw-ws-thread-one");
+    assert_eq!(upgrades[1].headers["thread-id"], "raw-ws-thread-two");
+    let forwarded: Vec<_> = h
+        .fake
+        .state
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            Message::Text(text) => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(forwarded, sent);
+    let ledger_text = fs::read_dir(h.home.join("ledger"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(!ledger_text.contains("raw-ws-thread"));
+}

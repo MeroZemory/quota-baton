@@ -37,7 +37,7 @@ quota-baton status
 codex-qb
 ```
 
-You can use Codex alone. For Claude Code, run `quota-baton accounts login claude` to add an account, then use `claude-qb` to launch your installed CLI.
+You can use Codex alone. For Claude Code, run `quota-baton accounts login claude` to add an account, then use `claude-qb` to launch your installed CLI. Like a direct subscription login, `claude-qb` asks for a one-hour prompt cache for the main conversation and keeps the five-minute default for subagents, unless you chose a lifetime yourself in an environment variable, a settings file or a managed policy. Turn it off with `quota-baton wire --claude-main-cache-ttl default --apply`; details are in the [user guide](docs/user-guide.md#claude-qb-주-대화의-1시간-캐시).
 
 Send a prompt, then double-click the tray icon. In **Overview**, select **Group by account** to find the session and the account serving it.
 

@@ -28,6 +28,7 @@ use windows::core::PCWSTR;
 
 #[path = "dedicated.rs"]
 mod dedicated;
+pub(crate) use dedicated::launch_cache_ttl;
 
 const JOURNAL_ENTROPY: &[u8] = b"quota-baton/v1/wiring-journal";
 
@@ -662,6 +663,8 @@ pub fn resolve_codex_mode(paths: &CutoverPaths, options: &WireOptions) -> Result
     )
 }
 
+pub(crate) const CACHE_TTL_DEDICATED_ONLY: &str = "--claude-main-cache-ttl는 Claude 별도 설정 배선(--claude-mode dedicated)에서만 쓸 수 있습니다. 아무것도 바꾸지 않았습니다";
+
 #[derive(Clone, Copy, Debug)]
 pub struct WireOptions {
     pub codex_mode: Option<CodexMode>,
@@ -672,6 +675,8 @@ pub struct WireOptions {
     pub autostart: bool,
     pub disable_cpa_tasks: bool,
     pub detach_chatgpt_session_homes: bool,
+    /// R5: explicit main-conversation cache decision; only dedicated Claude wiring.
+    pub claude_main_cache_ttl: Option<crate::platform::claude_cache_ttl::MainCacheTtl>,
 }
 
 impl Default for WireOptions {
@@ -684,6 +689,7 @@ impl Default for WireOptions {
             autostart: true,
             disable_cpa_tasks: false,
             detach_chatgpt_session_homes: false,
+            claude_main_cache_ttl: None,
         }
     }
 }
@@ -1286,6 +1292,9 @@ fn wire_with_task_query(
     let claude_mode = resolve_claude_mode(paths, &options)?;
     if mode == CodexMode::None && claude_mode == ClaudeMode::None {
         bail!("Codex와 Claude를 모두 연결 안 함으로 선택할 수 없습니다");
+    }
+    if options.claude_main_cache_ttl.is_some() && claude_mode != ClaudeMode::Dedicated {
+        bail!(CACHE_TTL_DEDICATED_ONLY);
     }
     if mode != CodexMode::Default || claude_mode != ClaudeMode::Default {
         if options.detach_chatgpt_session_homes && mode != CodexMode::Default {

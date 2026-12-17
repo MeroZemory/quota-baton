@@ -4,6 +4,7 @@ use super::*;
 mod account_alias;
 #[path = "image_home.rs"]
 mod image_home;
+use crate::platform::claude_cache_ttl::{MainCacheTtl, Wiring, current_folder, decision_label};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 
 const SHARED: &[&str] = &[
@@ -545,6 +546,22 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     install_completed: Option<bool>,
     entries: Vec<Entry>,
+    /// R5 decision for the claude-qb main conversation (design 4.2). None is a
+    /// pre-R5 install, or a journal re-saved by a program that predates R5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_main_cache_ttl: Option<MainCacheTtl>,
+}
+
+// Public build: wiring journals are schema 3 only.
+fn save_manifest(paths: &CutoverPaths, m: &Manifest) -> Result<()> {
+    atomic_json(&paths.journal(), m)
+}
+fn load_manifest(paths: &CutoverPaths) -> Result<Manifest> {
+    load_manifest_at(&paths.journal())
+}
+fn load_manifest_at(journal: &Path) -> Result<Manifest> {
+    serde_json::from_slice(&fs::read(journal)?)
+        .map_err(|_| anyhow::anyhow!("dedicated journal 형식이 올바르지 않습니다"))
 }
 
 // Windows handles are opened with OPEN_REPARSE_POINT: never fingerprint a
@@ -2224,7 +2241,214 @@ fn validate_resume_inputs(paths: &CutoverPaths, options: &WireOptions, m: &Manif
     Ok(())
 }
 
+/// R5: an explicit `--claude-main-cache-ttl` on an existing dedicated journal
+/// changes only the saved decision. It is saved first, in one atomic journal
+/// write, so a later refused file refresh leaves the new decision in place.
+/// Refresh and `--force` without the option never change it.
 pub(super) fn wire(
+    paths: &CutoverPaths,
+    apply: bool,
+    options: WireOptions,
+    mode: CodexMode,
+    claude_mode: ClaudeMode,
+    task_query: &dyn Fn(&str) -> Option<bool>,
+) -> Result<Report> {
+    let mut lines = if claude_mode == ClaudeMode::Dedicated {
+        decision_lines(paths, apply, options.claude_main_cache_ttl)?
+    } else {
+        Vec::new()
+    };
+    let result = wire_files(paths, apply, options, mode, claude_mode, task_query);
+    // After writing, judge the journal as the launcher will read it.
+    if apply
+        && claude_mode == ClaudeMode::Dedicated
+        && let Some(line) = current_folder_line(paths, None)
+    {
+        lines.push(line);
+    }
+    match result {
+        Ok(mut report) => {
+            report.summary.splice(0..0, lines);
+            Ok(report)
+        }
+        Err(error) => {
+            // The decision does not depend on the files; report both outcomes.
+            for line in lines {
+                eprintln!("{line}");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// R5 decision lines of `wire`: the saved decision (saved here when it changes
+/// and `apply`), and in a preview the current-folder judgment.
+fn decision_lines(
+    paths: &CutoverPaths,
+    apply: bool,
+    wanted: Option<MainCacheTtl>,
+) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let after = if paths.journal().exists() {
+        match load_manifest(paths) {
+            Ok(mut old) if !old.retained && old.claude_mode == ClaudeMode::Dedicated => {
+                let before = old.claude_main_cache_ttl;
+                match wanted {
+                    Some(wanted) if before != Some(wanted) => {
+                        validate_manifest(paths, &old)?;
+                        if apply {
+                            old.claude_main_cache_ttl = Some(wanted);
+                            #[cfg(test)]
+                            interrupt(&paths.journal(), "decision-before-save")?;
+                            save_manifest(paths, &old)?;
+                            #[cfg(test)]
+                            interrupt(&paths.journal(), "decision-after-save")?;
+                        }
+                        lines.push(format!(
+                            "주 대화 캐시 수명 결정: {} → {}{}",
+                            decision_label(before),
+                            decision_label(Some(wanted)),
+                            if apply { " (저장함)" } else { "" }
+                        ));
+                        Some(Some(wanted))
+                    }
+                    _ => {
+                        lines.push(format!(
+                            "주 대화 캐시 수명 결정: {} (그대로)",
+                            decision_label(before)
+                        ));
+                        Some(before)
+                    }
+                }
+            }
+            // A retained home gets a fresh plan, which records the option or 1h.
+            Ok(old) if old.retained && old.claude_mode == ClaudeMode::Dedicated => {
+                let decision = wanted.unwrap_or(MainCacheTtl::OneHour);
+                lines.push(format!(
+                    "주 대화 캐시 수명 결정: 새 설치 → {}",
+                    decision_label(Some(decision))
+                ));
+                Some(Some(decision))
+            }
+            Ok(_) => {
+                lines.push("주 대화 캐시 수명 결정: 기존 연결이 Claude 별도 설정이 아님".into());
+                None
+            }
+            Err(_) if wanted.is_some() => {
+                bail!("연결 기록을 읽지 못해 주 대화 캐시 수명 결정을 바꾸지 않았습니다")
+            }
+            Err(_) => {
+                lines.push("주 대화 캐시 수명 결정: 연결 기록을 읽지 못함".into());
+                None
+            }
+        }
+    } else {
+        let decision = wanted.unwrap_or(MainCacheTtl::OneHour);
+        lines.push(format!(
+            "주 대화 캐시 수명 결정: 새 설치 → {}",
+            decision_label(Some(decision))
+        ));
+        Some(Some(decision))
+    };
+    // The preview judges a launch now, through the launcher's own install-state
+    // gates, with the decision this command would save.
+    if !apply && let Some(line) = current_folder_line(paths, after) {
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+/// The current-folder line of `wire`. `decision` replaces the saved decision
+/// in a preview; the install-state gates are always the launcher's.
+fn current_folder_line(
+    paths: &CutoverPaths,
+    decision: Option<Option<MainCacheTtl>>,
+) -> Option<String> {
+    let home = claude_home(paths).ok()?;
+    let user = home.parent()?;
+    let wiring = match (journal_wiring(&paths.journal()), decision) {
+        (Wiring::Decided(_), Some(decision)) => Wiring::Decided(decision),
+        (wiring, _) => wiring,
+    };
+    Some(format!(
+        "현재 폴더에서 claude-qb를 실행하면: {}",
+        current_folder(wiring, user).text()
+    ))
+}
+
+/// Install-state gates of the saved decision, shared by the launcher, the
+/// `wire` preview and `doctor`. Reads only the wiring journal.
+fn journal_wiring(journal: &Path) -> Wiring {
+    journal_manifest(journal).map_or_else(Wiring::Unavailable, |m| {
+        Wiring::Decided(m.claude_main_cache_ttl)
+    })
+}
+
+fn journal_manifest(journal: &Path) -> std::result::Result<Manifest, &'static str> {
+    match journal.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return Err("Claude 별도 설정 배선이 없음"),
+        Err(_) => return Err("배선 기록을 읽지 못함"),
+    }
+    let Ok(m) = load_manifest_at(journal) else {
+        return Err("배선 기록을 읽지 못함");
+    };
+    if m.claude_mode != ClaudeMode::Dedicated {
+        return Err("Claude 별도 설정 배선이 아님");
+    }
+    if m.retained {
+        return Err("보존 상태의 설치");
+    }
+    if !completed_install(&m).unwrap_or(false) {
+        return Err("설치가 완료되지 않음");
+    }
+    Ok(m)
+}
+
+/// The dedicated `settings.json` recorded at install (design 4.2).
+fn recorded_dedicated_settings(m: &Manifest) -> Option<&Path> {
+    m.entries.iter().map(|e| e.path.as_path()).find(|path| {
+        path.file_name() == Some(std::ffi::OsStr::new("settings.json"))
+            && path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(".claude-qb"))
+    })
+}
+
+/// Windows path spelling for comparison only: no `\\?\` prefix, one separator
+/// kind, no repeated or trailing separators, case folded.
+fn comparable_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let (unc, rest) = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        (false, rest)
+    } else if let Some(rest) = text.strip_prefix("\\\\") {
+        (true, rest)
+    } else {
+        (false, text.as_str())
+    };
+    let parts: Vec<&str> = rest.split('\\').filter(|part| !part.is_empty()).collect();
+    let joined = parts.join("\\").to_lowercase();
+    if unc { format!("\\\\{joined}") } else { joined }
+}
+
+/// R5 launch-time view of the saved decision. The launcher's `--settings` must
+/// be the dedicated settings path recorded at install.
+pub(crate) fn launch_cache_ttl(qb_home: &Path, settings: Option<&Path>) -> Wiring {
+    let m = match journal_manifest(&qb_home.join("journal").join("wiring.json")) {
+        Ok(m) => m,
+        Err(why) => return Wiring::Unavailable(why),
+    };
+    let Some(recorded) = recorded_dedicated_settings(&m) else {
+        return Wiring::Unavailable("배선 기록을 읽지 못함");
+    };
+    let recorded = comparable_path(recorded);
+    if settings.is_none_or(|path| comparable_path(path) != recorded) {
+        return Wiring::Unavailable("--settings 경로가 기록과 다름");
+    }
+    Wiring::Decided(m.claude_main_cache_ttl)
+}
+
+fn wire_files(
     paths: &CutoverPaths,
     apply: bool,
     options: WireOptions,
@@ -2754,6 +2978,13 @@ pub(super) fn wire(
         retained: false,
         install_completed: Some(false),
         entries,
+        // A fresh dedicated Claude install starts at the D40 default unless the
+        // user chose explicitly; it is saved with the first journal write.
+        claude_main_cache_ttl: (claude_mode == ClaudeMode::Dedicated).then(|| {
+            options
+                .claude_main_cache_ttl
+                .unwrap_or(MainCacheTtl::OneHour)
+        }),
     };
     validate_manifest(paths, &manifest)?;
     if !apply {
@@ -7550,5 +7781,330 @@ trusted_hash = "synthetic-hook-hash"
                 }
             }
         }
+    }
+
+    fn ttl_run(
+        p: &CutoverPaths,
+        apply: bool,
+        ttl: Option<MainCacheTtl>,
+        force: bool,
+    ) -> Result<Report> {
+        let options = WireOptions {
+            codex_mode: Some(CodexMode::None),
+            claude_mode: None,
+            claude_main_cache_ttl: ttl,
+            force,
+            ..WireOptions::default()
+        };
+        wire_with_task_query(p, apply, options, &|_| panic!("unrequested task backend"))
+    }
+    fn decision(p: &CutoverPaths) -> Option<MainCacheTtl> {
+        load_manifest(p).unwrap().claude_main_cache_ttl
+    }
+    fn user_of(p: &CutoverPaths) -> PathBuf {
+        claude_home(p).unwrap().parent().unwrap().to_path_buf()
+    }
+    fn dedicated_settings(p: &CutoverPaths) -> PathBuf {
+        claude_home(p).unwrap().join("settings.json")
+    }
+    /// Every Claude-side file a decision change must leave alone (I1, A9).
+    fn claude_files(p: &CutoverPaths) -> Vec<Option<Vec<u8>>> {
+        [
+            p.claude_settings.clone(),
+            dedicated_settings(p),
+            p.npm_dir.join("claude-qb.cmd"),
+        ]
+        .iter()
+        .map(|path| fs::read(path).ok())
+        .collect()
+    }
+
+    #[test]
+    fn r5_a4_fresh_install_decides_1h_and_writes_pre_r5_bytes() {
+        let (_dir, p) = fixture();
+        let preview = ttl_run(&p, false, None, false).unwrap();
+        assert!(output(&preview).contains("주 대화 캐시 수명 결정: 새 설치 → 1h"));
+        assert!(output(&preview).contains("현재 폴더에서 claude-qb를 실행하면: "));
+        assert!(!p.journal().exists());
+        ttl_run(&p, true, None, false).unwrap();
+        assert_eq!(decision(&p), Some(MainCacheTtl::OneHour));
+        let expected = serde_json::json!({"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:10200","ANTHROPIC_AUTH_TOKEN":KEY,"CLAUDE_CODE_DISABLE_TERMINAL_TITLE":"1"}});
+        assert_eq!(
+            fs::read(dedicated_settings(&p)).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        for path in [dedicated_settings(&p), p.npm_dir.join("claude-qb.cmd")] {
+            let text = fs::read_to_string(path).unwrap();
+            for key in [
+                "promptCacheTtl",
+                "subagentPromptCacheTtl",
+                "idleCompaction",
+                "PROMPT_CACHE",
+            ] {
+                assert!(!text.contains(key));
+            }
+        }
+        assert_eq!(
+            launch_cache_ttl(&p.qb_home, Some(&dedicated_settings(&p))),
+            Wiring::Decided(Some(MainCacheTtl::OneHour))
+        );
+        let (_dir, p) = fixture();
+        ttl_run(&p, true, Some(MainCacheTtl::Default), false).unwrap();
+        assert_eq!(decision(&p), Some(MainCacheTtl::Default));
+    }
+
+    #[test]
+    fn r5_a8_a9_a11_only_the_explicit_option_changes_the_decision() {
+        let (_dir, p) = fixture();
+        ttl_run(&p, true, None, false).unwrap();
+        let files = claude_files(&p);
+        // Preview shows old and new, and changes nothing.
+        let preview = ttl_run(&p, false, Some(MainCacheTtl::Default), false).unwrap();
+        assert!(output(&preview).contains("주 대화 캐시 수명 결정: 1h → default"));
+        assert_eq!(decision(&p), Some(MainCacheTtl::OneHour));
+        let report = ttl_run(&p, true, Some(MainCacheTtl::Default), false).unwrap();
+        assert!(output(&report).contains("1h → default (저장함)"));
+        assert_eq!(decision(&p), Some(MainCacheTtl::Default));
+        // Refresh and --force keep it; each command twice leaves the journal bytes.
+        for force in [false, true] {
+            ttl_run(&p, true, None, force).unwrap();
+            assert_eq!(decision(&p), Some(MainCacheTtl::Default));
+        }
+        for ttl in [Some(MainCacheTtl::Default), None] {
+            ttl_run(&p, true, ttl, false).unwrap();
+            let bytes = fs::read(p.journal()).unwrap();
+            let again = ttl_run(&p, true, ttl, false).unwrap();
+            assert!(output(&again).contains("default (그대로)"));
+            assert_eq!(bytes, fs::read(p.journal()).unwrap(), "A11 {ttl:?}");
+        }
+        assert_eq!(
+            launch_cache_ttl(&p.qb_home, Some(&dedicated_settings(&p))),
+            Wiring::Decided(Some(MainCacheTtl::Default))
+        );
+        // A pre-R5 journal stays undecided until the explicit option.
+        let mut m = load_manifest(&p).unwrap();
+        m.claude_main_cache_ttl = None;
+        save_manifest(&p, &m).unwrap();
+        assert!(
+            !fs::read_to_string(p.journal())
+                .unwrap()
+                .contains("claude_main_cache_ttl")
+        );
+        for force in [false, true] {
+            let report = ttl_run(&p, true, None, force).unwrap();
+            assert!(output(&report).contains("없음(R5 이전 설치, default와 같음) (그대로)"));
+            assert_eq!(decision(&p), None);
+        }
+        ttl_run(&p, true, Some(MainCacheTtl::OneHour), false).unwrap();
+        assert_eq!(decision(&p), Some(MainCacheTtl::OneHour));
+        // A9: no setting file changed through all of the above.
+        assert_eq!(files, claude_files(&p));
+    }
+
+    #[test]
+    fn r5_a10_interrupted_decision_saves_are_old_or_new_and_survive_refused_refresh() {
+        for target in [MainCacheTtl::Default, MainCacheTtl::OneHour] {
+            for (stage, kept) in [
+                ("decision-before-save", false),
+                ("decision-after-save", true),
+            ] {
+                let (_dir, p) = fixture();
+                ttl_run(&p, true, None, false).unwrap();
+                if target == MainCacheTtl::OneHour {
+                    ttl_run(&p, true, Some(MainCacheTtl::Default), false).unwrap();
+                }
+                let before = decision(&p);
+                INTERRUPT.with(|s| *s.borrow_mut() = Some((p.journal(), stage)));
+                assert!(ttl_run(&p, true, Some(target), false).is_err());
+                let now = decision(&p);
+                assert_eq!(now, if kept { Some(target) } else { before }, "{stage}");
+                let expected = match now {
+                    Some(MainCacheTtl::OneHour) => Wiring::Decided(Some(MainCacheTtl::OneHour)),
+                    other => Wiring::Decided(other),
+                };
+                assert_eq!(
+                    launch_cache_ttl(&p.qb_home, Some(&dedicated_settings(&p))),
+                    expected
+                );
+            }
+        }
+        // A hand-edited dedicated settings file refuses the file refresh, but the
+        // decision change is saved first and stays.
+        let (_dir, p) = fixture();
+        ttl_run(&p, true, None, false).unwrap();
+        fs::write(dedicated_settings(&p), br#"{"promptCacheTtl":"5m"}"#).unwrap();
+        let refused = ttl_run(&p, true, Some(MainCacheTtl::Default), false);
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("upgrade-file-preflight"), "{error}");
+        assert!(!error.contains("5m"));
+        assert_eq!(decision(&p), Some(MainCacheTtl::Default));
+        assert_eq!(
+            fs::read(dedicated_settings(&p)).unwrap(),
+            br#"{"promptCacheTtl":"5m"}"#
+        );
+    }
+
+    #[test]
+    fn r5_a12_a13_unwire_cleans_up_and_other_wirings_refuse_the_option() {
+        let (_dir, p) = fixture();
+        let claude_before = fs::read(&p.claude_settings).unwrap();
+        ttl_run(&p, true, Some(MainCacheTtl::Default), false).unwrap();
+        unwire(&p, true, false).unwrap();
+        assert!(!p.journal().exists());
+        assert!(!claude_home(&p).unwrap().exists());
+        assert!(!p.npm_dir.join("claude-qb.cmd").exists());
+        assert_eq!(claude_before, fs::read(&p.claude_settings).unwrap());
+        for mode in [ClaudeMode::Default, ClaudeMode::None] {
+            for apply in [false, true] {
+                let options = WireOptions {
+                    codex_mode: Some(CodexMode::Dedicated),
+                    claude_mode: Some(mode),
+                    claude_main_cache_ttl: Some(MainCacheTtl::OneHour),
+                    ..WireOptions::default()
+                };
+                let error = wire_with_task_query(&p, apply, options, &|_| {
+                    panic!("unrequested task backend")
+                })
+                .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    crate::platform::cutover::CACHE_TTL_DEDICATED_ONLY
+                );
+                assert!(!p.journal().exists());
+                assert_eq!(claude_before, fs::read(&p.claude_settings).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn r5_a7_launch_wiring_is_unavailable_unless_complete_dedicated_and_same_path() {
+        let (_dir, p) = fixture();
+        let user = user_of(&p);
+        let settings = dedicated_settings(&p);
+        let look = || launch_cache_ttl(&p.qb_home, Some(&settings));
+        assert!(matches!(look(), Wiring::Unavailable(_)), "no journal");
+        ttl_run(&p, true, None, false).unwrap();
+        assert_eq!(look(), Wiring::Decided(Some(MainCacheTtl::OneHour)));
+        let other = user.join("other.json");
+        assert!(matches!(
+            launch_cache_ttl(&p.qb_home, Some(&other)),
+            Wiring::Unavailable(_)
+        ));
+        assert!(matches!(
+            launch_cache_ttl(&p.qb_home, None),
+            Wiring::Unavailable(_)
+        ));
+        let upper = PathBuf::from(settings.to_string_lossy().to_uppercase());
+        assert_eq!(
+            launch_cache_ttl(&p.qb_home, Some(&upper)),
+            Wiring::Decided(Some(MainCacheTtl::OneHour))
+        );
+        // R2: spellings of the recorded path that the launcher can produce. A
+        // USERPROFILE with a trailing backslash expands `%USERPROFILE%\.claude-qb`
+        // to a doubled separator.
+        // The fixture may already be a verbatim path; test both spellings.
+        let full = user.to_string_lossy().into_owned();
+        let user_text = full.strip_prefix(r"\\?\").unwrap_or(&full).to_owned();
+        for spelling in [
+            format!("{user_text}\\\\.claude-qb\\settings.json"),
+            format!("\\\\?\\{user_text}\\.claude-qb\\settings.json"),
+            format!("{user_text}\\.claude-qb\\settings.json"),
+            format!("{user_text}/.claude-qb/settings.json"),
+            format!("{user_text}\\.claude-qb\\settings.json\\"),
+        ] {
+            assert_eq!(
+                launch_cache_ttl(&p.qb_home, Some(Path::new(&spelling))),
+                Wiring::Decided(Some(MainCacheTtl::OneHour)),
+                "{spelling}"
+            );
+        }
+        // A launch under another profile does not own this journal's home.
+        let elsewhere = user
+            .with_file_name("other-profile")
+            .join(".claude-qb")
+            .join("settings.json");
+        assert_eq!(
+            launch_cache_ttl(&p.qb_home, Some(&elsewhere)),
+            Wiring::Unavailable("--settings 경로가 기록과 다름")
+        );
+        let good = fs::read(p.journal()).unwrap();
+        let edits: [fn(&mut Manifest); 4] = [
+            |m: &mut Manifest| m.retained = true,
+            |m: &mut Manifest| m.install_completed = Some(false),
+            |m: &mut Manifest| m.claude_mode = ClaudeMode::Default,
+            // No recorded dedicated settings path: nothing to compare against.
+            |m: &mut Manifest| {
+                m.entries
+                    .retain(|e| e.path.file_name() != Some(std::ffi::OsStr::new("settings.json")))
+            },
+        ];
+        for edit in edits {
+            fs::write(p.journal(), &good).unwrap();
+            let mut m = load_manifest(&p).unwrap();
+            edit(&mut m);
+            save_manifest(&p, &m).unwrap();
+            assert!(matches!(look(), Wiring::Unavailable(_)));
+        }
+        fs::write(p.journal(), b"{broken").unwrap();
+        assert!(matches!(look(), Wiring::Unavailable(_)));
+    }
+
+    /// R4: the preview judges a launch through the launcher's install-state gates
+    /// and always shows the decision line.
+    #[test]
+    fn r5_a14_preview_applies_install_state_gates_and_always_shows_the_decision() {
+        let (_dir, p) = fixture();
+        ttl_run(&p, true, None, false).unwrap();
+        let applied = output(&ttl_run(&p, false, None, false).unwrap());
+        assert!(
+            applied.contains("주 대화 캐시 수명 결정: 1h (그대로)"),
+            "{applied}"
+        );
+        let good = fs::read(p.journal()).unwrap();
+
+        let mut m = load_manifest(&p).unwrap();
+        m.install_completed = Some(false);
+        save_manifest(&p, &m).unwrap();
+        let unfinished = output(&ttl_run(&p, false, None, false).unwrap());
+        assert!(
+            unfinished.contains("주 대화 캐시 수명 결정: 1h (그대로)"),
+            "{unfinished}"
+        );
+        assert!(
+            unfinished.contains("현재 폴더에서 claude-qb를 실행하면: 넣지 않음"),
+            "{unfinished}"
+        );
+        assert_eq!(
+            journal_wiring(&p.journal()),
+            Wiring::Unavailable("설치가 완료되지 않음")
+        );
+
+        fs::write(p.journal(), &good).unwrap();
+        let mut m = load_manifest(&p).unwrap();
+        m.retained = true;
+        m.claude_main_cache_ttl = Some(MainCacheTtl::Default);
+        save_manifest(&p, &m).unwrap();
+        let retained = decision_lines(&p, false, None).unwrap();
+        assert!(
+            retained
+                .iter()
+                .any(|l| l == "주 대화 캐시 수명 결정: 새 설치 → 1h"),
+            "{retained:?}"
+        );
+        assert!(
+            retained
+                .iter()
+                .any(|l| l.starts_with("현재 폴더에서 claude-qb를 실행하면: 넣지 않음")),
+            "{retained:?}"
+        );
+
+        fs::write(p.journal(), b"{broken").unwrap();
+        let broken = decision_lines(&p, false, None).unwrap();
+        assert!(
+            broken
+                .iter()
+                .any(|l| l == "주 대화 캐시 수명 결정: 연결 기록을 읽지 못함"),
+            "{broken:?}"
+        );
     }
 }

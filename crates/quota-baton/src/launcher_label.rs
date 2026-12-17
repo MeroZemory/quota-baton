@@ -76,7 +76,23 @@ pub(crate) fn run_with_environment(
     args: &[std::ffi::OsString],
     environment: &[(&str, &std::ffi::OsStr)],
 ) -> std::io::Result<i32> {
-    run_with_environment_and_account(client, program, settings, args, environment, None)
+    run_with_environment_and_account(client, program, settings, args, environment, &[], None)
+}
+
+/// R5: the claude-qb child gets the launch-time cache lifetime variables set or
+/// removed. Only the child environment changes, never this process.
+pub(crate) fn run_claude(
+    program: &Path,
+    settings: Option<&Path>,
+    args: &[std::ffi::OsString],
+    set: &[(&str, &str)],
+    remove: &[&str],
+) -> std::io::Result<i32> {
+    let set: Vec<(&str, &std::ffi::OsStr)> = set
+        .iter()
+        .map(|(name, value)| (*name, std::ffi::OsStr::new(value)))
+        .collect();
+    run_with_environment_and_account(Client::Claude, program, settings, args, &set, remove, None)
 }
 
 /// R11 ordinary Codex: only a configured short for the issued account may enter
@@ -86,7 +102,7 @@ pub(crate) fn run_with_account(
     args: &[std::ffi::OsString],
     account_short: Option<&str>,
 ) -> std::io::Result<i32> {
-    run_with_environment_and_account(Client::Codex, program, None, args, &[], account_short)
+    run_with_environment_and_account(Client::Codex, program, None, args, &[], &[], account_short)
 }
 
 /// Prepared commands contain the TUI-only bearer and deliberately have no Debug
@@ -238,6 +254,7 @@ fn run_with_environment_and_account(
     settings: Option<&Path>,
     args: &[std::ffi::OsString],
     environment: &[(&str, &std::ffi::OsStr)],
+    remove: &[&str],
     account_short: Option<&str>,
 ) -> std::io::Result<i32> {
     #[cfg(not(windows))]
@@ -250,6 +267,9 @@ fn run_with_environment_and_account(
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let mut child = client_command(client, program);
+    for name in remove {
+        child.env_remove(name);
+    }
     child.envs(environment.iter().copied());
     if let Some(settings) = settings {
         child.arg("--settings").arg(settings);
@@ -2136,6 +2156,41 @@ fn is_cmd_title(current: &str, cmd_titles: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// R5/R1: the cache-lifetime variables are set and removed on the child only.
+    /// Distinctive values show that the process environment did not take them.
+    #[cfg(windows)]
+    #[test]
+    fn run_claude_changes_the_cache_ttl_environment_of_the_child_only() {
+        const TTL: &str = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+        const MARK: &str = "QB_PROMPT_CACHE_TTL_SOURCE";
+        const SUB: &str = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.sandbox/r5-cache-ttl-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let program = dir.path().join("claude.cmd");
+        std::fs::write(
+            &program,
+            "@echo off\r\n(echo TTL=[%CLAUDE_CODE_PROMPT_CACHE_TTL%]& echo MARK=[%QB_PROMPT_CACHE_TTL_SOURCE%])> \"%~dp0seen.txt\"\r\n",
+        )
+        .unwrap();
+        let settings = dir.path().join("settings.json");
+        let before: Vec<_> = [TTL, MARK, SUB].iter().map(std::env::var_os).collect();
+        let code = run_claude(
+            &program,
+            Some(&settings),
+            &[],
+            &[(TTL, "r1-child-only"), (MARK, "r1-child-mark")],
+            &[SUB],
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let after: Vec<_> = [TTL, MARK, SUB].iter().map(std::env::var_os).collect();
+        assert_eq!(before, after, "the launcher's own environment is unchanged");
+        let seen = std::fs::read_to_string(dir.path().join("seen.txt")).unwrap();
+        assert!(seen.contains("TTL=[r1-child-only]"), "{seen}");
+        assert!(seen.contains("MARK=[r1-child-mark]"), "{seen}");
+    }
+
     use super::*;
     #[test]
     fn compatibility_fingerprint_changes_when_native_changes_under_same_shim() {

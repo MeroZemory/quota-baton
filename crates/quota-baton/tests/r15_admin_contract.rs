@@ -141,6 +141,7 @@ impl Harness {
             input_tokens: Some(10),
             cached_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
         let first = obs
             .accounting_begin(Provider::Codex, key, &ids[0], model, at)
@@ -156,6 +157,7 @@ impl Harness {
             input_tokens: Some(100),
             cached_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
         obs.accounting_end(next, true, Some(&reread), at).unwrap();
         // Existing public diagnostic event type; no new unchecked constructor.

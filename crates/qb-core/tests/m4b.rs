@@ -1656,6 +1656,188 @@ async fn claude_forced_move_records_only_numeric_cache_usage_and_preserves_respo
     );
 }
 
+// Design 6.1 B1, B2, B4 (HTTP) and B6: Codex rows carry a conversation digest
+// from the thread and subagent headers; the raw header never leaves the request.
+#[tokio::test]
+async fn b1_b2_b4_b6_codex_rows_carry_conversation_digest_without_raw_thread_id() {
+    const THREAD_A: &str = "raw-thread-alpha-7f3e";
+    const THREAD_B: &str = "raw-thread-beta-91c2";
+    let h = Harness::new(Provider::Codex).await;
+    let session = ("session-id", "ledger-session");
+    for headers in [
+        vec![session, ("thread-id", THREAD_A)],
+        vec![session, ("thread-id", THREAD_B)],
+        vec![
+            session,
+            ("thread-id", THREAD_A),
+            ("x-openai-subagent", "review"),
+        ],
+    ] {
+        h.turn("/v1/responses", &headers, RAW).await;
+    }
+    h.turn("/v1/responses", &[session], RAW).await;
+    h.turn("/v1/alpha/search", &[session], RAW).await;
+    let group = "codex:ledger-session";
+    let expected = |thread: &str, subagent: Option<&str>| {
+        // Design 4.3 encoding, written out independently of the implementation.
+        let mut input = b"qb-conv-v1\0".to_vec();
+        for value in [group, thread] {
+            input.extend(format!("{}:{value}", value.len()).as_bytes());
+        }
+        match subagent {
+            Some(value) => input.extend(format!("{}:{value}", value.len()).as_bytes()),
+            None => input.push(b'-'),
+        }
+        Sha256::digest(&input)[..6]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let session_hash: String = Sha256::digest(group.as_bytes())[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let rows: Vec<_> = h
+        .ledger()
+        .into_iter()
+        .filter(|row| row["transport"] == "http")
+        .collect();
+    assert_eq!(rows.len(), 5);
+    for row in &rows {
+        assert_eq!(row["session"], session_hash, "one group for every row");
+    }
+    let convs: Vec<_> = rows
+        .iter()
+        .map(|row| (row["conv"].clone(), row["conv_source"].clone()))
+        .collect();
+    assert_eq!(
+        convs,
+        vec![
+            (json!(expected(THREAD_A, None)), json!("thread")),
+            (json!(expected(THREAD_B, None)), json!("thread")),
+            (json!(expected(THREAD_A, Some("review"))), json!("thread")),
+            (Value::Null, json!("none")),
+            (Value::Null, json!("none")),
+        ]
+    );
+    // B4: the upstream receives the client's headers and body unchanged.
+    let requests = h.fake.state.requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0].headers["thread-id"], THREAD_A);
+    assert_eq!(requests[2].headers["x-openai-subagent"], "review");
+    assert!(requests.iter().all(|r| r.body.as_ref() == RAW.as_bytes()));
+    // The raw thread values appear in no ledger, log, state file or admin reply.
+    let mut texts = Vec::new();
+    let mut stack = vec![h.home.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(bytes) = fs::read(&path) {
+                // Byte-range lock files held by the running core cannot be read.
+                texts.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    for path in ["/admin/v1/state", "/admin/v1/routing"] {
+        texts.push(h.admin(reqwest::Method::GET, path, None).await.to_string());
+    }
+    for text in texts {
+        assert!(!text.contains(THREAD_A) && !text.contains(THREAD_B));
+    }
+}
+
+#[tokio::test]
+async fn b6_claude_rows_have_no_conversation_fields() {
+    let h = Harness::new(Provider::Claude).await;
+    h.turn(
+        "/v1/messages",
+        &[
+            ("x-claude-code-session-id", "ledger-session"),
+            ("thread-id", "raw-thread-claude"),
+        ],
+        RAW,
+    )
+    .await;
+    let rows: Vec<_> = h
+        .ledger()
+        .into_iter()
+        .filter(|row| row["transport"] == "http")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("conv").is_none() && rows[0].get("conv_source").is_none());
+    let session: String = Sha256::digest(b"claude:ledger-session")[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(rows[0]["session"], session);
+}
+
+// Design 6.1 A1 and A3: the 5m/1h cache write split reaches the ledger from
+// both JSON and SSE responses, and the request body with a 1h cache marker and
+// the client's beta list reach the upstream unchanged.
+#[tokio::test]
+async fn a1_a3_claude_cache_write_split_is_recorded_and_request_stays_verbatim() {
+    const BODY: &str = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"conversation-marker","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}"#;
+    let h = Harness::new(Provider::Claude).await;
+    let headers = [
+        ("x-claude-code-session-id", "ledger-session"),
+        (
+            "anthropic-beta",
+            "extended-cache-ttl-2025-04-11,existing-beta",
+        ),
+    ];
+    h.fake.state.push(ScriptedResponse::json(
+        StatusCode::OK,
+        r#"{"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}}"#,
+    ));
+    let (status, _, _) = h.send("/v1/messages", &headers, BODY).await;
+    assert_eq!(status, 200);
+    let sse = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":30,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":7}}}}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","usage":{"output_tokens":2}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    );
+    h.fake.state.push(ScriptedResponse::sse(vec![(
+        Duration::ZERO,
+        sse.as_bytes().to_vec().into(),
+    )]));
+    let (status, _, streamed) = h.send("/v1/messages", &headers, BODY).await;
+    assert_eq!(status, 200);
+    assert_eq!(streamed, sse.as_bytes());
+    let usages: Vec<_> = h
+        .ledger()
+        .into_iter()
+        .filter(|row| row["transport"] == "http")
+        .map(|row| row["cache_usage"].clone())
+        .collect();
+    assert_eq!(
+        usages,
+        vec![
+            json!({"input_tokens":3,"cached_tokens":0,"cache_creation_input_tokens":30,
+                "cache_creation_5m_input_tokens":10,"cache_creation_1h_input_tokens":20}),
+            json!({"input_tokens":4,"cached_tokens":30,"cache_creation_input_tokens":7,
+                "cache_creation_5m_input_tokens":0,"cache_creation_1h_input_tokens":7}),
+        ]
+    );
+    let requests = h.fake.state.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request.body.as_ref(), BODY.as_bytes());
+        assert_eq!(
+            request.headers["anthropic-beta"],
+            "extended-cache-ttl-2025-04-11,existing-beta,oauth-2025-04-20"
+        );
+    }
+}
+
 #[tokio::test]
 async fn explicit_bindings_flush_and_restart_preserve_drained_http_session() {
     let h = Harness::new(Provider::Codex).await;

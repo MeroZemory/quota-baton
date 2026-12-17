@@ -1817,11 +1817,15 @@ mod claude_urgent {
             let config = qb_core::config::Config::load(&home).map_err(|_| failure())?;
             register(&home, &config, &plan).await?;
         }
-        Ok(crate::launcher_label::run(
-            crate::launcher_label::Client::Claude,
+        // R5 (design 4.2): judged per launch from what is visible now.
+        let (_, cache_ttl) =
+            crate::platform::claude_cache_ttl::at_launch(settings, &plan.native_args);
+        Ok(crate::launcher_label::run_claude(
             program,
             settings,
             &plan.native_args,
+            cache_ttl.set(),
+            cache_ttl.remove(),
         )?)
     }
 

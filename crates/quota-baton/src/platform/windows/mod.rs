@@ -6,6 +6,8 @@ mod autostart_cli_tests;
 use clap::{Args, Subcommand};
 #[path = "../../catalog_snapshot.rs"]
 pub(crate) mod catalog_snapshot;
+#[path = "../../claude_cache_ttl.rs"]
+pub(crate) mod claude_cache_ttl;
 #[path = "../../cutover.rs"]
 pub(crate) mod cutover;
 #[path = "../../image_canary.rs"]
@@ -100,6 +102,12 @@ pub enum PlatformCommand {
             help = "ChatGPT 인증 세션 홈을 session-homes.json에서 분리합니다"
         )]
         detach_chatgpt_session_homes: bool,
+        #[arg(
+            long,
+            value_parser = ["1h", "default"],
+            help = "claude-qb 주 대화의 캐시 수명 결정을 바꿉니다(Claude 별도 설정 배선 전용)"
+        )]
+        claude_main_cache_ttl: Option<String>,
     },
     #[command(about = "클라이언트 설정 연결을 되돌립니다")]
     #[command(display_order = 9)]
@@ -195,7 +203,10 @@ pub(crate) async fn run(command: PlatformCommand) -> anyhow::Result<()> {
     }
     let home = qb_core::home()?;
     match command {
-        PlatformCommand::Doctor => sessions::doctor(&home)?,
+        PlatformCommand::Doctor => {
+            println_utf8!("{}", claude_cache_ttl::doctor_line(&home));
+            sessions::doctor(&home)?
+        }
         PlatformCommand::LaunchClient { .. } => {
             unreachable!("launcher handled before home resolution")
         }
@@ -208,6 +219,7 @@ pub(crate) async fn run(command: PlatformCommand) -> anyhow::Result<()> {
             no_autostart,
             disable_cpa_tasks,
             detach_chatgpt_session_homes,
+            claude_main_cache_ttl,
         } => {
             let mut options = cutover::WireOptions {
                 codex_mode: codex_mode.map(|mode| mode.parse()).transpose()?,
@@ -217,12 +229,20 @@ pub(crate) async fn run(command: PlatformCommand) -> anyhow::Result<()> {
                 autostart: !no_autostart,
                 disable_cpa_tasks,
                 detach_chatgpt_session_homes,
+                claude_main_cache_ttl: claude_main_cache_ttl
+                    .map(|value| value.parse())
+                    .transpose()?,
             };
             let paths = cutover::CutoverPaths::from_environment(home.clone())?;
             let codex_mode = cutover::resolve_codex_mode(&paths, &options)?;
             let claude_mode = cutover::resolve_claude_mode(&paths, &options)?;
             if codex_mode == cutover::CodexMode::None && claude_mode == cutover::ClaudeMode::None {
                 anyhow::bail!("Codex와 Claude를 모두 연결 안 함으로 선택할 수 없습니다");
+            }
+            if options.claude_main_cache_ttl.is_some()
+                && claude_mode != cutover::ClaudeMode::Dedicated
+            {
+                anyhow::bail!(cutover::CACHE_TTL_DEDICATED_ONLY);
             }
             options.codex_mode = Some(codex_mode);
             options.claude_mode = Some(claude_mode);
