@@ -2318,7 +2318,8 @@ mod r15_account_action_consumer_tests {
             "user_state":"active","source":{"kind":"oauth"},"health":{"kind":"plan_without_claude_code"},
             "probe_pending":false,"pacing":{"backoff_until":null,"step":0,"release_interval_ms":0,"waiting":0},
             "windows":[],"credits":null,"last_used_at":null,"bound_sessions":0,"token_expires_at":null,
-            "drain":false,"allow_credits":false,"refresh_attention":false,"active_sessions":0,"spread_threshold":3
+            "drain":false,"allow_credits":false,"reserve_5h":0,"reserve_7d":0,"reserve_blocked":false,
+            "refresh_attention":false,"active_sessions":0,"spread_threshold":3
         });
         let raw = serde_json::json!({"accounts":[account],"pools":{"claude":{"eligible":0}}});
         let typed: TraySnapshot =

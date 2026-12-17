@@ -1036,10 +1036,20 @@ pub(crate) fn provider_list_lines<Account: serde::Serialize>(
             .map(|((a, name), forecast)| ProviderAccount {
                 id: &a.id,
                 name,
-                user_state: match a.user_state.as_str() {
-                    "active" => UserState::Active,
-                    "paused" => UserState::Paused,
-                    _ => UserState::Disabled,
+                // Use the tray's placement exclusions for forecast coverage.
+                // Accounts awaiting login have no visible forecast.
+                user_state: if a.user_state == "active"
+                    && qb_proto::admin_account::placement_exclusion(
+                        &a.provider,
+                        &a.user_state,
+                        a.plan.as_deref(),
+                        &a.health.kind,
+                    )
+                    .is_none()
+                {
+                    UserState::Active
+                } else {
+                    UserState::Paused
                 },
                 drain: a.drain,
                 usable: state.is_some()
@@ -2243,7 +2253,7 @@ mod r13f_provider_list_tests {
         );
         let line = codex(Some(&state), &[], true);
         assert!(line.contains("1 of 6 usable"));
-        assert!(line.contains("forecast measured 1/3 accounts"));
+        assert!(line.contains("forecast measured 1/2 accounts"));
         assert!(line.contains(&format!(
             "earliest recovery {}",
             qb_core::usage_forecast_display::forecast_clock(
@@ -2321,6 +2331,18 @@ mod r13f_provider_list_tests {
                 line.contains(spent) && !line.contains(measuring) && !line.contains(paid),
                 "{line}"
             );
+            let mut cooling = a.clone();
+            cooling["pool_eligible"] = json!(false);
+            cooling["health"] = json!({"kind":"cooling","scope":"account","reason":"quota","until":now()+chrono::Duration::hours(3)});
+            let mut relogin = row("login");
+            relogin["health"] = json!({"kind":"needs_relogin"});
+            relogin["pool_eligible"] = json!(false);
+            let line = codex(
+                Some(&snapshot(vec![cooling, relogin], json!(0))),
+                &[],
+                english,
+            );
+            assert!(line.contains(spent) && !line.contains(measuring), "{line}");
             let mut confirmed = a.clone();
             confirmed["credits_in_use"] = json!(true);
             let line = codex(Some(&snapshot(vec![confirmed], json!(1))), &[], english);
@@ -2432,6 +2454,7 @@ mod r13f_provider_list_tests {
             "pacing":{"backoff_until":null,"step":0,"release_interval_ms":0,"waiting":0},
             "windows":[],"credits":null,"last_used_at":null,"bound_sessions":0,
             "token_expires_at":null,"drain":false,"allow_credits":false,
+            "reserve_5h":0,"reserve_7d":0,"reserve_blocked":false,
             "refresh_attention":false,"active_sessions":0,"spread_threshold":0
         });
         let wire = json!({
