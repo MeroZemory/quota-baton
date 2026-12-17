@@ -147,11 +147,15 @@ fn main() {
         eprintln!("실패했습니다: 서비스 신호 초기화를 완료하지 못했습니다.");
         std::process::exit(1);
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    qb_core::set_console_utf8();
+    let cli = Cli::parse();
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    platform::configure_runtime(&cli.command, &mut builder);
+    let runtime = builder
         .enable_all()
         .build()
         .expect("Failed building the Runtime");
-    let status = runtime.block_on(main_async());
+    let status = runtime.block_on(main_async(cli));
     drop(runtime);
     let finished = qb_core::service::finish_process();
     if status != 0 {
@@ -163,9 +167,8 @@ fn main() {
     }
 }
 
-async fn main_async() -> i32 {
-    qb_core::set_console_utf8();
-    if let Err(error) = run().await {
+async fn main_async(cli: Cli) -> i32 {
+    if let Err(error) = run(cli).await {
         if error
             .downcast_ref::<accounts_cli::TakeoverInspectOnly>()
             .is_some()
@@ -300,8 +303,7 @@ async fn request_takeover(
     Ok(bytes)
 }
 
-async fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> anyhow::Result<()> {
     if let Command::Platform(command) = cli.command {
         return platform::run(command).await;
     }
