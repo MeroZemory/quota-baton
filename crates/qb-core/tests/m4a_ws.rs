@@ -890,17 +890,22 @@ fn session_request(h: &Harness, session: &str) -> axum::http::Request<()> {
 async fn learn_one_socket_cap(h: &Harness, id: &str, session: &str) -> Client {
     h.pins.set(Provider::Codex, None, id.into());
     let (live, _) = connect_async(session_request(h, session)).await.unwrap();
-    let error = json!({"type":"error","status":400,"error":{
-        "code":"websocket_connection_limit_reached","message":"never-ledger-stream-body"
-    }})
-    .to_string();
-    h.fake.state.queue_send(Message::Text(error.clone().into()));
-    let (mut rejected, _) = connect_async(session_request(h, session)).await.unwrap();
-    assert_eq!(receive(&mut rejected).await, Message::Text(error.into()));
-    // Rejected sockets remain occupied until close, but are not usable capacity.
-    assert_eq!(h.state.ws_reserved_for_test(id), 2);
-    rejected.close(None).await.unwrap();
-    drop(rejected);
+    // Capacity evidence is a handshake rejection. An in-stream
+    // websocket_connection_limit_reached is the 60-minute socket age signal and
+    // never lowers the cap (R12.9 amendment 2026-12-17).
+    h.fake.state.push_handshake(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"websocket_connection_limit_reached","message":"never-ledger-stream-body"}}"#,
+        HeaderMap::new(),
+    );
+    let Error::Http(response) = connect_async(session_request(h, session))
+        .await
+        .expect_err("a rejected dial on a bound full account falls back to HTTP")
+    else {
+        panic!("capacity HTTP fallback expected")
+    };
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    // The rejected dial released its slot; the learned cap remains.
     capacity_count(h, id, 1).await;
     h.pins.clear();
     live
@@ -1010,12 +1015,14 @@ async fn r12_9_strict_recovery_veto_precedes_capacity_wait() {
             .permits_dispatch(Some("codex:synthetic-ws-session"), &h.ids[0])
     );
     let before = h.fake.state.requests().len();
+    // Learning the cap from a handshake rejection already waited once.
+    let waits_before = h.state.ws_capacity_waits_for_test();
     let (status, body) = tokio::time::timeout(Duration::from_secs(2), h.error())
         .await
         .expect("policy recovery veto must return before capacity expiry");
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["type"], "routing_policy_blocked");
-    assert_eq!(h.state.ws_capacity_waits_for_test(), 0);
+    assert_eq!(h.state.ws_capacity_waits_for_test(), waits_before);
     assert_eq!(h.fake.state.requests().len(), before);
     assert_eq!(h.state.ws_reserved_for_test(&h.ids[0]), 1);
     let _ = original.close(None).await;
@@ -1372,10 +1379,23 @@ async fn r12_9_capped_upgrade_cancels_while_drain_waits_for_detached_refresh() {
 }
 
 #[tokio::test]
-async fn r13_h_stream_rejection_close_keeps_binding_and_records_connection_code() {
+async fn r13_h_capacity_fallback_keeps_binding_and_stream_age_error_records_connection_code() {
     let h = Harness::new(2).await;
     h.fake.state.keep_old_connections();
     let mut live = learn_one_socket_cap(&h, &h.ids[0], "synthetic-ws-session").await;
+    // The live socket then reaches its 60-minute age. The in-stream error is
+    // relayed unchanged and recorded as a sanitized connection diagnostic. It
+    // neither changes health nor the cap learned from the handshake.
+    let age_error = json!({"type":"error","status":400,"error":{
+        "code":"websocket_connection_limit_reached","message":"never-ledger-stream-body"
+    }})
+    .to_string();
+    h.fake
+        .state
+        .send(Message::Text(age_error.clone().into()))
+        .unwrap();
+    assert_eq!(receive(&mut live).await, Message::Text(age_error.into()));
+    assert_eq!(h.state.ws_reserved_for_test(&h.ids[0]), 1);
     let before = h.fake.state.requests().len();
     let moves_before = h
         .ledger()
@@ -4594,5 +4614,80 @@ async fn n5b_ws_initial_inspection_release_sends_original_create_once() {
             Some(Ok(Message::Close(_))) | None
         ));
         n5b_controls_released(&h, &account).await;
+    }
+}
+
+// RCA 2026-12-17 (codex-ws-fallback): 실제 상류는 소켓 나이가 정확히 60분일 때
+// 스트림 안에서 `websocket_connection_limit_reached`를 보낸다("Responses websocket
+// connection limit reached (60 minutes). Create a new websocket connection to continue.").
+// 이것은 연결 수명 신호이지 계정의 동시 소켓 수 한도가 아니다. 한 소켓의 수명 만료가
+// 같은 계정의 다른 스레드(Codex 루트와 하위 에이전트는 같은 session-id를 쓴다)의
+// 새 업그레이드를 426으로 막으면, Codex 0.178은 그 스레드를 세션이 끝날 때까지 HTTP로
+// 고정한다(core/src/client.rs:2177-2188). 이 시험은 만료된 소켓을 다시 여는 업그레이드와
+// 다른 스레드의 새 업그레이드가 모두 101을 받는지 본다.
+#[tokio::test]
+async fn rca_stream_connection_age_limit_is_not_socket_capacity() {
+    let h = Harness::new(1).await;
+    h.fake.state.keep_old_connections();
+    // 루트 스레드와 하위 에이전트 스레드가 각자 소켓을 연다.
+    let (mut root, account) = h.connect().await;
+    let (mut subagent, same) = h.connect().await;
+    assert_eq!(same, account);
+    capacity_count(&h, &account, 2).await;
+
+    // 루트 소켓이 60분에 이르러 상류가 스트림 안에서 연결 수명 오류를 보낸다.
+    let age_limit = json!({"type":"error","status":400,"error":{
+        "type":"invalid_request_error",
+        "code":"websocket_connection_limit_reached",
+        "message":"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."
+    }})
+    .to_string();
+    h.fake
+        .state
+        .push_reply([Message::Text(age_limit.clone().into())]);
+    create(&mut root, "fixture-model").await;
+    assert_eq!(receive(&mut root).await, Message::Text(age_limit.into()));
+    // Codex는 이 오류를 재시도 가능으로 보고 새 소켓을 연다. 옛 소켓은 닫는다.
+    root.close(None).await.unwrap();
+    drop(root);
+    capacity_count(&h, &account, 1).await;
+
+    // 다시 여는 루트 업그레이드와 새 하위 에이전트 업그레이드는 426이 아니어야 한다.
+    let reconnect = tokio::time::timeout(Duration::from_secs(3), connect_async(h.request()))
+        .await
+        .expect("upgrade must finish inside its deadline");
+    let (mut reconnect, response) = match reconnect {
+        Ok(ok) => ok,
+        Err(Error::Http(response)) => panic!(
+            "a 60-minute connection age error must not refuse the next upgrade: {}",
+            response.status()
+        ),
+        Err(error) => panic!("unexpected handshake failure: {error}"),
+    };
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let (mut another, _) = h.connect().await;
+    assert!(
+        !h.ledger().iter().any(|row| row["status"] == 426),
+        "no upgrade may receive 426 after a connection age error"
+    );
+    // 대조: 핸드셰이크에서 온 같은 코드는 여전히 계정 용량 근거다. 거절된 시도를
+    // 뺀 소켓 3개가 상한이 되어, 묶인 세션의 다음 업그레이드는 426을 받는다.
+    h.fake.state.push_handshake(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"websocket_connection_limit_reached"}}"#,
+        HeaderMap::new(),
+    );
+    let Error::Http(refused) =
+        tokio::time::timeout(Duration::from_secs(3), connect_async(h.request()))
+            .await
+            .expect("upgrade must finish inside its deadline")
+            .expect_err("a handshake rejection must still lower the cap")
+    else {
+        panic!("capacity HTTP fallback expected")
+    };
+    assert_eq!(refused.status(), StatusCode::UPGRADE_REQUIRED);
+    capacity_count(&h, &account, 3).await;
+    for client in [&mut reconnect, &mut subagent, &mut another] {
+        client.close(None).await.unwrap();
     }
 }

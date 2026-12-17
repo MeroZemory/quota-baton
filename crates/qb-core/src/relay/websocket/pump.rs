@@ -3239,12 +3239,9 @@ async fn run_with_read_timeout(
                                 context.observability.observe_codex_event(&context.account, event);
                             }
                             if matches!(event.get("type").and_then(Value::as_str), Some("error" | "response.failed")) {
-                                if event.get("status").and_then(Value::as_u64) == Some(400)
-                                    && safe_error_code(event).as_deref() == Some("websocket_connection_limit_reached")
-                                    && let Some(relay) = &context.relay
-                                {
-                                    relay.ws_capacity.stream_connection_limit(&context.account);
-                                }
+                                // An in-stream websocket_connection_limit_reached reports this
+                                // socket's 60-minute lifetime, not account socket capacity.
+                                // Relay it unchanged; Codex opens a new socket.
                                 let active_model = request.and_then(|id| current.get(&id)).and_then(|active| active.model.clone());
                                 // During takeover, relay the current turn's error unchanged:
                                 // no auth refresh, health transition, failover, or rate retry.

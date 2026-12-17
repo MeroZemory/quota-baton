@@ -24,16 +24,7 @@ mod r11_actual {
         let destination = t.issue(Some(b)).await;
         assert_eq!(destination.account, *b);
         let mut occupied = t.connect(&destination, Some("r32-occupied")).await;
-        t.h.fake.state.queue_send(Message::text(
-            r#"{"type":"error","status":400,"error":{"code":"websocket_connection_limit_reached"}}"#,
-        ));
-        let mut rejected = t.connect(&destination, Some("r32-occupied")).await;
-        assert!(matches!(receive(&mut rejected).await,
-            Message::Text(raw) if raw.contains("websocket_connection_limit_reached")));
-        capacity_count(&t.h, b, 2).await;
-        rejected.close(None).await.unwrap();
-        drop(rejected);
-        capacity_count(&t.h, b, 1).await;
+        t.learn_handshake_cap(&destination, Some("r32-occupied")).await;
 
         let base = format!("http://{}/v1", t.h.servers.data_addr);
         let request = || {
@@ -308,6 +299,26 @@ mod r11_actual {
             client
         }
 
+        /// Learn real socket capacity from a handshake rejection while the
+        /// caller keeps its live socket. An in-stream
+        /// websocket_connection_limit_reached is the 60-minute socket age
+        /// signal and never lowers the cap (R12.9 amendment 2026-12-17).
+        async fn learn_handshake_cap(&self, launch: &relay::LaunchReply, key: Option<&str>) {
+            self.h.fake.state.push_handshake(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"code":"websocket_connection_limit_reached"}}"#,
+                HeaderMap::new(),
+            );
+            let Error::Http(response) = connect_async(self.request(&launch.base_url, key))
+                .await
+                .expect_err("a rejected dial on a bound full account falls back to HTTP")
+            else {
+                panic!("capacity HTTP fallback expected")
+            };
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+            capacity_count(&self.h, &launch.account, 1).await;
+        }
+
         async fn turn(&self, client: &mut Client, raw: &str) {
             self.h
                 .fake
@@ -551,18 +562,7 @@ mod r11_actual {
         // A new launch preference may fall back under D20's evidence cap.
         // Reuse the bound launch so this rejection measures A, not another
         // account selected for a fresh session.
-        t.h.fake.state.queue_send(Message::text(json!({"type":"error","status":400,"error":{"code":"websocket_connection_limit_reached"}}).to_string()));
-        let mut rejected = t.connect(&launch, Some("r11-cap-live")).await;
-        let Message::Text(error) = receive(&mut rejected).await else {
-            panic!("synthetic capacity evidence expected")
-        };
-        assert_eq!(
-            serde_json::from_str::<Value>(&error).unwrap()["error"]["code"],
-            "websocket_connection_limit_reached"
-        );
-        rejected.close(None).await.unwrap();
-        drop(rejected);
-        capacity_count(&t.h, &launch.account, 1).await;
+        t.learn_handshake_cap(&launch, Some("r11-cap-live")).await;
         let before = t.h.fake.state.requests().len();
         // Capture identity before the pending selector can hold the data mutex.
         // Failure diagnostics must not synchronously wait on that same mutex.

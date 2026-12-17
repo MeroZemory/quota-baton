@@ -37,23 +37,8 @@ mod r13_h_capacity {
             .await
             .unwrap();
         let mut occupied = t.connect(&launches[0].1, Some(&launches[0].0)).await;
-        t.h.fake.state.queue_send(Message::text(
-            json!({"type":"error","status":400,
-            "error":{"code":"websocket_connection_limit_reached"}})
-            .to_string(),
-        ));
-        let mut rejected = t.connect(&launches[0].1, Some(&launches[0].0)).await;
-        let Message::Text(raw) = receive(&mut rejected).await else {
-            panic!("capacity event")
-        };
-        assert_eq!(
-            serde_json::from_str::<Value>(&raw).unwrap()["error"]["code"],
-            "websocket_connection_limit_reached"
-        );
-        assert_eq!(t.h.state.ws_reserved_for_test(&source), 2);
-        rejected.close(None).await.unwrap();
-        drop(rejected);
-        capacity_count(&t.h, &source, 1).await;
+        t.learn_handshake_cap(&launches[0].1, Some(&launches[0].0))
+            .await;
         let upstream_before = t.h.fake.state.requests().len();
         let moves_before: Vec<_> =
             t.h.ledger()

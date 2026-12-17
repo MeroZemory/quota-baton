@@ -275,18 +275,6 @@ impl Capacity {
         })
     }
 
-    pub(super) fn stream_connection_limit(&self, account: &str) {
-        let mut accounts = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let state = accounts.entry(account.into()).or_default();
-        // Keep the rejected socket occupied until it drops, but do not count
-        // it as evidence of usable upstream capacity.
-        let observed = state.reserved.saturating_sub(1).max(1);
-        state.cap = Some(state.cap.map_or(observed, |cap| cap.min(observed)));
-        if state.reserved <= 1 {
-            state.retry_at = Some(Instant::now() + Duration::from_millis(250));
-        }
-    }
-
     /// Poll only while inside the caller's existing upgrade envelope. Waiting
     /// requests retain no slot and create no unbounded account-local queue.
     pub(super) async fn wait_until(&self, deadline: Instant) -> bool {
@@ -854,18 +842,13 @@ mod tests {
     }
 
     #[test]
-    fn external_sockets_cause_backoff_and_stream_rejection_keeps_its_slot() {
+    fn external_sockets_cause_backoff() {
         let capacity = Arc::new(Capacity::default());
         let rejected = capacity.reserve("external").unwrap();
         rejected.connection_limit();
         drop(rejected);
-        assert!(capacity.reserve("external").is_none());
-        let live = capacity.reserve("stream").unwrap();
-        capacity.stream_connection_limit("stream");
-        assert!(capacity.reserve("stream").is_none());
-        drop(live);
         assert!(
-            capacity.reserve("stream").is_none(),
+            capacity.reserve("external").is_none(),
             "external occupancy backs off even after close"
         );
     }

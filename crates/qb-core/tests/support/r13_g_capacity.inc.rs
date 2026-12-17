@@ -31,25 +31,10 @@ mod r13_g_capacity {
                 .unwrap();
             }
 
-            // Learn real socket capacity from an upstream event while keeping
-            // the first socket live. Capacity must not become quota/auth health.
-            t.h.fake.state.queue_send(Message::text(
-                json!({"type":"error","status":400,"error":{
-                    "code":"websocket_connection_limit_reached"
-                }})
-                .to_string(),
-            ));
-            let mut rejected = t.connect(&launch, Some(session)).await;
-            let Message::Text(raw) = receive(&mut rejected).await else {
-                panic!("expected actual capacity evidence");
-            };
-            assert_eq!(
-                serde_json::from_str::<Value>(&raw).unwrap()["error"]["code"],
-                "websocket_connection_limit_reached"
-            );
-            rejected.close(None).await.unwrap();
-            drop(rejected);
-            capacity_count(&t.h, &launch.account, 1).await;
+            // Learn real socket capacity from a handshake rejection while
+            // keeping the first socket live. Capacity must not become
+            // quota/auth health.
+            t.learn_handshake_cap(&launch, Some(session)).await;
             let upstream_before = t.h.fake.state.requests().len();
             let waits_before = t.h.state.ws_capacity_waits_for_test();
 
@@ -108,10 +93,18 @@ mod r13_g_capacity {
             }
             let ledger = t.h.ledger();
             let refusals: Vec<_> = ledger.iter().filter(|row| row["status"] == 426).collect();
-            assert_eq!(refusals.len(), 3);
-            assert!(refusals.iter().all(|row| {
-                row.get("timeout_phase").is_none()
-                    && row["attempt_details"].as_array().unwrap().is_empty()
+            // The upgrade whose dial was rejected at the handshake also ends in
+            // 426 and keeps that rejected attempt. The repeated upgrades are
+            // purely local refusals.
+            assert_eq!(refusals.len(), 4);
+            let local: Vec<_> = refusals
+                .iter()
+                .filter(|row| row["attempt_details"].as_array().unwrap().is_empty())
+                .collect();
+            assert_eq!(local.len(), 3);
+            assert!(local.iter().all(|row| row.get("timeout_phase").is_none()));
+            assert!(refusals.iter().any(|row| {
+                row["upstream_error_code"] == "websocket_connection_limit_reached"
             }));
             assert!(!ledger.iter().any(|row| row["status"] == 504));
             assert!(
