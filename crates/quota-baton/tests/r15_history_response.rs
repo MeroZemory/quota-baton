@@ -205,7 +205,7 @@ async fn actual_history_routes_roundtrip_empty_populated_sparse_and_nullable_fac
                 attention:Some(AttentionCode::Burst),outcome:Some(RequestOutcome::Ok),
                 action:Some(SettingAction::Pause),credits_used:Some(1.25),count:3,max_wait_ms:4,
                 relayed:5,moved_groups:6,sessions_truncated:true,recovered:true,
-                active:Some(0),threshold:Some(8),groups_hit:Some(9),
+                active:Some(0),threshold:Some(8),groups_hit:Some(9),reserve:None,
             },
         });
         for (minutes,pct,reset,serving,balance) in [

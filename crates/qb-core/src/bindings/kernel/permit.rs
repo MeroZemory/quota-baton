@@ -129,7 +129,7 @@ pub fn decide_move(inputs: &super::DecisionInputs) -> PermitDecision {
     });
     // D41: a source blocked only by its C7.5 reserve is unusable for the group.
     let reserve = (!health_unusable)
-        .then(|| source_account.as_ref())
+        .then_some(source_account.as_ref())
         .flatten()
         .and_then(|account| {
             crate::accounts::health::ReserveBlockedEvidence::observe(
