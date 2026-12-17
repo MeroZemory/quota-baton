@@ -2244,6 +2244,9 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
             .into());
         }
     }
+    // Conflict checks are complete. Only the chosen home is used during
+    // the quiet period, interactive confirmation and locked revalidation.
+    matches.truncate(1);
     crate::sessions_admission::verify_installed_version()?;
     // A conversation closed in another window moments ago is waited out here,
     // before any lock is taken; the import still rechecks under its locks.
@@ -2269,6 +2272,9 @@ pub(crate) fn before_codex_resume_at(args: &[OsString], target: Option<&Path>) -
         Some(&shown),
     )?;
     use crate::sessions_confirm::{self, Mode};
+    // The confirmation can stay open indefinitely. Keep the actual preview
+    // and source catalog, but release memoized copies of decoded headers.
+    discovery::release_compressed_headers();
     let manual = format!(
         "quota-baton sessions import --from \"{}\" {id} --apply",
         matches[0].home.display()

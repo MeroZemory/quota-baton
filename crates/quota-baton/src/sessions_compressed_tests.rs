@@ -67,6 +67,43 @@ fn ids(id: &str) -> BTreeSet<String> {
 }
 
 #[test]
+fn launcher_releases_memoized_headers_on_success_and_error() {
+    // The capacity test evicts the entire process-wide cache. Isolate this
+    // test so both presence before cleanup and absence afterwards are exact.
+    const PROBE: &str = "QB_TEST_LAUNCH_HEADER_SCOPE";
+    if std::env::var_os(PROBE).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("launcher_releases_memoized_headers_on_success_and_error")
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
+    let home = home();
+    let path = write(home.path(), A, A, None, None, true);
+    let original = fs::read(&path).unwrap();
+    let scan = |fail: bool| -> Result<()> {
+        let _scope = LaunchHeaderScope;
+        let found = catalog(home.path())?;
+        ensure!(found.chain(A)?.len() == 1);
+        assert!(with_headers(|cache| cache.entries.contains_key(&path)));
+        ensure!(!fail, "synthetic admission refusal");
+        Ok(())
+    };
+    for fail in [false, true] {
+        assert_eq!(scan(fail).is_err(), fail);
+        assert!(!with_headers(|cache| cache.entries.contains_key(&path)));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
 fn compressed_root_is_a_normal_selectable_rollout_without_body_retention() {
     let home = home();
     let mut bytes = record(A, None, None).into_bytes();

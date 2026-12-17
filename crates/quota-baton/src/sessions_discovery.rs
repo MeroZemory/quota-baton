@@ -153,6 +153,22 @@ fn with_headers<T>(operation: impl FnOnce(&mut HeaderCache) -> T) -> T {
     operation(&mut cache)
 }
 
+/// The launcher stays alive until its native child exits. Header reuse ends
+/// with resume preparation, including when preparation returns an error.
+#[must_use]
+pub(crate) struct LaunchHeaderScope;
+
+impl Drop for LaunchHeaderScope {
+    fn drop(&mut self) {
+        release_compressed_headers();
+    }
+}
+
+pub(crate) fn release_compressed_headers() {
+    // All scan workers have joined. Free the tree outside the cache lock.
+    drop(with_headers(std::mem::take));
+}
+
 struct HeaderInput<R> {
     inner: R,
     digest: Sha256,

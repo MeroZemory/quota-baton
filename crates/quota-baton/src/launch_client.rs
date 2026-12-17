@@ -99,11 +99,15 @@ pub(crate) async fn run_codex(
     #[cfg(windows)]
     crate::native_resume::diagnostic("preflight");
     crate::sessions_admission::preflight_launch(&plan.native_args, program)?;
+    let headers = id
+        .as_ref()
+        .map(|_| crate::sessions_discovery::LaunchHeaderScope);
     let progress = crate::sessions::prepare_resume(&home, id.as_deref(), None)?;
     crate::sessions::admission_check(&home, id.as_deref())?;
     crate::sessions::before_codex_resume(&plan.native_args)?;
     // Signal interception belongs to the move, never to the native child.
     drop(progress);
+    drop(headers);
     #[cfg(windows)]
     crate::native_resume::diagnostic("admission");
     let (permit, native_args) =
@@ -125,6 +129,7 @@ pub(crate) async fn run_codex(
         // pinned-native schema acceptance remains a separate integration gate.
         drop(envelope);
         let snapshot = crate::catalog_snapshot::CatalogSnapshot::create(&home, &bytes)?;
+        drop(bytes);
         run_issued(program, &issued, &config, snapshot).await
     }
     .await;
