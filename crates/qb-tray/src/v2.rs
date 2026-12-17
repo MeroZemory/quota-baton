@@ -390,6 +390,7 @@ pub enum BarTone {
 pub struct WindowMetric {
     pub raw: Window,
     pub label: String,
+    pub ambiguous_duration: bool,
     pub account_scoped: bool,
     pub used: Option<u8>,
     pub remaining: Option<u8>,
@@ -892,6 +893,28 @@ fn cached_model_limit(a: &Account, now: DateTime<Utc>) -> bool {
         })
 }
 
+pub(crate) fn ambiguous_slot_label(
+    provider: &str,
+    name: &str,
+    has: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    if provider != "codex" {
+        return None;
+    }
+    let (explicit, slot) = match name {
+        "primary" => ("5h", 1),
+        "secondary" => ("7d", 2),
+        _ => return None,
+    };
+    has(explicit).then(|| {
+        if crate::i18n::language() == crate::i18n::UiLanguage::En {
+            format!("Unknown {slot}")
+        } else {
+            format!("기간 미상 {slot}")
+        }
+    })
+}
+
 fn metric(w: &Window, a: &Account, now: DateTime<Utc>) -> WindowMetric {
     let used = w
         .used_pct
@@ -909,9 +932,18 @@ fn metric(w: &Window, a: &Account, now: DateTime<Utc>) -> WindowMetric {
     };
     let scoped = account_window(w);
     let scope = a.health.scope.as_deref().unwrap_or("");
+    // Partial headers without a duration can coexist with a duration from
+    // another report. Keep both readings, but don't present both as verified
+    // weekly (or five-hour) windows or infer a pace for the unnamed duration.
+    let slot_label = ambiguous_slot_label(&a.provider, &w.name, |name| {
+        a.windows.iter().any(|other| other.name == name)
+    });
     WindowMetric {
         raw: w.clone(),
-        label: if w.name == "7d_oi"
+        ambiguous_duration: slot_label.is_some(),
+        label: if let Some(label) = slot_label {
+            label
+        } else if w.name == "7d_oi"
             && let Some(model) = quota_model_name(a.health.scope.as_deref())
             && matches!(model.as_str(), "Fable" | "Opus")
         {
@@ -940,6 +972,9 @@ impl WindowMetric {
     }
 
     fn span_ms(&self) -> Option<u64> {
+        if self.ambiguous_duration {
+            return None;
+        }
         self.remaining?;
         let minutes = if model_window(&self.raw.name) {
             10_080
@@ -2623,6 +2658,36 @@ mod tests {
             a["email"] = json!("same@one.test");
             a["label"] = json!(label);
             assert_eq!(codex(&view(vec![a], 1)).rows[0].name, label);
+        }
+    }
+    #[test]
+    fn conflicting_codex_duration_does_not_duplicate_verified_labels_or_pace() {
+        let reset = "2026-10-22T00:00:00Z";
+        for (explicit, slot) in [("7d", "secondary"), ("5h", "primary")] {
+            let entries = [window(explicit, 100., reset), window(slot, 10., reset)];
+            for order in [[0, 1], [1, 0]] {
+                let mut a = base("a");
+                a["windows"] = json!([entries[order[0]], entries[order[1]]]);
+                let v = view(vec![a], 1);
+                let lines = &codex(&v).rows[0].usage.as_ref().unwrap().lines;
+                assert_eq!(lines.len(), 2);
+                let known = &lines
+                    .iter()
+                    .find(|l| l.window.raw.name == explicit)
+                    .unwrap()
+                    .window;
+                let partial = &lines
+                    .iter()
+                    .find(|l| l.window.raw.name == slot)
+                    .unwrap()
+                    .window;
+                assert_eq!(known.remaining, Some(0));
+                assert_eq!(known.label, window_label(explicit));
+                assert!(known.span_ms().is_some());
+                assert_eq!(partial.remaining, Some(90));
+                assert_ne!(partial.label, known.label);
+                assert!(partial.span_ms().is_none());
+            }
         }
     }
     #[test]

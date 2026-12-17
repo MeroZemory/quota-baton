@@ -957,6 +957,36 @@ fn r13_usage_domain_is_minute_anchored_and_recovers_from_clock_reversal() {
 }
 
 #[test]
+fn conflicting_codex_duration_keeps_both_series_with_and_without_history() {
+    let c = clock();
+    let (_, reset) = usage_domain(&c);
+    let mut data = r10_accounts(serde_json::json!([
+        {"id":"cx-a","provider":"codex","user_state":"active","health":{"kind":"ready"},"windows":[
+            {"name":"secondary","used_pct":10,"reset_at":reset},
+            {"name":"7d","used_pct":100,"reset_at":reset}
+        ]}
+    ]));
+    for names in [vec![], vec!["secondary"], vec!["7d", "secondary"]] {
+        data.usage.accounts = vec![AccountHistory {
+            id: "cx-a".into(),
+            windows: names
+                .into_iter()
+                .map(|name| HistoryWindow {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }];
+        let tile = &usage_tiles(&data, &c)[0];
+        assert_eq!(tile.series.len(), 2);
+        assert_eq!(tile.series[0].name, v2::window_label("7d"));
+        assert_eq!(tile.series[0].remaining, Some(0));
+        assert_ne!(tile.series[1].name, tile.series[0].name);
+        assert_eq!(tile.series[1].remaining, Some(90));
+    }
+}
+#[test]
 fn r13_usage_empty_history_keeps_all_real_windows_and_resets_beyond_domain() {
     use chrono::Duration;
     let c = clock();

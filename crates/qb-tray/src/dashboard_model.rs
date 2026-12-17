@@ -2549,7 +2549,11 @@ pub fn usage_domain(clock: &Clock) -> (DateTime<Utc>, DateTime<Utc>) {
     (now - Duration::hours(19), now + Duration::hours(5))
 }
 
-fn usage_projections(a: &v2::AccountRow, clock: &Clock) -> Vec<UsageForecastSeries> {
+fn usage_projections(
+    a: &v2::AccountRow,
+    clock: &Clock,
+    ambiguous: impl Fn(&str) -> Option<String>,
+) -> Vec<UsageForecastSeries> {
     use qb_core::usage_forecast::{ForecastBasis, ForecastOutcome};
     let Some(forecast) = a.raw.usage_forecast.as_ref() else {
         return vec![];
@@ -2564,7 +2568,8 @@ fn usage_projections(a: &v2::AccountRow, clock: &Clock) -> Vec<UsageForecastSeri
         .iter()
         .filter(|w| !w.name.starts_with("7d_") && !w.name.contains("model:"))
         .filter_map(|w| {
-            if !w.used_pct.is_finite()
+            if ambiguous(&w.name).is_some()
+                || !w.used_pct.is_finite()
                 || !(0.0..100.0).contains(&w.used_pct)
                 || w.observed_at > forecast.as_of
                 || w.awaiting_usage
@@ -2623,6 +2628,14 @@ fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
             let detail = a.excluded_reason.map(|_| v2::detailed_row(a, clock.utc()));
             let a = detail.as_ref().unwrap_or(a);
             let history = snapshot.usage.accounts.iter().find(|h| h.id == a.raw.id);
+            let ambiguous = |name: &str| {
+                v2::ambiguous_slot_label(&a.raw.provider, name, |other| {
+                    a.windows.iter().any(|m| m.raw.name == other)
+                        || history.is_some_and(|h| h.windows.iter().any(|w| w.name == other))
+                })
+            };
+            let series_name =
+                |name: &str| ambiguous(name).unwrap_or_else(|| v2::window_label(name));
             let mut series = vec![];
             if let Some(h) = history {
                 for w in h
@@ -2654,7 +2667,7 @@ fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
                         .filter(|t| *t > clock.utc())
                         .collect();
                     series.push(Series {
-                        name: v2::window_label(&w.name),
+                        name: series_name(&w.name),
                         points,
                         resets: w
                             .resets
@@ -2668,10 +2681,9 @@ fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
                 }
             }
             for metric in a.windows.iter().filter(|w| w.account_scoped) {
-                let name = v2::window_label(&metric.raw.name);
-                if !series.iter().any(|s| s.name == name) {
+                if !history.is_some_and(|h| h.windows.iter().any(|w| w.name == metric.raw.name)) {
                     series.push(Series {
-                        name,
+                        name: series_name(&metric.raw.name),
                         points: vec![],
                         resets: vec![],
                         future_resets: metric
@@ -2720,7 +2732,7 @@ fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
                 forecast_lines: a.forecast_lines.clone(),
                 forecast_tooltip: a.forecast_tooltip.clone(),
                 forecast_warning: a.forecast_warning,
-                projections: usage_projections(a, clock),
+                projections: usage_projections(a, clock, ambiguous),
                 last_observed: observed_at(a, clock)
                     .into_iter()
                     .chain(
