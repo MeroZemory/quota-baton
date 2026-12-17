@@ -35,12 +35,17 @@ pub struct ExhaustedMemory {
     pub digests: BTreeMap<String, String>,
     /// 공급자별로 마지막에 알린 가장 빠른 초기화 시각(유닉스 초). 모르면 넣지 않는다.
     pub resets: BTreeMap<String, i64>,
+    /// 공급자별로 알릴 때의 풀 `eligible` 값. 이전 파일에는 없다.
+    pub eligibles: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ExhaustedState {
     digest: String,
     reset: Option<i64>,
+    /// 이 상태를 관측할 때 풀이 센 `eligible`. 같은 상태인지 판단에는 쓰지 않고,
+    /// 코어 맥락이 없을 때 상태가 끝났는지 판단하는 기준으로만 쓴다. 모르면 None.
+    eligible: Option<u64>,
 }
 
 impl ExhaustedState {
@@ -464,13 +469,13 @@ impl Controller {
                 .map(|a| a.id.as_str())
                 .collect();
             limited.sort_unstable();
-            let room = snapshot
+            let eligible = snapshot
                 .pools
                 .as_ref()
                 .and_then(|pools| pools.get(provider))
                 .and_then(Option::as_ref)
                 .and_then(|pool| pool.eligible)
-                .is_some_and(|n| n > 0);
+                .unwrap_or(0);
             match exhausted_contexts.get(provider) {
                 // 코어는 예약분, 모델 권한, drain 등으로 쓸 수 없는 계정을 빼고 판단하고,
                 // 쓸 수 있는 계정이 생기면 이 맥락을 스스로 지운다. 풀의 `eligible`은
@@ -489,17 +494,40 @@ impl Controller {
                         ExhaustedState {
                             digest: exhausted_digest(&format!("{limited:?}|{model_limited}")),
                             reset,
+                            eligible: Some(eligible),
                         },
                     );
                 }
-                // 맥락이 없을 때만 풀 요약으로 판단한다. 쓸 수 있는 계정이 생겼거나,
                 // 한도로 쉬는 알림 대상 계정이 없으면 상태가 끝난 것이다.
-                None if room || limited.is_empty() => {
+                None if limited.is_empty() => {
                     self.exhausted_shown.remove(provider);
                     self.exhausted_queued.remove(provider);
                 }
-                // 코어의 맥락이 잠시 사라진 것(재시작, 상태 재계산)만으로는 다시 알리지 않는다.
-                None => {}
+                // 코어의 맥락은 코어 재시작이나 계정 상태 변경으로도 사라진다. 그것만으로는
+                // 끝난 것이 아니다. 알릴 때와 비교해 한도 계정 목록이 바뀌었거나 풀의
+                // `eligible`이 늘었을 때만 끝난 것으로 본다. 예약분 등으로 코어가 쓰지 않는
+                // 계정 때문에 `eligible`이 처음부터 0보다 큰 경우도 같은 상태로 남는다.
+                None => {
+                    let same_set = |state: &ExhaustedState| {
+                        [false, true].iter().any(|model_limited| {
+                            state.digest
+                                == exhausted_digest(&format!("{limited:?}|{model_limited}"))
+                        })
+                    };
+                    let ended = |state: &ExhaustedState| {
+                        !same_set(state) || eligible > state.eligible.unwrap_or(0)
+                    };
+                    if self
+                        .exhausted_shown
+                        .get(provider)
+                        .is_some_and(|(state, _)| ended(state))
+                    {
+                        self.exhausted_shown.remove(provider);
+                    }
+                    if self.exhausted_queued.get(provider).is_some_and(ended) {
+                        self.exhausted_queued.remove(provider);
+                    }
+                }
             }
         }
         for (signal, message) in found {
@@ -577,6 +605,7 @@ impl Controller {
                         ExhaustedState {
                             digest: digest.clone(),
                             reset: memory.resets.get(provider).copied(),
+                            eligible: memory.eligibles.get(provider).copied(),
                         },
                         None,
                     )
@@ -593,6 +622,9 @@ impl Controller {
                 .insert(provider.clone(), state.digest.clone());
             if let Some(reset) = state.reset {
                 memory.resets.insert(provider.clone(), reset);
+            }
+            if let Some(eligible) = state.eligible {
+                memory.eligibles.insert(provider.clone(), eligible);
             }
         }
         memory
@@ -684,6 +716,14 @@ impl Controller {
             });
             self.pending.pop_front()?
         };
+        self.active = Some(notice.clone());
+        self.shown_at = Some(elapsed);
+        Some(notice)
+    }
+
+    /// 셸이 풍선을 실제로 표시했을 때만 부른다. '모두 한도 도달'은 이때 알린 것으로
+    /// 확정한다. 셸이 거절하면 `finish`만 부르므로 대기 상태가 남아 다음 읽기에서 다시 넣는다.
+    pub fn shown(&mut self, notice: &Notice, elapsed: Duration) {
         if notice.kind == Kind::QuotaExhausted
             && let Target::Provider(provider) = &notice.target
             && let Some(state) = self.exhausted_queued.remove(provider)
@@ -691,14 +731,14 @@ impl Controller {
             self.exhausted_shown
                 .insert(provider.clone(), (state, Some(elapsed)));
         }
-        self.active = Some(notice.clone());
-        self.shown_at = Some(elapsed);
-        Some(notice)
     }
 
+    /// 셸이 표시에 성공한 경우를 흉내 낸다.
     #[cfg(test)]
     fn next(&mut self, elapsed: Duration) -> Option<Notice> {
-        self.dispatch(elapsed, || None)
+        let notice = self.dispatch(elapsed, || None)?;
+        self.shown(&notice, elapsed);
+        Some(notice)
     }
 
     pub fn finish(&mut self) -> Option<Target> {
@@ -799,6 +839,113 @@ mod tests {
             let mut c = Controller::default();
             assert_eq!(shown_over(&mut c, &s, 0, 7_200), 1, "{case}");
         }
+    }
+
+    fn without_context(s: &TraySnapshot) -> TraySnapshot {
+        let mut gap = s.clone();
+        for a in &mut gap.accounts {
+            a.quota_notice = None;
+        }
+        gap
+    }
+
+    /// 10초마다 `pick(t)`가 고른 스냅샷을 읽고, 표시에 성공한 알림 수를 센다.
+    fn shown_with(
+        c: &mut Controller,
+        from: u64,
+        until: u64,
+        pick: impl Fn(u64) -> TraySnapshot,
+    ) -> usize {
+        let mut shown = 0;
+        for t in (from..=until).step_by(10) {
+            observe(c, &pick(t), t);
+            if let Some(notice) = c.next(Duration::from_secs(t)) {
+                assert_eq!(notice.kind, Kind::QuotaExhausted);
+                shown += 1;
+                c.finish();
+            }
+        }
+        shown
+    }
+
+    /// 코어 재시작 등으로 맥락이 빠져도 풀이 그대로면(예약분에 걸린 ready 계정 때문에
+    /// `eligible`=1) 같은 상태다. 한도 계정이 회복되면 끝나고, 다음 소진은 바로 알린다.
+    #[test]
+    fn exhausted_context_gap_with_unchanged_pool_is_not_announced_again() {
+        let s =
+            exhausted_with_excluded_ready(json!({"reserve_7d":20,"reserve_blocked":true}), None);
+        let gap = without_context(&s);
+        let mut c = Controller::default();
+        let in_gap = |t: u64| (600..1_800).contains(&t) || (3_600..5_400).contains(&t);
+        let count = shown_with(&mut c, 0, 7_200, |t| {
+            if in_gap(t) { gap.clone() } else { s.clone() }
+        });
+        assert_eq!(count, 1, "one toast across two hours with context gaps");
+        let saved = c
+            .exhausted_memory_to_save()
+            .expect("announced state is saved");
+        assert!(saved.digests.contains_key("codex"));
+        c.exhausted_memory_saved(saved);
+        // 실제로 끝남: 한도 계정 a가 회복되어 목록이 바뀌고 eligible이 늘었다.
+        let mut recovered = gap.clone();
+        recovered.accounts[0].health = json!({"kind":"ready"});
+        if let Some(Some(pool)) = recovered.pools.as_mut().map(|p| &mut p.codex) {
+            pool.eligible = Some(2);
+        }
+        observe(&mut c, &recovered, 7_210);
+        let memory = c
+            .exhausted_memory_to_save()
+            .expect("cleared memory is saved");
+        assert!(!memory.digests.contains_key("codex"));
+        // 다시 소진되면 30분을 기다리지 않고 바로 알린다.
+        observe(&mut c, &s, 7_220);
+        assert_eq!(
+            c.next(Duration::from_secs(7_220)).map(|n| n.kind),
+            Some(Kind::QuotaExhausted)
+        );
+    }
+
+    /// 맥락이 빠진 사이 풀의 `eligible`이 알릴 때보다 늘었으면 상태가 끝난 것이다.
+    #[test]
+    fn exhausted_context_gap_where_eligible_grew_ends_the_state() {
+        let s =
+            exhausted_with_excluded_ready(json!({"reserve_7d":20,"reserve_blocked":true}), None);
+        let mut grown = without_context(&s);
+        if let Some(Some(pool)) = grown.pools.as_mut().map(|p| &mut p.codex) {
+            pool.eligible = Some(2);
+        }
+        let mut c = Controller::default();
+        let count = shown_with(&mut c, 0, 7_200, |t| {
+            if (600..1_800).contains(&t) {
+                grown.clone()
+            } else {
+                s.clone()
+            }
+        });
+        assert_eq!(count, 2);
+    }
+
+    /// 셸이 풍선 표시를 거절하면 알린 것이 아니다. 다음 읽기에서 다시 대기열에 넣는다.
+    #[test]
+    fn exhausted_toast_refused_by_shell_is_requeued_and_not_remembered() {
+        let s = exhausted_pool(&["a", "b"]);
+        let mut c = Controller::default();
+        observe(&mut c, &s, 0);
+        let refused = c.dispatch(Duration::ZERO, || None);
+        assert_eq!(refused.map(|n| n.kind), Some(Kind::QuotaExhausted));
+        c.finish();
+        assert!(
+            c.exhausted_memory_to_save().is_none(),
+            "not shown, not remembered"
+        );
+        observe(&mut c, &s, 10);
+        assert_eq!(
+            c.next(Duration::from_secs(10)).map(|n| n.kind),
+            Some(Kind::QuotaExhausted)
+        );
+        c.finish();
+        assert!(c.exhausted_memory_to_save().is_some());
+        assert_eq!(shown_over(&mut c, &s, 20, 7_200), 0);
     }
 
     #[test]

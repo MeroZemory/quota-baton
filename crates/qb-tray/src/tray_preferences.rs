@@ -146,6 +146,9 @@ struct NoticeFile {
     // Added after the first schema-1 files; older files simply have no reset times.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     exhausted_reset: BTreeMap<String, i64>,
+    // Pool `eligible` when announced; files without it end the state on any `eligible > 0`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exhausted_eligible: BTreeMap<String, u64>,
 }
 
 fn valid_notice_memory(memory: &ExhaustedMemory) -> bool {
@@ -158,6 +161,7 @@ fn valid_notice_memory(memory: &ExhaustedMemory) -> bool {
     }) && memory
         .resets
         .keys()
+        .chain(memory.eligibles.keys())
         .all(|provider| memory.digests.contains_key(provider))
 }
 
@@ -169,6 +173,7 @@ pub(crate) fn load_notice_memory(home: &Path) -> ExhaustedMemory {
         .map(|file| ExhaustedMemory {
             digests: file.exhausted,
             resets: file.exhausted_reset,
+            eligibles: file.exhausted_eligible,
         })
         .filter(valid_notice_memory)
         .unwrap_or_default()
@@ -183,6 +188,7 @@ pub(crate) fn save_notice_memory(home: &Path, memory: ExhaustedMemory) -> std::i
         schema: 1,
         exhausted: memory.digests,
         exhausted_reset: memory.resets,
+        exhausted_eligible: memory.eligibles,
     })?;
     write_state_file(home, NOTICE_MEMORY, "tray-notices", &bytes, &NEXT)
 }
@@ -237,10 +243,14 @@ mod tests {
                 "0123456789abcdef0123456789abcdef".to_owned(),
             )]),
             resets: BTreeMap::new(),
+            eligibles: BTreeMap::new(),
         };
         save_notice_memory(home.path(), memory.clone())?;
         assert_eq!(load_notice_memory(home.path()), memory);
         memory.resets.insert("codex".to_owned(), 4_070_908_800);
+        save_notice_memory(home.path(), memory.clone())?;
+        assert_eq!(load_notice_memory(home.path()), memory);
+        memory.eligibles.insert("codex".to_owned(), 1);
         save_notice_memory(home.path(), memory.clone())?;
         assert_eq!(load_notice_memory(home.path()), memory);
         // The preferences file is independent.
@@ -253,6 +263,8 @@ mod tests {
             br#"{"schema":1,"exhausted":{"other":"0123456789abcdef0123456789abcdef"}}"#,
             br#"{"schema":1,"exhausted":{},"account":"unexpected"}"#,
             br#"{"schema":1,"exhausted":{},"exhausted_reset":{"codex":1}}"#,
+            br#"{"schema":1,"exhausted":{},"exhausted_eligible":{"codex":1}}"#,
+            br#"{"schema":1,"exhausted":{"codex":"0123456789abcdef0123456789abcdef"},"exhausted_eligible":{"codex":-1}}"#,
             br#"{"schema":1,"exhausted":{"codex":"0123456789abcdef0123456789abcdef"},"exhausted_reset":{"codex":"soon"}}"#,
         ] {
             fs::write(&path, bytes)?;
@@ -271,6 +283,7 @@ mod tests {
                 ExhaustedMemory {
                     digests: BTreeMap::from([("codex".to_owned(), "cx-account-id".to_owned())]),
                     resets: BTreeMap::new(),
+                    eligibles: BTreeMap::new(),
                 }
             )
             .is_err()

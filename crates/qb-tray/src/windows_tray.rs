@@ -504,8 +504,11 @@ fn flush_notices(hwnd: HWND) {
         if shown {
             test_shell(hwnd, "balloon", Some(notice.kind));
         }
-        if !shown {
-            notices().lock().unwrap_or_else(|e| e.into_inner()).finish();
+        let mut notices = notices().lock().unwrap_or_else(|e| e.into_inner());
+        if shown {
+            notices.shown(&notice, elapsed());
+        } else {
+            notices.finish();
         }
     }
 }
