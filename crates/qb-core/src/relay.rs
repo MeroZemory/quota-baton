@@ -29,6 +29,7 @@ mod outcome;
 mod quota_wait;
 mod response;
 mod selection_guard;
+mod sse_shape;
 #[cfg(windows)]
 #[path = "relay/takeover_windows.rs"]
 mod takeover_windows;

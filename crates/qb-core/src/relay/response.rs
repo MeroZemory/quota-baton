@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use crate::relay::{
     hold::{HOLD_LIMIT, HeldResponse},
     ledger::Completion,
+    sse_shape,
 };
 
 struct Chunk {
@@ -298,9 +299,6 @@ pub(in crate::relay) mod stream_observer {
     pub const EVENT_OVERSIZED: &str = "event_oversized";
 }
 
-/// Untyped identity bodies are recognised as SSE only from their first line.
-const SNIFF_LIMIT: usize = 1024;
-
 struct Observer {
     sse: bool,
     decoder: Option<Decoder>,
@@ -311,63 +309,12 @@ struct Observer {
     stopped: Option<&'static str>,
 }
 
-/// Single effective content coding. `identity` tokens are no-ops, so a
-/// repeated `identity` is identity. More than one real coding is unsupported.
-fn effective_encoding(headers: &HeaderMap) -> Option<String> {
-    let mut codings = Vec::new();
-    for value in headers.get_all("content-encoding") {
-        for token in value.to_str().ok()?.split(',') {
-            let token = token.trim();
-            if !token.is_empty() && !token.eq_ignore_ascii_case("identity") {
-                codings.push(token.to_ascii_lowercase());
-            }
-        }
-    }
-    match codings.len() {
-        0 => Some("identity".into()),
-        1 => codings.pop(),
-        _ => None,
-    }
-}
-
-const SSE_FIELDS: [&[u8]; 5] = [b"event:", b"data:", b":", b"id:", b"retry:"];
-
-/// True when the first non-empty line is an SSE field or comment.
-fn sse_first_line(line: &[u8]) -> bool {
-    let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
-    SSE_FIELDS.iter().any(|prefix| line.starts_with(prefix))
-}
-
-/// True while an unfinished first line could still become an SSE field.
-fn sse_first_line_possible(partial: &[u8]) -> bool {
-    let bom = b"\xEF\xBB\xBF".as_slice();
-    if bom.starts_with(partial) {
-        return true;
-    }
-    let partial = partial.strip_prefix(bom).unwrap_or(partial);
-    SSE_FIELDS
-        .iter()
-        .any(|field| field.starts_with(partial) || partial.starts_with(field))
-}
-
 impl Observer {
     fn new(headers: &HeaderMap) -> Self {
-        let media_type = headers.get("content-type").map(|v| {
-            v.to_str().ok().map(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-            })
-        });
-        let sse = matches!(&media_type, Some(Some(t)) if t == "text/event-stream");
-        let untyped = match &media_type {
-            None => true,
-            Some(Some(t)) => t.is_empty() || t == "application/octet-stream",
-            Some(None) => false,
-        };
-        let encoding = effective_encoding(headers);
+        let media = sse_shape::media(headers);
+        let sse = media == sse_shape::Media::Sse;
+        let untyped = media == sse_shape::Media::Untyped;
+        let encoding = sse_shape::effective_encoding(headers);
         let (decoder, sniff, stopped) = match (sse, untyped, encoding.as_deref()) {
             (true, _, Some(encoding)) => match Decoder::new(encoding) {
                 Ok(decoder) => (Some(decoder), None, None),
@@ -397,18 +344,12 @@ impl Observer {
         }
         if let Some(held) = &mut self.sniff {
             held.extend_from_slice(bytes);
-            let start = held
-                .iter()
-                .position(|b| !matches!(b, b'\r' | b'\n'))
-                .unwrap_or(held.len());
-            let rest = &held[start..];
-            let line_end = rest.iter().position(|b| matches!(b, b'\r' | b'\n'));
-            if line_end.is_none() && held.len() < SNIFF_LIMIT && sse_first_line_possible(rest) {
+            let verdict = sse_shape::sniff(held);
+            if verdict == sse_shape::Sniff::Pending {
                 return;
             }
-            let is_sse = sse_first_line(&rest[..line_end.unwrap_or(rest.len())]);
             let held = self.sniff.take().unwrap_or_default();
-            if is_sse {
+            if verdict == sse_shape::Sniff::Sse {
                 self.sse = true;
                 let mut decoder = Decoder::Identity(EventSink::default());
                 // Identity feeding cannot fail.
@@ -485,6 +426,9 @@ impl Observer {
 
 #[derive(Default)]
 struct EventSink {
+    /// Leading UTF-8 BOM bytes matched so far; `None` once the stream start passed.
+    bom: Option<usize>,
+    started: bool,
     event: Vec<u8>,
     line_len: usize,
     after_cr: bool,
@@ -600,27 +544,56 @@ fn terminal_kind(kind: &[u8]) -> bool {
     )
 }
 
+impl EventSink {
+    /// WHATWG SSE: one UTF-8 BOM at the very start of the stream is ignored.
+    /// A partial match that turns out not to be a BOM is replayed as data.
+    fn write_byte(&mut self, byte: u8) {
+        if !self.started {
+            let matched = self.bom.unwrap_or(0);
+            if sse_shape::BOM[matched] == byte {
+                if matched + 1 == sse_shape::BOM.len() {
+                    self.started = true;
+                    self.bom = None;
+                } else {
+                    self.bom = Some(matched + 1);
+                }
+                return;
+            }
+            self.started = true;
+            self.bom = None;
+            for &replay in &sse_shape::BOM[..matched] {
+                self.scan_byte(replay);
+            }
+        }
+        self.scan_byte(byte);
+    }
+
+    fn scan_byte(&mut self, byte: u8) {
+        if self.after_cr && byte == b'\n' {
+            self.after_cr = false;
+            return;
+        }
+        self.after_cr = byte == b'\r';
+        if self.event.len() < HOLD_LIMIT {
+            self.event.push(byte);
+        } else {
+            self.oversized = true;
+        }
+        if matches!(byte, b'\r' | b'\n') {
+            if self.line_len == 0 {
+                self.classify();
+            }
+            self.line_len = 0;
+        } else {
+            self.line_len = self.line_len.saturating_add(1);
+        }
+    }
+}
+
 impl Write for EventSink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         for &byte in bytes {
-            if self.after_cr && byte == b'\n' {
-                self.after_cr = false;
-                continue;
-            }
-            self.after_cr = byte == b'\r';
-            if self.event.len() < HOLD_LIMIT {
-                self.event.push(byte);
-            } else {
-                self.oversized = true;
-            }
-            if matches!(byte, b'\r' | b'\n') {
-                if self.line_len == 0 {
-                    self.classify();
-                }
-                self.line_len = 0;
-            } else {
-                self.line_len = self.line_len.saturating_add(1);
-            }
+            self.write_byte(byte);
         }
         Ok(bytes.len())
     }
@@ -716,6 +689,8 @@ impl Decoder {
             Self::Zstd(decoder) => decoder.get_ref(),
             Self::DeflateHeader(_) => {
                 static EMPTY: EventSink = EventSink {
+                    bom: None,
+                    started: false,
                     event: Vec::new(),
                     line_len: 0,
                     after_cr: false,
@@ -833,6 +808,83 @@ mod tests {
         assert!(observer.terminal());
         assert!(!observer.failed());
         assert!(observer.accounting_success());
+    }
+
+    #[test]
+    fn untyped_first_line_sniff_edge_cases() {
+        let completed = b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"input_tokens_details\":{\"cached_tokens\":3}}}}\n\n";
+        let mut long_first = b"data: {\"type\":\"response.created\",\"pad\":\"".to_vec();
+        long_first.resize(sse_shape::SNIFF_LIMIT + 200, b'x');
+        long_first.extend_from_slice(b"\"}\n\n");
+        long_first.extend_from_slice(completed);
+        let crlf = String::from_utf8_lossy(completed).replace('\n', "\r\n");
+        let cases: [(&str, Vec<u8>, usize, &str); 8] = [
+            (
+                "byte-by-byte",
+                completed.to_vec(),
+                1,
+                stream_observer::COMPLETED,
+            ),
+            ("crlf", crlf.into_bytes(), 3, stream_observer::COMPLETED),
+            (
+                "leading-blank-lines",
+                [b"\n\n".as_slice(), completed].concat(),
+                1,
+                stream_observer::COMPLETED,
+            ),
+            (
+                "comment-first",
+                [b": keepalive\n\n".as_slice(), completed].concat(),
+                2,
+                stream_observer::COMPLETED,
+            ),
+            (
+                "first-line-over-limit",
+                long_first,
+                97,
+                stream_observer::COMPLETED,
+            ),
+            (
+                "json-object",
+                b"{\"error\":{}}".to_vec(),
+                1,
+                stream_observer::NOT_SSE,
+            ),
+            // A BOM at the very start of the stream is ignored (WHATWG SSE).
+            (
+                "bom",
+                [sse_shape::BOM, completed].concat(),
+                1,
+                stream_observer::COMPLETED,
+            ),
+            (
+                "bom-split",
+                [sse_shape::BOM, completed].concat(),
+                2,
+                stream_observer::COMPLETED,
+            ),
+        ];
+        for (label, body, chunk, expected) in cases {
+            let mut observer = Observer::new(&HeaderMap::new());
+            for (index, piece) in body.chunks(chunk).enumerate() {
+                observer.feed(piece);
+                if label == "json-object" && index == 0 {
+                    // `{` cannot start an SSE field: decided on the first byte.
+                    assert_eq!(observer.category(), stream_observer::NOT_SSE);
+                }
+            }
+            assert_eq!(observer.category(), expected, "{label}");
+            if expected == stream_observer::COMPLETED {
+                let usage = observer.decoder.as_ref().unwrap().sink().cache_usage;
+                assert_eq!(usage.and_then(|u| u.cached_tokens), Some(3), "{label}");
+            }
+        }
+        // A typed SSE stream also ignores one leading BOM.
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "text/event-stream".parse().unwrap());
+        let mut observer = Observer::new(&headers);
+        observer.feed(&[sse_shape::BOM, completed].concat());
+        assert_eq!(observer.category(), stream_observer::COMPLETED);
     }
 
     #[test]

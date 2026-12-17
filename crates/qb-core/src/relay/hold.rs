@@ -46,17 +46,12 @@ pub(super) async fn hold(
     let mut remainder = None;
     let mut terminal = None;
     let mut complete = false;
-    let sse = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .eq_ignore_ascii_case("text/event-stream")
-        });
+    // Same shape rules as the response observer (sse_shape): an untyped identity
+    // body whose first line is an SSE field is held and scanned like SSE.
+    let media = super::sse_shape::media(headers);
+    let mut sse = media == super::sse_shape::Media::Sse;
     let encoding = side_encoding(headers);
+    let mut sniffing = !sse && media == super::sse_shape::Media::Untyped && encoding == Some(None);
     let mut decoder = if sse && status.is_success() {
         encoding.and_then(|encoding| encoding.map(SideDecoder::new).transpose().ok().flatten())
     } else {
@@ -115,6 +110,21 @@ pub(super) async fn hold(
                     if take < chunk.len() {
                         remainder = Some(chunk.slice(take..));
                     }
+                    if sniffing {
+                        match super::sse_shape::sniff(&prefix) {
+                            super::sse_shape::Sniff::Pending => {
+                                if prefix.len() == HOLD_LIMIT {
+                                    break CommitDecision::HoldLimit;
+                                }
+                                continue;
+                            }
+                            super::sse_shape::Sniff::NotSse => break CommitDecision::NormalData,
+                            super::sse_shape::Sniff::Sse => {
+                                sniffing = false;
+                                sse = true;
+                            }
+                        }
+                    }
                     if !sse {
                         break CommitDecision::NormalData;
                     }
@@ -157,28 +167,16 @@ enum SideEncoding {
     Brotli,
 }
 
-// 중복 헤더와 쉼표로 쌓인 인코딩도 지원 불가로 처리한다.
+// 관측기와 같은 유효 인코딩(sse_shape::effective_encoding): identity 항목은 지우고,
+// 실제 인코딩이 둘 이상이거나 모르는 인코딩이면 지원 불가(None)다.
 fn side_encoding(headers: &HeaderMap) -> Option<Option<SideEncoding>> {
-    let mut values = headers.get_all("content-encoding").iter();
-    let Some(value) = values.next() else {
-        return Some(None);
-    };
-    if values.next().is_some() {
-        return None;
-    }
-    let value = value.as_bytes().trim_ascii();
-    if value.eq_ignore_ascii_case(b"identity") {
-        Some(None)
-    } else if value.eq_ignore_ascii_case(b"zstd") {
-        Some(Some(SideEncoding::Zstd))
-    } else if value.eq_ignore_ascii_case(b"gzip") {
-        Some(Some(SideEncoding::Gzip))
-    } else if value.eq_ignore_ascii_case(b"deflate") {
-        Some(Some(SideEncoding::Deflate))
-    } else if value.eq_ignore_ascii_case(b"br") {
-        Some(Some(SideEncoding::Brotli))
-    } else {
-        None
+    match super::sse_shape::effective_encoding(headers)?.as_str() {
+        "identity" => Some(None),
+        "zstd" => Some(Some(SideEncoding::Zstd)),
+        "gzip" => Some(Some(SideEncoding::Gzip)),
+        "deflate" => Some(Some(SideEncoding::Deflate)),
+        "br" => Some(Some(SideEncoding::Brotli)),
+        _ => None,
     }
 }
 
@@ -325,6 +323,18 @@ struct EventScanner {
 
 impl EventScanner {
     fn scan(&mut self, bytes: &[u8]) -> Option<CommitDecision> {
+        // WHATWG SSE: one UTF-8 BOM at the very start of the stream is ignored.
+        if self.scanned == 0 {
+            let bom = super::sse_shape::BOM;
+            if bytes.len() < bom.len() && bom.starts_with(bytes) {
+                return None;
+            }
+            if bytes.starts_with(bom) {
+                self.scanned = bom.len();
+                self.event_start = bom.len();
+                self.line_start = bom.len();
+            }
+        }
         while self.scanned < bytes.len() {
             let index = self.scanned;
             self.scanned += 1;
@@ -547,12 +557,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn untyped_identity_body_is_held_like_sse_from_its_first_line() {
+        let error = b"event: error\ndata: {\"type\":\"error\"}\n\n".as_slice();
+        let created = b"data: {\"type\":\"response.created\"}\n\n".as_slice();
+        let bom_error = [b"\xEF\xBB\xBF".as_slice(), error].concat();
+        for (content_type, encodings, body, expected) in [
+            (None, vec![], error, CommitDecision::FirstError),
+            (
+                Some("application/octet-stream"),
+                vec![],
+                error,
+                CommitDecision::FirstError,
+            ),
+            (None, vec![], created, CommitDecision::NormalData),
+            (
+                None,
+                vec![],
+                bom_error.as_slice(),
+                CommitDecision::FirstError,
+            ),
+            (
+                Some("text/event-stream"),
+                vec!["identity", "identity"],
+                error,
+                CommitDecision::FirstError,
+            ),
+            (
+                None,
+                vec!["identity", "identity"],
+                error,
+                CommitDecision::FirstError,
+            ),
+            (
+                None,
+                vec![],
+                b"{\"ok\":true}".as_slice(),
+                CommitDecision::NormalData,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = content_type {
+                headers.insert("content-type", value.parse().unwrap());
+            }
+            for value in encodings {
+                headers.append("content-encoding", value.parse().unwrap());
+            }
+            // Byte-by-byte, so the first line is split across chunks.
+            let chunks: Vec<_> = body
+                .iter()
+                .map(|byte| Ok(Bytes::copy_from_slice(&[*byte])))
+                .collect();
+            let stream = futures_util::stream::iter(chunks).chain(futures_util::stream::pending());
+            let mut held = tokio::time::timeout(
+                Duration::from_millis(250),
+                hold(
+                    StatusCode::OK,
+                    &headers,
+                    Box::pin(stream),
+                    Duration::from_secs(10),
+                ),
+            )
+            .await
+            .expect("decided without waiting for the hold timeout");
+            assert_eq!(
+                held.decision,
+                expected,
+                "{content_type:?} {:?}",
+                String::from_utf8_lossy(body)
+            );
+            // Body invariance: the held prefix plus the rest is the original.
+            let mut relayed = held.prefix.to_vec();
+            while relayed.len() < body.len() {
+                relayed.extend_from_slice(&held.stream.next().await.unwrap().unwrap());
+            }
+            assert_eq!(relayed, body);
+        }
+    }
+
+    #[tokio::test]
     async fn unknown_and_stacked_encodings_commit_before_polling_delayed_stream() {
         for values in [
             vec!["snappy"],
             vec!["gzip, br"],
-            vec!["identity, gzip"],
             vec!["gzip", "br"],
+            vec!["gzip", "identity, gzip"],
         ] {
             let mut headers = HeaderMap::new();
             headers.insert("content-type", "text/event-stream".parse().unwrap());

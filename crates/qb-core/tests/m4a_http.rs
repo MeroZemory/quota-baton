@@ -1893,6 +1893,69 @@ async fn c6_row_12a_precommit_error_replays_but_row_12_postcommit_does_not() {
         2
     );
 }
+// ws-followup 2026-12-17: the pre-commit hold uses the response observer's
+// rules (sse_shape): an untyped or application/octet-stream body whose first
+// line is an SSE field is SSE, and `identity` content-coding tokens are no-ops.
+// A first-event quota rejection in such a response must fail over before any
+// byte reaches the client, like a typed `text/event-stream` (row 12a).
+#[tokio::test]
+async fn c6_row_12a_untyped_or_identity_stacked_sse_first_error_fails_over_before_commit() {
+    let error = Bytes::from_static(
+        b"event: error\ndata: {\"type\":\"error\",\"status\":429,\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":600}}\n\n",
+    );
+    let mut failures = Vec::new();
+    for shape in ["no-content-type", "octet-stream", "identity-twice"] {
+        let h = Harness::new(Provider::Codex, 2, 384, 1024).await;
+        let mut rejected = ScriptedResponse::sse(vec![(Duration::ZERO, error.clone())]);
+        match shape {
+            "no-content-type" => {
+                rejected.headers.remove("content-type");
+            }
+            "octet-stream" => {
+                rejected
+                    .headers
+                    .insert("content-type", "application/octet-stream".parse().unwrap());
+            }
+            _ => {
+                rejected
+                    .headers
+                    .append("content-encoding", "identity".parse().unwrap());
+                rejected
+                    .headers
+                    .append("content-encoding", "identity".parse().unwrap());
+            }
+        }
+        h.fake.state.push(rejected);
+        h.fake.state.push(ok());
+        let response = h.send(Provider::Codex, "{}").await;
+        let status = response.status();
+        let body = response.bytes().await.unwrap();
+        let leaked = String::from_utf8_lossy(&body).contains("usage_limit_reached");
+        let dials = h.fake.state.requests().len();
+        let cooling = h
+            .store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.health,
+                    Health::Cooling {
+                        reason: HealthReason::Quota,
+                        ..
+                    }
+                )
+            })
+            .count();
+        // The rejected first event must not reach the client; one failover.
+        if status != 200 || leaked || dials != 2 || cooling != 1 {
+            failures.push(format!(
+                "{shape}: status={status} leaked={leaked} dials={dials} cooling={cooling}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
 #[tokio::test]
 async fn c6_row_14_replays_earliest_genuine_compressed_limit_with_retry_after() {
     use std::io::Write;

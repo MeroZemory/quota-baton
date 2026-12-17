@@ -188,6 +188,7 @@ The provider boundary keeps credential refresh and quota semantics specific to e
    - This hold is separate from the rate hold (contract C6.3) and the reset hold (C7). Those wait **before** an attempt is sent, not after its headers arrive.
    - Before commit, a failover-eligible outcome (C6) may retry on another account from the retained copy. That includes an error status or an error event that arrives first.
    - After commit, nothing is retried, and errors are relayed in-stream unchanged.
+   - What counts as SSE and which encoding applies is decided by one shared rule (`relay/sse_shape.rs`) for both this hold and the response observer in step 8. A `text/event-stream` body is SSE. A body with no content type or `application/octet-stream` and identity encoding is SSE when its first non-empty line, after one leading UTF-8 BOM, starts with `event:`, `data:`, `:`, `id:` or `retry:`; the hold waits for that first line within its usual bounds and decides at once when the bytes cannot start an SSE field (for example `{`). `identity` content-coding tokens are no-ops, so a repeated `identity` is identity and `identity, gzip` is gzip; two real codings are unsupported. One BOM at the very start of the stream is ignored, as the WHATWG SSE parser does.
 8. **Stream the response** chunk by chunk.
    - A line scanner watches SSE events for limit and error signals (C9). It skips lines longer than 1 MiB.
    - If the response has a `Content-Encoding`, the scanner reads a bounded, streaming-decoded side copy. The relayed bytes are never changed.
