@@ -1061,3 +1061,10 @@ A user starting several moves should not have to restart a valid operation just 
 A user missed an early morning expiry. Allow a user to protect future expiring grants on selected accounts while keeping manual inspection read-only. The user chose a single tray settings view for all accounts, default off, warnings, typed consent, a ten-minute notice and a five-minute recheck. A second attempted use in quick succession must be blocked, disable automation and warn the user.
 
 The initial engineering thresholds are 5% used in at least one affected window that resets after expiry, and a rolling hour across accounts. A nearly full short window can coexist with substantial weekly usage. A regular reset before the grant expires cannot by itself justify spending it. These are conservative product choices. Provider billing, grant effects and future work cannot be inferred from a meter. [C9.1](contract.md#reset-credits) defines eligibility, identity, timing and recovery. The [settings guide](user-guide.md) gives examples.
+
+<a id="d39"></a>
+## D39. Do not pull conversations back when credits are enabled — Accepted (user direction, 2026-12-17)
+
+Two short Codex detours in December followed the same sequence. Account B reported 99–100% weekly use with credit use off, so the C5 preventive hold rested it and moved its conversations to A. Seconds later the user enabled credits on B, which released the hold. The conversations returned to B only when A hit its five-hour limit. The investigation (`.sandbox/reports/rca-short-detours-20261217.md`) found no misclassification. Raising the 99% threshold would risk unconsented credit spending.
+
+The user kept the current behavior. Enabling credits on a resting account does not pull back conversations that recently left it. Free subscription quota on the destination is used before paid credits on the origin. The cost is one uncached first request per moved conversation on the destination. Upload volume is not part of the cost, because Codex HTTP resends the full input on every turn on either account.
