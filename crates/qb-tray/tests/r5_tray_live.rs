@@ -57,14 +57,13 @@ const WAIT: Duration = Duration::from_secs(10);
 const STARTUP: Duration = Duration::from_secs(30);
 const CASE_BUDGET: Duration = Duration::from_secs(40);
 const INPUT: Duration = Duration::from_secs(4);
-const CASES: [(&str, &str); 9] = [
+const CASES: [(&str, &str); 8] = [
     ("01", "overview"),
     ("02", "relogin"),
     ("03", "exhausted"),
     ("04", "credits"),
     ("05", "menu"),
     ("06", "empty"),
-    ("07", "quit"),
     ("08", "settings"),
     ("09", "tooltip"),
 ];
@@ -78,7 +77,6 @@ fn fixture(name: &str) -> Result<Value> {
         "credits" => include_str!("fixtures/tray_v2/credits.json"),
         "menu" => include_str!("fixtures/tray_v2/menu.json"),
         "empty" => include_str!("fixtures/tray_v2/empty.json"),
-        "quit" => include_str!("fixtures/tray_v2/quit.json"),
         "settings" => include_str!("fixtures/tray_v2/settings.json"),
         "tooltip" => include_str!("fixtures/tray_v2/tooltip.json"),
         _ => bail!("unknown R5 fixture"),
@@ -1732,13 +1730,6 @@ fn r5_live_nine_reference_scenes() -> Result<()> {
                 let id = live.ids["codex-acct-alpha"].clone();
                 live.click(g::Target::Row(id.clone()), g::Overlay::RowMenu(id), "menu")?;
             }
-            if name == "quit" {
-                live.click(
-                    g::Target::Footer(g::FooterAction::Quit),
-                    g::Overlay::Quit,
-                    "quit",
-                )?;
-            }
             if name == "settings" {
                 live.click(
                     g::Target::Footer(g::FooterAction::Settings),
@@ -2057,7 +2048,7 @@ fn r5_live_nine_reference_scenes() -> Result<()> {
     fs::write(
         out.join("capture-results.json"),
         serde_json::to_vec_pretty(
-            &json!({"failures":failures,"required":9,"status":if failures.is_empty(){"live captures complete; visual review pending"}else{"FAILED"}}),
+            &json!({"failures":failures,"required":CASES.len(),"status":if failures.is_empty(){"live captures complete; visual review pending"}else{"FAILED"}}),
         )?,
     )?;
     ensure!(failures.is_empty(), "{}", failures.join("\n"));

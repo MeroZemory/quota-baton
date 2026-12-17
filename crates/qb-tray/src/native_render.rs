@@ -84,7 +84,6 @@ fn presentation(
         } else {
             p.overlay = match state {
                 "settings" => g::Overlay::Settings,
-                "quit" => g::Overlay::Quit,
                 "add" => g::Overlay::Add,
                 _ => g::Overlay::None,
             };

@@ -48,3 +48,19 @@ BEGIN
     CONTROL "", 412, "Button", 0x0001000B, 0, 0, 1, 1
     CONTROL "", 2, "Button", 0x0001000B, 0, 0, 1, 1
 END
+// Typed quit confirmation. Layout is measured after localization. Keep the
+// instruction immediately before the native edit: it names the field.
+264 DIALOG 0, 0, 272, 160
+STYLE 0x82C808C0
+CAPTION "quota-baton"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT "", 201, 0, 0, 1, 1, 0x00002080
+    LTEXT "", 202, 0, 0, 1, 1, 0x00002080
+    LTEXT "", 203, 0, 0, 1, 1, 0x00002080
+    LTEXT "", 204, 0, 0, 1, 1, 0x00002080
+    CONTROL "", 205, "Edit", 0x00010080, 0, 0, 1, 1
+    LTEXT "", 206, 0, 0, 1, 1, 0x00002080
+    CONTROL "", 2, "Button", 0x0001000B, 0, 0, 1, 1
+    CONTROL "", 207, "Button", 0x0801000B, 0, 0, 1, 1
+END

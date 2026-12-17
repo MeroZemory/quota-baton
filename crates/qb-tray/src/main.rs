@@ -46,7 +46,7 @@ struct Args {
     #[arg(long, requires = "render_png")]
     expand_disabled: bool,
     /// Review state to paint: list, menu:<id>, confirm-delete:<id>, login:claude,
-    /// login:codex, or quit.
+    /// or login:codex.
     #[arg(long, default_value = "list", requires = "render_png")]
     state: String,
     #[arg(long, requires = "no_supervise", conflicts_with = "open_flyout_live")]

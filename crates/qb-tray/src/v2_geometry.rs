@@ -7,10 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const WIDTH: f32 = 360.;
 pub const FOOTER: f32 = 48.;
-pub const QUIT_DETAILS: [&str; 2] = [
-    "프록시는 계속 실행됩니다. CLI는 그대로 작동합니다.",
-    "quota-baton을 거치는 CLI 요청이 멈춥니다.",
-];
 
 #[derive(Debug, Clone, Default)]
 pub struct FrozenSection {
@@ -84,7 +80,6 @@ pub enum Overlay {
     CodexLogin(crate::v2_session::login_flow::Card),
     RowMenu(String),
     Settings,
-    Quit,
     Add,
     TakeoverProviders,
     TakeoverCard {
@@ -175,8 +170,6 @@ pub enum MenuAction {
     Takeover,
     TakeoverCodex,
     TakeoverClaude,
-    QuitTray,
-    QuitAll,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -1801,33 +1794,6 @@ fn menu_parts(view: &v2::View, p: &Presentation) -> Option<(f32, Vec<Part>)> {
                 ),
             ],
         ),
-        Overlay::Quit => (
-            300.,
-            vec![
-                Part::Item(
-                    crate::i18n::static_text("트레이만 닫기").into(),
-                    Some(crate::i18n::static_text(QUIT_DETAILS[0]).into()),
-                    None,
-                    false,
-                    Target::Menu {
-                        id: None,
-                        action: MenuAction::QuitTray,
-                    },
-                    true,
-                ),
-                Part::Item(
-                    crate::i18n::static_text("트레이와 프록시 종료").into(),
-                    Some(crate::i18n::static_text(QUIT_DETAILS[1]).into()),
-                    None,
-                    false,
-                    Target::Menu {
-                        id: None,
-                        action: MenuAction::QuitAll,
-                    },
-                    true,
-                ),
-            ],
-        ),
         _ => return None,
     })
 }
@@ -1912,10 +1878,9 @@ fn build_popup(view: &v2::View, scene: &Scene, p: &Presentation) -> Option<Popup
                 top.max(8.).min((scene.footer.rect.top - height).max(8.)),
             )
         }
-        Overlay::Settings | Overlay::Quit | Overlay::Add | Overlay::TakeoverProviders => {
+        Overlay::Settings | Overlay::Add | Overlay::TakeoverProviders => {
             let kind = match p.overlay {
                 Overlay::Settings => FooterAction::Settings,
-                Overlay::Quit => FooterAction::Quit,
                 _ => FooterAction::Add,
             };
             let anchor = scene
@@ -3303,20 +3268,32 @@ mod tests {
         assert_eq!(menu.hit_test(x, y), Some(&enable.target));
     }
     #[test]
-    fn quit_subtitles_grow_from_measured_keep_all_lines() {
+    fn footer_quit_is_a_target_without_a_menu() {
         let v = ready_view();
-        let mut p = Presentation {
-            overlay: Overlay::Quit,
-            ..Default::default()
-        };
-        p.subtitle_lines.insert(QUIT_DETAILS[0].into(), 2);
-        let scene = Scene::build(&v, p, 1000.);
-        let popup = scene.popup.unwrap();
-        assert_eq!(h(popup.items[0].rect), 68.);
-        assert_eq!(h(popup.items[0].subtitle.unwrap()), 32.);
-        assert_eq!(h(popup.items[1].rect), 52.);
-        for item in popup.items {
-            assert!(inside(item.subtitle.unwrap(), item.rect));
+        let scene = Scene::build(&v, Presentation::default(), 1000.);
+        assert!(
+            scene
+                .targets
+                .iter()
+                .any(|t| t.target == Target::Footer(FooterAction::Quit) && t.enabled)
+        );
+        // The quit confirmation is a native window, never a flyout popup.
+        for overlay in [Overlay::None, Overlay::Settings, Overlay::Add] {
+            let scene = Scene::build(
+                &v,
+                Presentation {
+                    overlay,
+                    ..Default::default()
+                },
+                1000.,
+            );
+            assert!(
+                scene
+                    .popup
+                    .iter()
+                    .flat_map(|p| &p.items)
+                    .all(|item| { !matches!(item.target, Target::Footer(FooterAction::Quit)) })
+            );
         }
     }
     #[test]
@@ -3324,7 +3301,6 @@ mod tests {
         let v = ready_view();
         for (overlay, width, count, height) in [
             (Overlay::Settings, 240., 4, 32.),
-            (Overlay::Quit, 300., 2, 52.),
             (Overlay::Add, 300., 3, 32.),
         ] {
             let scene = Scene::build(

@@ -688,6 +688,14 @@ pub enum ClientError {
     LoginStartUnresolved { login_id: Option<String> },
 }
 
+impl ClientError {
+    /// Nothing listens on the admin port: the connection itself was refused.
+    /// A timeout or any HTTP answer means a core may still be running.
+    pub fn core_absent(&self) -> bool {
+        matches!(self, Self::Transport(error) if error.is_connect() && !error.is_timeout())
+    }
+}
+
 fn refresh_result(status: StatusCode, value: &serde_json::Value) -> Result<(), ClientError> {
     if status.is_success() {
         return match value["outcome"].as_str() {
@@ -1132,6 +1140,44 @@ pub fn render_flyout(read: &TrayRead<PresentationSnapshot>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn core_absent_only_for_a_refused_connection() {
+        use std::io::{Read, Write};
+        // A just-closed loopback port refuses the connection.
+        let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let error = AdminClient::new(port, "synthetic")
+            .unwrap()
+            .shutdown(30)
+            .await
+            .unwrap_err();
+        assert!(error.core_absent(), "{error:?}");
+        // An HTTP 503 (drain still in progress) is a running core.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = AdminClient::new(listener.local_addr().unwrap().port(), "synthetic").unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 4096];
+            let _ = stream.read(&mut buffer);
+            write!(
+                stream,
+                "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let error = client.shutdown(30).await.unwrap_err();
+        worker.join().unwrap();
+        assert!(matches!(error, ClientError::Http(_)), "{error:?}");
+        assert!(!error.core_absent());
+        // A listener that never answers times out; that is not an absent core.
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = AdminClient::new(silent.local_addr().unwrap().port(), "synthetic").unwrap();
+        let error = client.shutdown(30).await.unwrap_err();
+        assert!(!error.core_absent(), "{error:?}");
+        drop(silent);
+    }
 
     #[test]
     fn account_action_parser_round_trips_typed_actions_and_rejects_unknown() {

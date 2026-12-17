@@ -49,8 +49,9 @@ use windows::{
             },
             WindowsAndMessaging::{
                 FindWindowExW, GetClientRect, GetWindowRect, GetWindowThreadProcessId,
-                SMTO_ABORTIFHUNG, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-                WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
+                IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_SHOW, SendMessageTimeoutW,
+                SetForegroundWindow, ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+                WM_NULL, WM_RBUTTONUP,
             },
         },
     },
@@ -203,7 +204,6 @@ fn live_scene(hwnd: HWND, state: &str) -> anyhow::Result<geometry::Scene> {
     }
     p.overlay = match state {
         "settings" => Overlay::Settings,
-        "quit" => Overlay::Quit,
         "add-menu" => Overlay::Add,
         s if s.starts_with("menu:") => Overlay::RowMenu(s[5..].into()),
         s if s.starts_with("confirm-credits:") => Overlay::CreditsConfirm(s[16..].into()),
@@ -278,6 +278,60 @@ fn target(
 fn footer(_rows: &[qb_tray::Row], action: FooterAction) -> anyhow::Result<Target> {
     Ok(Target::Footer(action))
 }
+fn wait_for<T>(limit: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(found) = probe() {
+            return Some(found);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The tray's own native dialog (`#32770`), if one is open.
+fn dialog(tray_pid: u32) -> Option<HWND> {
+    let mut after = None;
+    loop {
+        let hwnd = unsafe { FindWindowExW(None, after, w!("#32770"), None).ok()? };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == tray_pid {
+            return Some(hwnd);
+        }
+        after = Some(hwnd);
+    }
+}
+
+fn post_footer_click(hwnd: HWND, action: FooterAction) -> anyhow::Result<()> {
+    let scene = live_scene(hwnd, "list")?;
+    let target = Target::Footer(action);
+    let hit = scene
+        .targets
+        .iter()
+        .rev()
+        .find(|h| h.target == target)
+        .ok_or_else(|| anyhow::anyhow!("footer target not visible: {target:?}"))?;
+    let (x, y) = (
+        (hit.rect.left + hit.rect.right) / 2.,
+        (hit.rect.top + hit.rect.bottom) / 2.,
+    );
+    anyhow::ensure!(scene.hit_test(x, y) == Some(&target), "footer hit mismatch");
+    let scale = unsafe { GetDpiForWindow(hwnd).max(96) } as f32 / 96.;
+    let packed = (((y * scale).round() as i32 as u16 as u32) << 16)
+        | ((x * scale).round() as i32 as u16 as u32);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(packed as isize))?;
+    }
+    Ok(())
+}
+
 fn click_target(
     hwnd: HWND,
     rows: &[qb_tray::Row],
@@ -1075,50 +1129,40 @@ fn m6c_live_spawned_core_clicks_and_captures() -> anyhow::Result<()> {
         thread::sleep(Duration::from_millis(50));
     }
     painted(hwnd)?;
-    // Exercise settings and tray-only quit on the recovered live list.
+    // Exercise settings and the quit confirmation on the recovered live list.
     let settings = footer(&rows, FooterAction::Settings)?;
     click_target(hwnd, &rows, "list", settings, WM_LBUTTONUP)?;
     thread::sleep(Duration::from_millis(150));
     send(hwnd, WM_KEYDOWN, WPARAM(0x1b), LPARAM(0))?;
-    let quit_footer = footer(&rows, FooterAction::Quit)?;
-    // Compare against the same paused list/scroll position, rather than the
-    // initial unpaused list (which already differs before opening any popup).
     painted(hwnd)?;
-    // Footer is sticky; no Home/End scrolling or whole-window translation.
-    let before_quit = evidence.join("before-quit.png");
-    capture_checked(hwnd, &before_quit)?;
-    let list_bytes = fs::read(&before_quit)?;
-    click_target(hwnd, &rows, "list", quit_footer, WM_LBUTTONUP)?;
-    let quit_path = evidence.join("quit-menu.png");
-    capture_checked(hwnd, &quit_path)?;
+    // Footer [종료] opens a modal confirmation, so post the click: a sent
+    // click would wait for the dialog to close.
+    post_footer_click(hwnd, FooterAction::Quit)?;
+    let confirm = wait_for(Duration::from_secs(5), || dialog(children.tray.id()))
+        .ok_or_else(|| anyhow::anyhow!("quit confirmation did not open"))?;
     anyhow::ensure!(
-        fs::read(&quit_path)? != list_bytes,
-        "quit menu did not repaint"
+        !unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        "the list stayed visible behind the quit confirmation"
     );
-    let tray_only = target(hwnd, &rows, "quit", |t| {
-        matches!(
-            t,
-            Target::Menu {
-                action: MenuAction::QuitTray,
-                ..
-            }
-        )
-    })?;
-    click_target(hwnd, &rows, "quit", tray_only, WM_LBUTTONUP)?;
+    capture_checked(confirm, &evidence.join("quit-confirm.png"))?;
+    // The installer's bare WM_CLOSE still exits, even over an open confirmation,
+    // and never sends a shutdown: the core keeps running.
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))? };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if children.tray.try_wait()?.is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = children.tray.try_wait()? {
+            break status;
         }
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
-            "tray-only quit did not exit"
+            "bare WM_CLOSE did not exit the tray"
         );
         thread::sleep(Duration::from_millis(100));
-    }
+    };
+    anyhow::ensure!(status.success(), "bare WM_CLOSE exit status {status}");
     anyhow::ensure!(
         children.core.try_wait()?.is_none(),
-        "tray-only quit stopped the core"
+        "bare WM_CLOSE stopped the core"
     );
     for _ in 0..50 {
         if window(children.tray.id()).is_none() {

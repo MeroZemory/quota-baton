@@ -233,16 +233,6 @@ impl Renderer {
                 .total_lines
                 .max(1);
         }
-        for detail in g::QUIT_DETAILS {
-            let detail = crate::i18n::static_text(detail);
-            let mut text_style = style(12., false, 16.);
-            text_style.wrap = Wrap::KeepAll;
-            let lines = self
-                .text
-                .measure(detail, bounds(r(0., 0., 266., 4096.)), text_style)?
-                .total_lines;
-            p.subtitle_lines.insert(detail.into(), lines);
-        }
         if let g::Overlay::ResetCreditChoices { rows, .. } = &p.overlay {
             for row in rows {
                 let mut s = style(12., false, 16.);
@@ -1821,26 +1811,6 @@ mod r6_render_tests {
 }
 
 #[cfg(test)]
-mod r16_locale_measurement_tests {
-    #[test]
-    fn r16_quit_subtitles_use_the_same_translated_measurement_keys() -> windows::core::Result<()> {
-        crate::i18n::with_language(crate::i18n::UiLanguage::En, || {
-            let view =
-                crate::v2::project(r#"{"accounts":[]}"#, std::time::SystemTime::now()).unwrap();
-            let mut presentation = crate::v2_geometry::Presentation::default();
-            super::Renderer::new(false)?.measure(&view, &mut presentation)?;
-            for source in crate::v2_geometry::QUIT_DETAILS {
-                let translated = crate::i18n::static_text(source);
-                assert_ne!(translated, source);
-                assert!(presentation.subtitle_lines.contains_key(translated));
-                assert!(!presentation.subtitle_lines.contains_key(source));
-            }
-            Ok(())
-        })
-    }
-}
-
-#[cfg(test)]
 mod n10_outside_note_render_tests {
     use super::*;
     use windows::Win32::{
@@ -2130,18 +2100,7 @@ mod r19_immutable_metrics_tests {
             *width = expected.natural_width;
         }
         raw.subtitle_lines.clear();
-        let mut cases: Vec<(String, f32, f32, bool, bool)> = g::QUIT_DETAILS
-            .iter()
-            .map(|s| {
-                (
-                    crate::i18n::static_text(s).to_owned(),
-                    266.,
-                    4096.,
-                    false,
-                    false,
-                )
-            })
-            .collect();
+        let mut cases: Vec<(String, f32, f32, bool, bool)> = Vec::new();
         cases.extend(
             view.summaries
                 .iter()

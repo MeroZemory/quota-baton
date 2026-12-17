@@ -159,10 +159,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "quota-baton · {badge} · 계정 {}개",
         "quota-baton · {badge} · {} accounts",
     ),
-    (
-        "quota-baton을 거치는 CLI 요청이 멈춥니다.",
-        "CLI requests through quota-baton will stop.",
-    ),
     ("{0} {1} · {2} 한도 초기화", "{0} {1} · {2} limit reset"),
     ("{0} {1} · {2}한도 도달", "{0} {1} · {2}limit reached"),
     ("{0} {1} · 로그인 완료", "{0} {1} · Signed in"),
@@ -1357,7 +1353,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "토큰이 만료되어 이 계정을 쓸 수 없습니다.",
         "This account is unavailable because its token has expired.",
     ),
-    ("트레이만 닫기", "Close tray only"),
     ("트레이에서 계정 추가", "Add an account from the tray"),
     ("트레이에서 다시 로그인", "Sign in again from the tray"),
     (
@@ -1372,14 +1367,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "트레이에서 이 계정의 \"다시 로그인\"을 누르세요. 처리할 다른 계정 상태도 확인하세요.",
         "Choose \"Sign in again\" for this account in the tray. Check other accounts as well.",
     ),
-    ("트레이와 프록시 종료", "Quit tray and proxy"),
     (
         "폴더, 세션 번호, 계정 검색",
         "Search folder, session number, or account",
-    ),
-    (
-        "프록시는 계속 실행됩니다. CLI는 그대로 작동합니다.",
-        "The proxy keeps running. CLI requests continue normally.",
     ),
     ("하위 에이전트", "Subagents"),
     ("하위 에이전트 {0}", "Subagents {0}"),

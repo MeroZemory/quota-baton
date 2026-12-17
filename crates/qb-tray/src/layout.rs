@@ -21,6 +21,7 @@ pub mod i18n;
 mod i18n_client_strings;
 mod i18n_shell_strings;
 pub mod provider_usage;
+pub mod quit_phrase;
 #[cfg(windows)]
 pub mod render;
 #[cfg(windows)]
@@ -735,9 +736,6 @@ pub fn popup_rect(rows: &[Row], expand_disabled: bool, state: &str, height: f32)
     if state == "add-menu" {
         return Some(Rect::new(128.0, footer_y - 130.0, 352.0, footer_y - 4.0));
     }
-    if state == "quit" {
-        return Some(Rect::new(152.0, footer_y - 92.0, 352.0, footer_y - 4.0));
-    }
     None
 }
 
@@ -745,9 +743,6 @@ pub fn popup_required_height(rows: &[Row], expand_disabled: bool, state: &str, b
     // Footer popups must fit even before the first account exists.
     if state == "add-menu" {
         return base.max(FOOTER_HEIGHT + 130.0);
-    }
-    if state == "quit" {
-        return base.max(FOOTER_HEIGHT + 92.0);
     }
     let Some(popup) = popup_rect(rows, expand_disabled, state, base) else {
         return base;
@@ -809,10 +804,6 @@ pub enum HitTarget {
         action: LoginAction,
         rect: Rect,
     },
-    Quit {
-        action: QuitAction,
-        rect: Rect,
-    },
     Dialog {
         action: DialogAction,
         rect: Rect,
@@ -834,13 +825,6 @@ pub enum LoginAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuitAction {
-    TrayOnly,
-    TrayAndProxy,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogAction {
     ConfirmDelete,
     Cancel,
@@ -858,7 +842,6 @@ impl HitTarget {
             | Self::Disclosure { rect, .. }
             | Self::Footer { rect, .. }
             | Self::Login { rect, .. }
-            | Self::Quit { rect, .. }
             | Self::Dialog { rect, .. } => *rect,
         }
     }
@@ -1016,18 +999,6 @@ pub fn layout_targets(rows: &[Row], expand_disabled: bool, state: Option<&str>) 
         targets.push(HitTarget::Dialog {
             action: DialogAction::Cancel,
             rect: Rect::new(180.0, top + 129.0, 344.0, top + 193.0),
-        });
-    } else if state == Some("quit") {
-        let popup = popup_rect(rows, expand_disabled, "quit", height).unwrap();
-        let top = popup.top;
-        targets.push(HitTarget::MenuSurface { rect: popup });
-        targets.push(HitTarget::Quit {
-            action: QuitAction::TrayOnly,
-            rect: Rect::new(popup.left, top + 36.0, popup.right, top + 63.0),
-        });
-        targets.push(HitTarget::Quit {
-            action: QuitAction::TrayAndProxy,
-            rect: Rect::new(popup.left, top + 63.0, popup.right, popup.bottom),
         });
     }
     targets
@@ -1895,16 +1866,16 @@ mod tests {
 
     #[test]
     fn empty_account_footer_popups_and_every_item_fit_final_window() {
-        for state in ["add-menu", "quit"] {
+        for state in ["add-menu"] {
             let height = state_height(&[], false, Some(state));
             let popup = popup_rect(&[], false, state, height).unwrap();
             assert!(popup.top >= 0.0 && popup.bottom <= height - FOOTER_HEIGHT);
             let targets = layout_targets(&[], false, Some(state));
             let items: Vec<_> = targets
                 .iter()
-                .filter(|t| matches!(t, HitTarget::AddChoice { .. } | HitTarget::Quit { .. }))
+                .filter(|t| matches!(t, HitTarget::AddChoice { .. }))
                 .collect();
-            assert_eq!(items.len(), if state == "add-menu" { 3 } else { 2 });
+            assert_eq!(items.len(), 3);
             for item in items {
                 let rect = item.rect();
                 assert!(rect.top >= 0.0 && rect.bottom <= height);
@@ -1914,9 +1885,9 @@ mod tests {
     }
 
     #[test]
-    fn add_and_quit_items_hit_full_popup_width_without_header_clickthrough() {
+    fn add_items_hit_full_popup_width_without_header_clickthrough() {
         let rows = disclosure_rows();
-        for state in ["add-menu", "quit"] {
+        for state in ["add-menu"] {
             let targets = layout_targets(&rows, false, Some(state));
             let popup =
                 popup_rect(&rows, false, state, state_height(&rows, false, Some(state))).unwrap();
@@ -1924,13 +1895,10 @@ mod tests {
                 hit_test(&targets, popup.left + 1.0, popup.top + 1.0),
                 Some(HitTarget::MenuSurface { .. })
             ));
-            let items = targets.iter().filter(|target| {
-                matches!(target, HitTarget::AddChoice { .. } | HitTarget::Quit { .. })
-            });
-            assert_eq!(
-                items.clone().count(),
-                if state == "add-menu" { 3 } else { 2 }
-            );
+            let items = targets
+                .iter()
+                .filter(|target| matches!(target, HitTarget::AddChoice { .. }));
+            assert_eq!(items.clone().count(), 3);
             for (index, target) in items.enumerate() {
                 let rect = target.rect();
                 assert_eq!((rect.left, rect.right), (popup.left, popup.right));
@@ -2143,7 +2111,6 @@ mod tests {
                 row.provider = "Claude".into();
                 fixture.push(row);
             }
-            let list_height = state_height(&fixture, false, None);
             let menu_state = format!("menu:{}", fixture.last().unwrap().id);
             let menu_height = state_height(&fixture, false, Some(&menu_state));
             let popup = popup_rect(&fixture, false, &menu_state, menu_height).unwrap();
@@ -2158,11 +2125,6 @@ mod tests {
                 })
                 .fold(0.0, f32::max);
             assert!(last_item_bottom + 16.0 <= menu_height);
-            let quit_height = state_height(&fixture, false, Some("quit"));
-            let quit = popup_rect(&fixture, false, "quit", quit_height).unwrap();
-            assert!(quit.top >= 0.0 && quit.bottom <= quit_height);
-            assert!(quit.bottom <= list_height - FOOTER_HEIGHT);
-            assert!(quit.top < list_height - FOOTER_HEIGHT);
         }
     }
 

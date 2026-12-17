@@ -6,7 +6,7 @@ pub mod dashboard_bridge;
 #[path = "dashboard_time.rs"]
 mod dashboard_time;
 #[path = "window_logic.rs"]
-mod window_logic;
+pub(super) mod window_logic;
 use super::accessibility;
 use crate::dashboard_persistence::Geometry;
 pub use dashboard_bridge::{Bridge, Event, UiPort};

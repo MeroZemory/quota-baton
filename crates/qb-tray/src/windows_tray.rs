@@ -1,5 +1,7 @@
 #[path = "windows_tray/dpi.rs"]
 mod dpi;
+#[path = "windows_tray/quit_confirm.rs"]
+mod quit_confirm;
 #[path = "windows_tray/reset_automation.rs"]
 mod reset_automation;
 #[path = "windows_tray/reset_confirm.rs"]
@@ -609,7 +611,6 @@ fn overlay(state: Option<&str>) -> Overlay {
                 .card(elapsed()),
         ),
         Some("settings") => Overlay::Settings,
-        Some("quit") => Overlay::Quit,
         Some("add-menu") => Overlay::Add,
         Some("takeover-providers") => Overlay::TakeoverProviders,
         Some(s) if s.starts_with("takeover-result:") => Overlay::TakeoverCard {
@@ -2801,11 +2802,20 @@ fn quit_all(hwnd: HWND) {
         worker.submit(async move {
             let result: Result<()> = async {
                 let client = super::client::AdminClient::from_home()?;
-                client.shutdown(30).await?;
+                client
+                    .shutdown(qb_tray::quit_phrase::QUIT_DRAIN_SECS)
+                    .await?;
                 Ok(())
             }
             .await;
-            let (supervise, close) = shutdown_outcome(previous, result.is_ok());
+            // No core listening counts as done: the tray-only close is gone, so
+            // a tray whose core is down must still close on a confirmed quit.
+            let core_absent = result.as_ref().err().is_some_and(|error| {
+                error
+                    .downcast_ref::<super::client::ClientError>()
+                    .is_some_and(|error| error.core_absent())
+            });
+            let (supervise, close) = shutdown_outcome(previous, result.is_ok() || core_absent);
             SUPERVISE_ENABLED.store(supervise, Ordering::Release);
             if close && let Some(worker) = WORKER.get() {
                 worker.disable_supervision();
@@ -2829,6 +2839,31 @@ fn quit_all(hwnd: HWND) {
         }
     }
 }
+/// The footer [종료] and its UIA Invoke. Quitting needs the typed phrase in
+/// a separate native window; nothing here can quit without it.
+fn request_quit(hwnd: HWND) {
+    if SHUTDOWN_PENDING.load(Ordering::Acquire)
+        || codex_login_flow()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_requested
+    {
+        return;
+    }
+    if quit_confirm::bring_to_front() {
+        return;
+    }
+    set_view(None);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    // The native modal pumps messages. Never keep a UI lock across it.
+    let answer = quit_confirm::ask(hwnd);
+    if answer == quit_confirm::Answer::Quit && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        quit_all(hwnd);
+    }
+}
+
 fn open_reset_automation(hwnd: HWND) {
     if !FIXTURE_MODE.load(Ordering::Relaxed) {
         set_view(None);
@@ -2948,10 +2983,6 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
             }
             MenuAction::TakeoverCodex => windows_takeover::select(hwnd, "codex"),
             MenuAction::TakeoverClaude => windows_takeover::select(hwnd, "claude"),
-            MenuAction::QuitTray => unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            },
-            MenuAction::QuitAll => quit_all(hwnd),
             action => {
                 if let Some(id) = id {
                     dispatch_account(hwnd, id, action, None);
@@ -3041,15 +3072,12 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
                 set_view(None);
             }
         }
-        HitTarget::Footer(action) => {
-            set_view(Some(
-                match action {
-                    FooterAction::Add => "add-menu",
-                    FooterAction::Settings => "settings",
-                    FooterAction::Quit => "quit",
-                }
-                .into(),
-            ));
+        HitTarget::Footer(FooterAction::Quit) => request_quit(hwnd),
+        HitTarget::Footer(FooterAction::Add) => {
+            set_view(Some("add-menu".into()));
+        }
+        HitTarget::Footer(FooterAction::Settings) => {
+            set_view(Some("settings".into()));
         }
         HitTarget::AddProvider(provider) => launch_login(hwnd, provider),
         HitTarget::Disclosure(provider) => {
@@ -4136,6 +4164,18 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        // While the quit confirmation is open, an icon click brings it forward
+        // instead of toggling the list or opening another window.
+        TRAY_MESSAGE
+            if matches!(
+                lparam.0 as u32,
+                WM_LBUTTONUP
+                    | WM_RBUTTONUP
+                    | windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK
+            ) && quit_confirm::bring_to_front() =>
+        {
+            LRESULT(0)
+        }
         TRAY_MESSAGE
             if lparam.0 as u32 == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK =>
         {
@@ -4180,6 +4220,9 @@ unsafe extern "system" fn window_proc(
         {
             let target = notices().lock().unwrap_or_else(|e| e.into_inner()).finish();
             let clicked = lparam.0 as u32 == NIN_BALLOONUSERCLICK;
+            if clicked && quit_confirm::bring_to_front() {
+                return LRESULT(0);
+            }
             if clicked && target == Some(notices::Target::ResetAutomation) {
                 open_reset_automation(hwnd);
             } else if clicked && target.is_some() {
@@ -4406,6 +4449,17 @@ unsafe extern "system" fn window_proc(
         {
             LRESULT(0)
         }
+        // Alt+F4 and every other user close gesture hide the list. The tray
+        // keeps running; only a bare WM_CLOSE exits (see the WM_CLOSE arm).
+        windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND
+        | windows::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN
+            if dashboard_window::window_logic::flyout_close(message, wparam.0)
+                == dashboard_window::window_logic::FlyoutClose::Hide =>
+        {
+            set_view(None);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_GETOBJECT => {
             if painted_frame(hwnd).is_some()
                 && let Some(result) = UIA.with(|p| {
@@ -4466,14 +4520,6 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         SHUTDOWN_FAILED => {
-            if view_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .owner()
-                == wparam.0
-            {
-                set_view(Some("quit".into()));
-            }
             // Fixed local copy only; no transport details, credentials, or bodies.
             let message: Vec<_> =
                 i18n::text("코어를 종료하지 못했습니다. 트레이를 유지합니다. 다시 시도하세요.")
@@ -4682,6 +4728,8 @@ unsafe extern "system" fn window_proc(
             disconnect_accessibility();
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
+        // The programmatic exit: `install-with-rollback` `Close-Tray` posts a
+        // bare WM_CLOSE, and so does a confirmed quit. Never change it to hide.
         WM_CLOSE => {
             invalidate_login_press();
             request_login_cleanup();
@@ -5736,7 +5784,6 @@ mod tests {
         for state in [
             None,
             Some("list"),
-            Some("quit"),
             Some("settings"),
             Some("login:codex"),
             Some("login:claude:failed"),

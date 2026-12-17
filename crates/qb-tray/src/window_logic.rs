@@ -1,6 +1,31 @@
 //! Pure native coordinator rules. No HWND, disk, clock reads or serialization.
 use crate::dashboard_persistence::Geometry;
 
+/// What a close message does to the flyout, the tray's owner window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlyoutClose {
+    /// A user close gesture (Alt+F4, any SC_CLOSE): hide the list only.
+    Hide,
+    /// A bare WM_CLOSE: the programmatic exit of `install-with-rollback`
+    /// `Close-Tray` and of a confirmed quit. Never turn this into a hide.
+    Exit,
+    NotClose,
+}
+
+pub fn flyout_close(message: u32, wparam: usize) -> FlyoutClose {
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_CLOSE: usize = 0xF060;
+    const VK_F4: usize = 0x73;
+    match message {
+        WM_SYSCOMMAND if wparam & 0xFFF0 == SC_CLOSE => FlyoutClose::Hide,
+        WM_SYSKEYDOWN if wparam == VK_F4 => FlyoutClose::Hide,
+        WM_CLOSE => FlyoutClose::Exit,
+        _ => FlyoutClose::NotClose,
+    }
+}
+
 /// Shared WM_MOUSEWHEEL router. Modal rejection precedes region selection.
 pub fn wheel_scroll(
     state: &mut qb_tray::state::DashboardState,

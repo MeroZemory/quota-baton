@@ -523,3 +523,22 @@ fn uia_search_values_respect_connection_modal_state_and_idempotence() {
     assert_eq!(state.events_offset, 0.);
     assert_eq!(state.search, "query");
 }
+
+#[test]
+fn flyout_close_hides_on_user_gestures_and_exits_on_a_bare_close() {
+    const SC_MINIMIZE: usize = 0xF020;
+    for (message, wparam, expected) in [
+        (0x0112, 0xF060, FlyoutClose::Hide),
+        (0x0112, 0xF060 | 0x3, FlyoutClose::Hide),
+        (0x0104, 0x73, FlyoutClose::Hide),
+        (0x0104, 0x79, FlyoutClose::NotClose),
+        (0x0112, SC_MINIMIZE, FlyoutClose::NotClose),
+        (0x0010, 0, FlyoutClose::Exit),
+    ] {
+        assert_eq!(
+            flyout_close(message, wparam),
+            expected,
+            "{message:#x} {wparam:#x}"
+        );
+    }
+}
