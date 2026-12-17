@@ -77,6 +77,9 @@ use windows::Win32::{
 };
 use windows::core::w;
 
+#[path = "support/quit_live.rs"]
+mod quit_live;
+
 static SERIAL: Mutex<()> = Mutex::new(());
 const STARTUP: Duration = Duration::from_secs(8);
 const IMMEDIATE: Duration = Duration::from_millis(1500);
@@ -217,6 +220,8 @@ struct Live {
     tray: Option<Child>,
     core: Option<Child>,
     upstream: Upstream,
+    /// Set by `start_recorded`: the tray talks to the core only through it.
+    recorder: Option<quit_live::Recorder>,
     home: PathBuf,
     account: String,
     admin: u16,
@@ -287,10 +292,20 @@ fn child(binary: &Path, home: &Path, name: &str) -> Result<Command> {
 
 impl Live {
     fn start(name: &str) -> Result<Self> {
-        Self::spawn(name, false)
+        Self::spawn_with(name, false, false)
     }
 
     fn spawn(name: &str, release: bool) -> Result<Self> {
+        Self::spawn_with(name, release, false)
+    }
+
+    /// `recorded`: the tray gets its own home whose `admin_port` is a loopback
+    /// recorder in front of the core, so a test can count admin requests.
+    fn start_recorded(name: &str) -> Result<Self> {
+        Self::spawn_with(name, false, true)
+    }
+
+    fn spawn_with(name: &str, release: bool, recorded: bool) -> Result<Self> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()?;
@@ -427,6 +442,7 @@ impl Live {
             tray: None,
             core: None,
             upstream,
+            recorder: None,
             home,
             account: id,
             admin: admin_port,
@@ -458,7 +474,22 @@ impl Live {
             );
             thread::sleep(Duration::from_millis(25));
         }
-        let mut command = child(&tray_bin, &live.home, "tray")?;
+        let tray_home = if recorded {
+            let recorder = quit_live::Recorder::start(live.admin)?;
+            let tray_home = live.home.join("tray-home");
+            fs::create_dir(&tray_home)?;
+            let config = fs::read_to_string(live.home.join("config.toml"))?.replace(
+                &format!("admin_port={}", live.admin),
+                &format!("admin_port={}", recorder.port),
+            );
+            fs::write(tray_home.join("config.toml"), config)?;
+            fs::copy(live.home.join("admin.token"), tray_home.join("admin.token"))?;
+            live.recorder = Some(recorder);
+            tray_home
+        } else {
+            live.home.clone()
+        };
+        let mut command = child(&tray_bin, &tray_home, "tray")?;
         command.arg("--no-supervise");
         if !release {
             command
