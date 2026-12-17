@@ -358,8 +358,9 @@ async fn actual_account_actions_same_body_reaches_real_client() {
         assert!(raw.windows.iter().any(|w| w.used_pct == Some(25.0)));
         assert_eq!(h.usage.state.requests().len(), 1);
         // Immediate second poll is a real core 429, not a fabricated error body.
+        // The client reports it as a typed wait with the core's retry delay.
         assert!(matches!(client.account_action_raw(&h.id, AccountAction::RefreshUsage).await,
-            Err(ClientError::Http(StatusCode::TOO_MANY_REQUESTS))));
+            Err(ClientError::UsageWait(Some(_)))));
         let body = h.body("/refresh-usage", StatusCode::TOO_MANY_REQUESTS);
         let refused: qb_proto::admin_account_error::AccountErrorReply = serde_json::from_slice(&body).unwrap();
         assert!(serde_json::to_vec(&refused).unwrap() == body);
