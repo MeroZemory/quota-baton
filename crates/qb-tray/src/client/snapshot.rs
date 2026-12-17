@@ -550,6 +550,63 @@ mod tests {
         }
     }
 
+    /// tray-reserve-display: the C7.5 reserve facts survive capture (the
+    /// `debug snapshot` export), the archive and `--render-snapshot`, so the
+    /// reserve chip and the floor ticks render from a snapshot.
+    #[tokio::test]
+    async fn d41_reserve_facts_survive_capture_archive_and_projection() {
+        let mut wire = wire_bundle();
+        let account = &mut wire["state"]["accounts"][0];
+        account["credits_in_use"] = json!(false);
+        account["allow_credits"] = json!(false);
+        account["quota_cooling"] = Value::Null;
+        account["windows"] = json!([
+            {"name":"5h","used_pct":75.0,"reset_at":"2026-10-23T16:00:00Z"},
+            {"name":"7d","used_pct":45.0,"reset_at":"2026-10-27T16:00:00Z"}
+        ]);
+        account["reserve_5h"] = json!(30);
+        account["reserve_7d"] = json!(15);
+        account["reserve_blocked"] = json!(true);
+        let (client, worker) = server(&wire);
+        let captured = capture(&client).await.unwrap();
+        worker.join().unwrap();
+        let bytes = encode(&captured).unwrap();
+        let archived: Value = serde_json::from_slice(&bytes).unwrap();
+        let account = &archived["state"]["accounts"][0];
+        assert_eq!(
+            (
+                &account["reserve_5h"],
+                &account["reserve_7d"],
+                &account["reserve_blocked"]
+            ),
+            (&json!(30), &json!(15), &json!(true)),
+            "the archive drops the reserve facts"
+        );
+        let restored = decode(&bytes).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-10-23T12:00:00Z").unwrap();
+        let projected = restored.project(now.to_utc().into()).unwrap();
+        let row = projected
+            .accounts
+            .sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .next()
+            .unwrap();
+        assert_eq!(
+            row.chip.as_ref().map(|c| c.text.as_str()),
+            Some("예약분 도달 · 새 요청 안 받음")
+        );
+        let floors: Vec<_> = row
+            .usage
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .map(|l| (l.window.raw.name.as_str(), l.reserve_floor))
+            .collect();
+        assert_eq!(floors, [("5h", Some(30)), ("7d", Some(15))]);
+    }
+
     #[test]
     fn r18_snapshot_subscription_validation_rejects_invalid_dates_and_foreign_provider() {
         let original: Value = serde_json::from_slice(&encode(&bundle()).unwrap()).unwrap();

@@ -160,7 +160,8 @@ Derive one display state per active or paused account. The first matching row wi
 | 11 | `drain=true` | 새 대화 안 받음 (off) | ready | none |
 | 12 | otherwise (ready, idle) | **no chip** | ready | none, or pacing |
 
-- **Reserve reached (D41).** When `reserve_blocked=true` and the row would be 10, 11 or 12, the chip is 예약분 도달 · 새 요청 안 받음 / Reserve reached · no new requests (warn); the group is unchanged. On a usage bar whose window has an enabled reserve (`reserve_5h` for windows up to five hours, `reserve_7d` otherwise), draw a warn-coloured tick at the reserve's remaining percentage, and colour the bar at least Low once remaining is at or below the reserve.
+- **Reserve reached (D41).** When `reserve_blocked=true` and the row would be 10, 11 or 12 (in use, draining or idle), the chip is 예약분 도달 · 새 요청 안 받음 / Reserve reached · no new requests (warn); the group is unchanged. Rows 1–9 keep their own chip: an error, credit, pause, limit or auth chip says more than the reserve. On a usage bar whose account window has an enabled reserve (`reserve_5h` for windows up to five hours, `reserve_7d` otherwise; model windows have none), draw a reserve tick at the reserve's remaining percentage: the pace marker's shape (a 2 DIP tick with a dark 1 DIP outline, 3 DIP above and below the bar) filled with warn-text instead of white, so it shows on the track and on every fill. The pace marker is drawn after it. Colour the bar at least Low once remaining is at or below the reserve.
+- **Snapshots.** `quota-baton debug snapshot` keeps `reserve_5h`, `reserve_7d` and `reserve_blocked` for each account, so `--render-snapshot` shows the chip and the ticks.
 - **Model-scoped coolings.** They never produce a chip. They appear only in the menu info block.
 - **Sort order.** Sort by group: in-use, then needs-action, then ready, then waiting, then paused.
   - **Waiting** rows are ordered by soonest `health.until`.

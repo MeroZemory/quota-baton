@@ -1236,8 +1236,15 @@ pub fn subscription_lines(a: &Account, now: DateTime<chrono::FixedOffset>) -> Ve
 fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
     let state = display_state(a);
     let (group, mut chip) = state_style(state);
-    if a.reserve_blocked && matches!(state, DisplayState::Ready | DisplayState::InUse) {
-        // D41: the row looks healthy, yet QB refuses new requests here.
+    if a.reserve_blocked
+        && matches!(
+            state,
+            DisplayState::InUse | DisplayState::Drain | DisplayState::Ready
+        )
+    {
+        // D41 (tray-v2 §6.2 rows 10-12): the row looks usable, yet QB refuses
+        // new requests here. Error, credit, pause, limit and auth chips
+        // (rows 1-9) say more and stay.
         chip = Some(Chip {
             text: crate::i18n::static_text("예약분 도달 · 새 요청 안 받음").into(),
             tone: Tone::Warn,
@@ -2914,6 +2921,57 @@ mod tests {
         }
         assert_eq!(window_label("10080m"), "7일");
         assert_eq!(window_label("300m"), "300분");
+    }
+    /// tray-reserve-display: the reserve chip covers every usable-looking row
+    /// (tray-v2 §6.2 rows 10-12, including a draining account) and never
+    /// hides an error, credit, pause or limit chip (rows 1-9).
+    #[test]
+    fn d41_reserve_chip_follows_the_chip_priority() {
+        const RESERVE: &str = "예약분 도달 · 새 요청 안 받음";
+        let chip_of = |edit: &dyn Fn(&mut Value)| {
+            let mut a = base("a");
+            a["windows"] = json!([window("5h", 75., "2026-10-22T00:00:00Z")]);
+            a["reserve_5h"] = json!(30);
+            a["reserve_blocked"] = json!(true);
+            edit(&mut a);
+            let v = view(vec![a], 0);
+            actual_row(&v, "a").chip.as_ref().map(|c| c.text.clone())
+        };
+        // Rows 10, 11 and 12: the reserve chip.
+        for (name, edit) in [
+            (
+                "in use",
+                &(|a: &mut Value| a["active_sessions"] = json!(2)) as &dyn Fn(&mut Value),
+            ),
+            ("draining", &|a: &mut Value| a["drain"] = json!(true)),
+            ("ready", &|_: &mut Value| {}),
+        ] {
+            assert_eq!(chip_of(edit).as_deref(), Some(RESERVE), "{name}");
+        }
+        // Rows 1-9 keep their own chip.
+        for (name, edit) in [
+            (
+                "relogin",
+                &(|a: &mut Value| a["health"] = json!({"kind":"needs_relogin"}))
+                    as &dyn Fn(&mut Value),
+            ),
+            (
+                "limit",
+                &|a: &mut Value| {
+                    a["health"] = json!({"kind":"cooling","reason":"quota","scope":"account"})
+                },
+            ),
+            ("credits", &|a: &mut Value| {
+                a["credits_in_use"] = json!(true)
+            }),
+            ("paused", &|a: &mut Value| a["user_state"] = json!("paused")),
+        ] {
+            let chip = chip_of(edit);
+            assert!(
+                chip.is_some() && chip.as_deref() != Some(RESERVE),
+                "{name}: {chip:?}"
+            );
+        }
     }
     /// D41/F: a reserve-blocked account shows why QB refuses it, marks the
     /// reserve floor on the protected bar and colours the bar low at the floor.

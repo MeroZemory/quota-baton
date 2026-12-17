@@ -97,6 +97,14 @@ pub struct PresentationAccount {
     pub allow_credits: bool,
     #[serde(default)]
     pub outside_used: bool,
+    /// C7.5 reserves (D41). Plain numbers and a flag, never credentials;
+    /// archives and `--render-snapshot` show the reserve chip and floor ticks.
+    #[serde(default)]
+    pub reserve_5h: u8,
+    #[serde(default)]
+    pub reserve_7d: u8,
+    #[serde(default)]
+    pub reserve_blocked: bool,
     #[serde(default)]
     pub refresh_attention: bool,
     #[serde(default, deserialize_with = "decode_source")]

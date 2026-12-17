@@ -1090,9 +1090,14 @@ impl Renderer {
                         self.fill(target, fill, color, alpha, 2.)?;
                     }
                     if let Some(floor) = line.reserve_floor {
-                        // D41: the reserve floor, in remaining percent.
-                        let (_, tick) = g::pace_marker(boxes.bar, f32::from(floor) / 100.);
-                        self.fill(target, tick, p.chip(v2::Tone::Warn).0, alpha, 0.)?;
+                        // D41: the reserve floor, in remaining percent. Same
+                        // outlined tick as the pace marker so it shows on the
+                        // track and on every fill, but amber (warn text), not
+                        // white. The pace marker is drawn after it and stays on
+                        // top where the two meet.
+                        let (edge, tick) = g::pace_marker(boxes.bar, f32::from(floor) / 100.);
+                        self.fill(target, edge, crate::v2_colors::PACE_EDGE, alpha, 0.)?;
+                        self.fill(target, tick, p.warning, alpha, 0.)?;
                     }
                     if let Some(fraction) = line.window.pace_remaining(o.now.into()) {
                         let (edge, tick) = g::pace_marker(boxes.bar, fraction);
