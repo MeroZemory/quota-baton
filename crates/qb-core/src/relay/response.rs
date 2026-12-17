@@ -56,6 +56,7 @@ pub(in crate::relay) fn body(
     }
     let mut observer = Observer::new(response_headers);
     observer.error_body = (!status.is_success()).then(Vec::new);
+    observer.note(Some(&mut completion));
     // 한 조각만 대기시키고 종료 청크가 소비될 때까지 completion을 함께 보관한다.
     let (tx, rx) = mpsc::channel(1);
     let response_headers = response_headers.clone();
@@ -140,6 +141,8 @@ pub(in crate::relay) fn body(
                 }
             };
             observer.feed(&chunk);
+            // A dropped client or dropped terminal chunk records this state.
+            observer.note(completion.as_mut());
             if let Some(body) = &mut json_body {
                 if chunk.len() <= HOLD_LIMIT.saturating_sub(body.len()) {
                     body.extend_from_slice(&chunk);
@@ -269,38 +272,118 @@ fn stream_error() -> io::Error {
     io::Error::other("Upstream response stream interrupted")
 }
 
+/// Ledger `stream_observer` categories (C12). Each names where observation of
+/// an HTTP response stopped or succeeded. Never bytes or content.
+pub(in crate::relay) mod stream_observer {
+    /// A terminal event was parsed.
+    pub const COMPLETED: &str = "completed";
+    /// Decoding works but no terminal event was seen (yet).
+    pub const NO_TERMINAL: &str = "no_terminal";
+    /// The content type is neither SSE nor untyped, or the first body line of
+    /// an untyped identity body is not an SSE field.
+    pub const NOT_SSE: &str = "not_sse";
+    /// Untyped identity body whose first line has not arrived yet.
+    pub const SNIFF_PENDING: &str = "sniff_pending";
+    /// Content type missing or `application/octet-stream` with a non-identity
+    /// encoding. The first line cannot be checked without decoding.
+    pub const UNTYPED_ENCODED: &str = "untyped_encoded";
+    /// SSE with an unsupported or multi-step content encoding.
+    pub const ENCODING_UNSUPPORTED: &str = "encoding_unsupported";
+    /// The side decoder failed and was dropped.
+    pub const DECODE_ERROR: &str = "decode_error";
+    /// A zstd frame window exceeded the observer's 8 MiB limit.
+    pub const ZSTD_WINDOW: &str = "zstd_window";
+    /// An event exceeded the 64 KiB observation limit and no smaller terminal
+    /// event was parsed.
+    pub const EVENT_OVERSIZED: &str = "event_oversized";
+}
+
+/// Untyped identity bodies are recognised as SSE only from their first line.
+const SNIFF_LIMIT: usize = 1024;
+
 struct Observer {
     sse: bool,
     decoder: Option<Decoder>,
     error_body: Option<Vec<u8>>,
+    /// Untyped identity body bytes held until the first line decides SSE.
+    sniff: Option<Vec<u8>>,
+    /// First reason observation stopped, if it did.
+    stopped: Option<&'static str>,
+}
+
+/// Single effective content coding. `identity` tokens are no-ops, so a
+/// repeated `identity` is identity. More than one real coding is unsupported.
+fn effective_encoding(headers: &HeaderMap) -> Option<String> {
+    let mut codings = Vec::new();
+    for value in headers.get_all("content-encoding") {
+        for token in value.to_str().ok()?.split(',') {
+            let token = token.trim();
+            if !token.is_empty() && !token.eq_ignore_ascii_case("identity") {
+                codings.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    match codings.len() {
+        0 => Some("identity".into()),
+        1 => codings.pop(),
+        _ => None,
+    }
+}
+
+const SSE_FIELDS: [&[u8]; 5] = [b"event:", b"data:", b":", b"id:", b"retry:"];
+
+/// True when the first non-empty line is an SSE field or comment.
+fn sse_first_line(line: &[u8]) -> bool {
+    let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
+    SSE_FIELDS.iter().any(|prefix| line.starts_with(prefix))
+}
+
+/// True while an unfinished first line could still become an SSE field.
+fn sse_first_line_possible(partial: &[u8]) -> bool {
+    let bom = b"\xEF\xBB\xBF".as_slice();
+    if bom.starts_with(partial) {
+        return true;
+    }
+    let partial = partial.strip_prefix(bom).unwrap_or(partial);
+    SSE_FIELDS
+        .iter()
+        .any(|field| field.starts_with(partial) || partial.starts_with(field))
 }
 
 impl Observer {
     fn new(headers: &HeaderMap) -> Self {
-        let sse = headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
+        let media_type = headers.get("content-type").map(|v| {
+            v.to_str().ok().map(|v| {
                 v.split(';')
                     .next()
                     .unwrap_or_default()
                     .trim()
-                    .eq_ignore_ascii_case("text/event-stream")
-            });
-        let mut encodings = headers.get_all("content-encoding").iter();
-        let encoding = match encodings.next() {
-            Some(value) => value.to_str().unwrap_or("unsupported"),
-            None => "identity",
+                    .to_ascii_lowercase()
+            })
+        });
+        let sse = matches!(&media_type, Some(Some(t)) if t == "text/event-stream");
+        let untyped = match &media_type {
+            None => true,
+            Some(Some(t)) => t.is_empty() || t == "application/octet-stream",
+            Some(None) => false,
         };
-        let decoder = if sse && encodings.next().is_none() {
-            Decoder::new(encoding.trim()).ok()
-        } else {
-            None
+        let encoding = effective_encoding(headers);
+        let (decoder, sniff, stopped) = match (sse, untyped, encoding.as_deref()) {
+            (true, _, Some(encoding)) => match Decoder::new(encoding) {
+                Ok(decoder) => (Some(decoder), None, None),
+                Err(_) => (None, None, Some(stream_observer::ENCODING_UNSUPPORTED)),
+            },
+            (true, _, None) => (None, None, Some(stream_observer::ENCODING_UNSUPPORTED)),
+            (false, true, Some("identity")) => (None, Some(Vec::new()), None),
+            (false, true, _) => (None, None, Some(stream_observer::UNTYPED_ENCODED)),
+            (false, false, _) => (None, None, Some(stream_observer::NOT_SSE)),
         };
         Self {
             sse,
             decoder,
             error_body: None,
+            sniff,
+            stopped,
         }
     }
 
@@ -312,10 +395,71 @@ impl Observer {
                 self.error_body = None;
             }
         }
+        if let Some(held) = &mut self.sniff {
+            held.extend_from_slice(bytes);
+            let start = held
+                .iter()
+                .position(|b| !matches!(b, b'\r' | b'\n'))
+                .unwrap_or(held.len());
+            let rest = &held[start..];
+            let line_end = rest.iter().position(|b| matches!(b, b'\r' | b'\n'));
+            if line_end.is_none() && held.len() < SNIFF_LIMIT && sse_first_line_possible(rest) {
+                return;
+            }
+            let is_sse = sse_first_line(&rest[..line_end.unwrap_or(rest.len())]);
+            let held = self.sniff.take().unwrap_or_default();
+            if is_sse {
+                self.sse = true;
+                let mut decoder = Decoder::Identity(EventSink::default());
+                // Identity feeding cannot fail.
+                let _ = decoder.feed(&held);
+                self.decoder = Some(decoder);
+            } else {
+                self.stopped = Some(stream_observer::NOT_SSE);
+            }
+            return;
+        }
         if let Some(decoder) = &mut self.decoder
-            && decoder.feed(bytes).is_err()
+            && let Err(error) = decoder.feed(bytes)
         {
+            // libzstd reports ZSTD_error_frameParameter_windowTooLarge this way.
+            let window = matches!(decoder, Decoder::Zstd(_))
+                && error.to_string().contains("Frame requires too much memory");
+            self.stopped.get_or_insert(if window {
+                stream_observer::ZSTD_WINDOW
+            } else {
+                stream_observer::DECODE_ERROR
+            });
             self.decoder = None;
+        }
+    }
+
+    fn category(&self) -> &'static str {
+        if let Some(stopped) = self.stopped {
+            return stopped;
+        }
+        if self.sniff.is_some() {
+            return stream_observer::SNIFF_PENDING;
+        }
+        let Some(sink) = self.decoder.as_ref().map(Decoder::sink) else {
+            return stream_observer::NO_TERMINAL;
+        };
+        if sink.terminal && !sink.oversized_terminal {
+            stream_observer::COMPLETED
+        } else if sink.oversized_seen {
+            stream_observer::EVENT_OVERSIZED
+        } else {
+            stream_observer::NO_TERMINAL
+        }
+    }
+
+    /// Record the current category on a not-yet-finished ledger row.
+    fn note(&self, completion: Option<&mut Completion>) {
+        if let Some(completion) = completion {
+            let category = self.category();
+            if completion.record.stream_observer.as_deref() != Some(category) {
+                completion.record.stream_observer = Some(category.into());
+            }
         }
     }
 
@@ -345,6 +489,10 @@ struct EventSink {
     line_len: usize,
     after_cr: bool,
     oversized: bool,
+    /// Sticky: some event exceeded HOLD_LIMIT.
+    oversized_seen: bool,
+    /// The terminal flag was first set by an oversized event.
+    oversized_terminal: bool,
     terminal: bool,
     failed: bool,
     accounting_failed: bool,
@@ -356,6 +504,7 @@ struct EventSink {
 
 impl EventSink {
     fn classify(&mut self) {
+        let terminal_before = self.terminal;
         // 큰 완료 이벤트도 접두부의 event 이름은 확인한다. JSON은 완전한 이벤트만 파싱한다.
         for line in self.event.split(|b| matches!(b, b'\r' | b'\n')) {
             if let Some(value) = line.strip_prefix(b"event:") {
@@ -434,6 +583,10 @@ impl EventSink {
             {
                 self.accounting_failed = true;
             }
+        }
+        if self.oversized {
+            self.oversized_seen = true;
+            self.oversized_terminal |= self.terminal && !terminal_before;
         }
         self.event.clear();
         self.oversized = false;
@@ -567,6 +720,8 @@ impl Decoder {
                     line_len: 0,
                     after_cr: false,
                     oversized: false,
+                    oversized_seen: false,
+                    oversized_terminal: false,
                     terminal: false,
                     failed: false,
                     accounting_failed: false,
@@ -1323,5 +1478,379 @@ mod tests {
         let row = fixture.row().unwrap();
         assert_eq!(row["outcome"], "upstream_stream_error");
         assert_eq!(row["bytes_out"], 15);
+    }
+
+    // RCA 2026-12-17: Codex HTTP 응답에서 usage가 한 번도 기록되지 않는 원인 재현.
+    // Codex 0.178.0은 POST /v1/responses에 `accept-encoding: zstd,gzip`을 보내고
+    // `response.completed`를 받자마자 스트림을 놓는다(codex-api sse/responses.rs:704-712).
+    // 상류 연결은 그 뒤에도 열려 있을 수 있으므로 모의 상류는 마지막 이벤트 뒤 pending이다.
+    fn rca_codex_events(completed_padding: usize, event_lines: bool) -> Vec<Vec<u8>> {
+        let completed = serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_rca",
+                "object": "response",
+                "status": "completed",
+                "error": null,
+                "incomplete_details": null,
+                "instructions": "x".repeat(completed_padding),
+                "output": [],
+                "usage": {
+                    "input_tokens": 1000,
+                    "input_tokens_details": {"cached_tokens": 900},
+                    "output_tokens": 5,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 1005
+                }
+            }
+        });
+        [
+            serde_json::json!({"type":"response.created","response":{"id":"resp_rca","status":"in_progress","usage":null}}),
+            serde_json::json!({"type":"response.in_progress","response":{"id":"resp_rca","status":"in_progress","usage":null}}),
+            serde_json::json!({"type":"response.output_text.delta","item_id":"msg_rca","output_index":0,"content_index":0,"delta":"ok"}),
+            completed,
+        ]
+        .into_iter()
+        .map(|event| {
+            let name = event["type"].as_str().unwrap().to_owned();
+            if event_lines {
+                format!("event: {name}\ndata: {event}\n\n").into_bytes()
+            } else {
+                format!("data: {event}\n\n").into_bytes()
+            }
+        })
+        .collect()
+    }
+
+    /// 실제 상류처럼 이벤트마다 flush하고 프레임은 끝내지 않는 압축 스트림을 만든다.
+    fn rca_streamed(events: &[Vec<u8>], encoding: &str, zstd_window_log: u32) -> Vec<Bytes> {
+        let mut chunks = Vec::new();
+        match encoding {
+            "identity" => chunks.extend(events.iter().map(|e| Bytes::from(e.clone()))),
+            "gzip" => {
+                let mut writer =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                for event in events {
+                    writer.write_all(event).unwrap();
+                    writer.flush().unwrap();
+                    chunks.push(Bytes::from(std::mem::take(writer.get_mut())));
+                }
+            }
+            "zstd" => {
+                let mut writer = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+                writer
+                    .set_parameter(zstd::stream::raw::CParameter::WindowLog(zstd_window_log))
+                    .unwrap();
+                for event in events {
+                    writer.write_all(event).unwrap();
+                    writer.flush().unwrap();
+                    chunks.push(Bytes::from(std::mem::take(writer.get_mut())));
+                }
+            }
+            "br" => {
+                let mut writer = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+                for event in events {
+                    writer.write_all(event).unwrap();
+                    writer.flush().unwrap();
+                    chunks.push(Bytes::from(std::mem::take(writer.get_mut())));
+                }
+            }
+            _ => unreachable!(),
+        }
+        chunks.retain(|chunk| !chunk.is_empty());
+        chunks
+    }
+
+    /// 클라이언트가 마지막 바이트까지 받은 직후 응답을 놓았을 때 원장 행.
+    async fn rca_row(
+        encoding: &str,
+        window: u32,
+        padding: usize,
+        event_lines: bool,
+    ) -> serde_json::Value {
+        let fixture = Fixture::new();
+        let chunks = rca_streamed(&rca_codex_events(padding, event_lines), encoding, window);
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        let upstream = futures_util::stream::iter(chunks.into_iter().map(Ok))
+            .chain(futures_util::stream::pending());
+        let mut headers = sse(encoding);
+        if encoding == "identity" {
+            headers.remove("content-encoding");
+        }
+        let mut stream = fixture
+            .body(Box::pin(upstream), &headers, "ok")
+            .into_data_stream();
+        let mut received = 0;
+        while received < total {
+            received += stream.next().await.unwrap().unwrap().len();
+        }
+        drop(stream);
+        fixture.outcome().await;
+        fixture.row().unwrap()
+    }
+
+    #[tokio::test]
+    async fn rca_codex_http_streamed_terminal_records_ok_and_usage() {
+        let mut failures = Vec::new();
+        for (encoding, window, padding, event_lines) in [
+            ("identity", 0, 0, true),
+            ("gzip", 0, 0, true),
+            ("br", 0, 0, true),
+            ("zstd", 21, 0, true),
+            ("zstd", 23, 0, true),
+        ] {
+            let row = rca_row(encoding, window, padding, event_lines).await;
+            assert_eq!(row["stream_observer"], stream_observer::COMPLETED);
+            let label = format!("{encoding}/w{window}/pad{padding}/event_lines={event_lines}");
+            let outcome = row["outcome"].as_str().unwrap_or_default().to_owned();
+            let cached = row["cache_usage"]["cached_tokens"].as_u64();
+            eprintln!("RCA {label}: outcome={outcome} cached_tokens={cached:?}");
+            if outcome != "ok" || cached != Some(900) {
+                failures.push(format!("{label}: outcome={outcome} cached={cached:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 모은 케이스 중 실패한 것을 나열한다. 기대는 outcome `ok`와 cached 900이다.
+    async fn rca_failures(cases: &[(&str, u32, usize, bool)]) -> Vec<String> {
+        let mut failures = Vec::new();
+        for &(encoding, window, padding, event_lines) in cases {
+            let row = rca_row(encoding, window, padding, event_lines).await;
+            let outcome = row["outcome"].as_str().unwrap_or_default().to_owned();
+            let cached = row["cache_usage"]["cached_tokens"].as_u64();
+            if outcome != "ok" || cached != Some(900) {
+                failures.push(format!(
+                    "{encoding}/w{window}/pad{padding}/event_lines={event_lines}: \
+                     outcome={outcome} cached={cached:?} observer={}",
+                    row["stream_observer"]
+                ));
+            }
+        }
+        failures
+    }
+
+    // 창이 8 MiB를 넘는 zstd 스트림. 관측기 창 한도를 올리거나 상류 요청의
+    // accept-encoding을 바꾸는 일은 제품 결정이라 이번 수정 범위가 아니다.
+    // 실사용 원장의 `stream_observer` 범주로 실제 원인을 확인한 뒤 결정한다.
+    #[tokio::test]
+    #[ignore = "pending live diagnosis: zstd window above 8 MiB needs a product decision (ws-age-and-usage)"]
+    async fn rca_codex_http_zstd_large_window_records_ok_and_usage() {
+        let failures = rca_failures(&[("zstd", 24, 0, true), ("zstd", 27, 0, true)]).await;
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // response.completed가 관측 한도(64 KiB)를 넘는 경우. 이번 수정 범위가 아니다.
+    #[tokio::test]
+    #[ignore = "pending live diagnosis: oversized terminal events are outside the ws-age-and-usage fix"]
+    async fn rca_codex_http_oversized_terminal_records_ok_and_usage() {
+        let failures = rca_failures(&[
+            ("identity", 0, 70 * 1024, true),
+            ("identity", 0, 70 * 1024, false),
+        ])
+        .await;
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// (label, content-type, content-encoding, body chunks, end with EOF, expected)
+    type CategoryCase = (
+        &'static str,
+        Option<&'static str>,
+        Vec<&'static str>,
+        Vec<Bytes>,
+        bool,
+        &'static str,
+    );
+
+    #[tokio::test]
+    async fn stream_observer_records_each_category() {
+        // (label, content-type, content-encoding, body chunks, end with EOF, expected)
+        let events = rca_codex_events(0, true);
+        let sse_body: Vec<Bytes> = events.iter().map(|e| Bytes::from(e.clone())).collect();
+        let gzip_body = rca_streamed(&events, "gzip", 0);
+        let zstd_wide = rca_streamed(&events, "zstd", 24);
+        let oversized = rca_streamed(&rca_codex_events(70 * 1024, false), "identity", 0);
+        let partial: Vec<Bytes> = sse_body[..3].to_vec();
+        let json = vec![Bytes::from_static(b"{\"ok\":true}")];
+        let cases: Vec<CategoryCase> = vec![
+            (
+                "completed",
+                Some("text/event-stream"),
+                vec![],
+                sse_body.clone(),
+                false,
+                stream_observer::COMPLETED,
+            ),
+            (
+                "sniffed",
+                None,
+                vec![],
+                sse_body.clone(),
+                false,
+                stream_observer::COMPLETED,
+            ),
+            (
+                "not-sse",
+                Some("application/json"),
+                vec![],
+                json.clone(),
+                true,
+                stream_observer::NOT_SSE,
+            ),
+            (
+                "untyped-not-sse",
+                Some("application/octet-stream"),
+                vec![],
+                json,
+                true,
+                stream_observer::NOT_SSE,
+            ),
+            (
+                "sniff-pending",
+                None,
+                vec![],
+                vec![Bytes::from_static(b"\n\n")],
+                true,
+                stream_observer::SNIFF_PENDING,
+            ),
+            (
+                "untyped-encoded",
+                None,
+                vec!["gzip"],
+                gzip_body.clone(),
+                true,
+                stream_observer::UNTYPED_ENCODED,
+            ),
+            (
+                "encoding-unsupported",
+                Some("text/event-stream"),
+                vec!["compress"],
+                sse_body.clone(),
+                true,
+                stream_observer::ENCODING_UNSUPPORTED,
+            ),
+            (
+                "two-codings",
+                Some("text/event-stream"),
+                vec!["gzip", "gzip"],
+                gzip_body,
+                true,
+                stream_observer::ENCODING_UNSUPPORTED,
+            ),
+            (
+                "decode-error",
+                Some("text/event-stream"),
+                vec!["gzip"],
+                sse_body.clone(),
+                true,
+                stream_observer::DECODE_ERROR,
+            ),
+            (
+                "zstd-window",
+                Some("text/event-stream"),
+                vec!["zstd"],
+                zstd_wide,
+                true,
+                stream_observer::ZSTD_WINDOW,
+            ),
+            (
+                "event-oversized",
+                Some("text/event-stream"),
+                vec![],
+                oversized,
+                true,
+                stream_observer::EVENT_OVERSIZED,
+            ),
+            (
+                "no-terminal",
+                Some("text/event-stream"),
+                vec![],
+                partial,
+                true,
+                stream_observer::NO_TERMINAL,
+            ),
+        ];
+        for (label, content_type, encodings, chunks, eof, expected) in cases {
+            let fixture = Fixture::new();
+            let total: usize = chunks.iter().map(Bytes::len).sum();
+            let sent = chunks.clone();
+            let upstream: RawStream = if eof {
+                Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok)))
+            } else {
+                Box::pin(
+                    futures_util::stream::iter(chunks.into_iter().map(Ok))
+                        .chain(futures_util::stream::pending()),
+                )
+            };
+            let mut headers = HeaderMap::new();
+            if let Some(value) = content_type {
+                headers.insert("content-type", value.parse().unwrap());
+            }
+            for value in encodings {
+                headers.append("content-encoding", value.parse().unwrap());
+            }
+            let mut stream = fixture.body(upstream, &headers, "ok").into_data_stream();
+            let mut received = Vec::new();
+            while received.len() < total {
+                received.extend_from_slice(&stream.next().await.unwrap().unwrap());
+            }
+            // 본문 불변: 관측 범주와 무관하게 받은 바이트가 그대로다.
+            assert_eq!(received, sent.concat(), "{label}: body invariance");
+            drop(stream);
+            fixture.outcome().await;
+            let row = fixture.row().unwrap();
+            assert_eq!(row["stream_observer"], expected, "{label}: {row}");
+            let text = row.to_string();
+            assert!(
+                !text.contains("resp_rca") && !text.contains("msg_rca"),
+                "{label}: no content"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rca_codex_http_header_shapes_record_ok_and_usage() {
+        // 같은 identity SSE 본문, 응답 헤더 모양만 바꾼다.
+        let mut failures = Vec::new();
+        for (label, content_type, encodings) in [
+            ("sse", Some("text/event-stream; charset=utf-8"), vec![]),
+            ("no-content-type", None, vec![]),
+            ("octet-stream", Some("application/octet-stream"), vec![]),
+            (
+                "stacked-identity",
+                Some("text/event-stream"),
+                vec!["identity", "identity"],
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let chunks = rca_streamed(&rca_codex_events(0, true), "identity", 0);
+            let total: usize = chunks.iter().map(Bytes::len).sum();
+            let upstream = futures_util::stream::iter(chunks.into_iter().map(Ok))
+                .chain(futures_util::stream::pending());
+            let mut headers = HeaderMap::new();
+            if let Some(value) = content_type {
+                headers.insert("content-type", value.parse().unwrap());
+            }
+            for value in encodings {
+                headers.append("content-encoding", value.parse().unwrap());
+            }
+            let mut stream = fixture
+                .body(Box::pin(upstream), &headers, "ok")
+                .into_data_stream();
+            let mut received = 0;
+            while received < total {
+                received += stream.next().await.unwrap().unwrap().len();
+            }
+            drop(stream);
+            fixture.outcome().await;
+            let row = fixture.row().unwrap();
+            let outcome = row["outcome"].as_str().unwrap_or_default().to_owned();
+            let cached = row["cache_usage"]["cached_tokens"].as_u64();
+            eprintln!("RCA header {label}: outcome={outcome} cached_tokens={cached:?}");
+            if outcome != "ok" || cached != Some(900) {
+                failures.push(format!("{label}: outcome={outcome} cached={cached:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

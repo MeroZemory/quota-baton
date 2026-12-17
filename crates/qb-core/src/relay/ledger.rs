@@ -135,6 +135,7 @@ impl Completion {
                 attempt_details: Vec::new(),
                 cache_usage: None,
                 after_move: false,
+                stream_observer: None,
             },
         }
     }

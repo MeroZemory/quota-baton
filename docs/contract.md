@@ -868,8 +868,11 @@ The tray writes `state/ui.json` atomically with schema and geometry only: positi
  "account":"cx-1a2b3c","session":"<sha256/12>","model":null,
  "originator":"codex_cli_rs","ua":"codex_cli_rs/0.162.1",
  "status":200,"upstream_status":200,"ttfb_ms":412,"dur_ms":38120,
- "bytes_in":812345,"bytes_out":91234,"attempts":1,"outcome":"ok","upstream_error_code":null}
+ "bytes_in":812345,"bytes_out":91234,"attempts":1,"outcome":"ok","upstream_error_code":null,
+ "stream_observer":"completed"}
 ```
+
+`stream_observer` (added 2026-12-17) appears on HTTP rows whose response body passed through the relay's response observer. It names only where observation of usage and the terminal event stopped or succeeded, never bytes, header values or content. Values: `completed` (a terminal event was parsed), `no_terminal` (decoding worked but no terminal event arrived before the row closed), `not_sse` (the content type is not SSE, or an untyped body's first line is not an SSE field), `sniff_pending` (an untyped identity body's first line had not arrived), `untyped_encoded` (content type missing or `application/octet-stream` with a non-identity encoding), `encoding_unsupported` (SSE with an unsupported or multi-step encoding), `decode_error`, `zstd_window` (a zstd frame window above the observer's 8 MiB limit), `event_oversized` (an event exceeded the 64 KiB observation limit and no smaller terminal event was parsed). The value at the moment the row closes is recorded, so a `client_drop` row shows where observation stood when the client left. The observer treats a body with a missing or `application/octet-stream` content type and identity encoding as SSE when its first non-empty line is an SSE field (`event:`, `data:`, `:`, `id:`, `retry:`), and ignores `identity` content-coding tokens, so a repeated `identity` is identity. Observation never changes the relayed bytes (C4). Readers must tolerate the field being absent (older rows, WebSocket rows) and unknown future values.
 
 ### Plan observations and provider date facts
 

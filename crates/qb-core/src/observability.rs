@@ -111,6 +111,10 @@ pub struct RequestRecord {
     pub cache_usage: Option<CacheUsage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_move: bool,
+    /// HTTP response observer state: where usage/terminal observation stopped
+    /// or succeeded. A fixed category only (C12), never bytes or content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_observer: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -3280,6 +3284,7 @@ mod tests {
             attempt_details: Vec::new(),
             cache_usage: None,
             after_move: false,
+            stream_observer: None,
         }
     }
 
