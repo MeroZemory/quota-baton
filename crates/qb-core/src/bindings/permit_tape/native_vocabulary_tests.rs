@@ -677,7 +677,9 @@ fn native_fixed_and_duration_window_origins_are_accepted() {
     let header_ast = tokens(&syn::parse_file(HEADERS).unwrap());
     let poll_ast = tokens(&poll);
     assert!(health_ast.contains("w [\"name\"] . as_str () . map (| name | QuotaCooling"));
-    assert!(header_ast.contains("v . parse :: < u32 > () . ok ()"));
+    // Contract C9 (2026-11-06, 2fd211e): an explicit zero or invalid window
+    // duration is a placeholder and is skipped, so only positive minutes pass.
+    assert!(header_ast.contains("raw . parse :: < u32 > () . ok () . filter (| n | * n > 0)"));
     assert!(poll_ast.contains("duration . as_u64 ()"));
     assert!(poll_ast.contains("Some (n) if n > 0 && n % 60 == 0 =>"));
     assert!(poll_ast.contains("Some (n) if n > 0 =>"));

@@ -789,7 +789,9 @@ fn native_codex_boolean_header_status_survives_wire_without_becoming_rejection()
             ("x-codex-primary-window-minutes", "300".to_owned()),
             ("x-codex-primary-used-percent", "25".to_owned()),
             ("x-codex-primary-reset-after-seconds", "3600".to_owned()),
-            ("x-codex-secondary-window-minutes", "0".to_owned()),
+            // A positive non-standard duration keeps the `<n>m` path. An
+            // explicit zero is a skipped placeholder since 2fd211e (C9).
+            ("x-codex-secondary-window-minutes", "60".to_owned()),
             ("x-codex-secondary-used-percent", "0".to_owned()),
             ("x-codex-limit-reached", reached.to_string()),
         ] {
@@ -800,7 +802,7 @@ fn native_codex_boolean_header_status_survives_wire_without_becoming_rejection()
             .unwrap();
         assert_eq!(native["signals"]["limit_reached"], reached);
         assert_eq!(native["windows"][0]["status"], reached.to_string());
-        assert_eq!(native["windows"][1]["name"], "0m");
+        assert_eq!(native["windows"][1]["name"], "60m");
         let projected = quota(&native).expect("native boolean status is a valid raw fact");
         let restored_windows = projected.value()["windows"].clone();
         let native_windows = native["windows"].as_array().unwrap();

@@ -164,7 +164,13 @@ impl Window {
     fn parse(text: &str) -> Result<Self, WireRefusal> {
         let named = matches!(
             text,
-            "primary" | "secondary" | "five_hour" | "seven_day" | "seven_day_opus" | "observed"
+            "primary"
+                | "secondary"
+                | "five_hour"
+                | "seven_day"
+                | "seven_day_opus"
+                | "seven_day_sonnet"
+                | "observed"
         );
         let (duration, suffix) = text
             .split_once('_')
