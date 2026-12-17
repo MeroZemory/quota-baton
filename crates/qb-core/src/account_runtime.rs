@@ -3914,12 +3914,7 @@ impl AccountRuntime {
                 *r.headers_mut() = cache.headers;
                 r
             } else {
-                let error = if provider == Provider::Codex {
-                    json!({"error":{"type":"usage_limit_reached","message":message,"resets_at":until.timestamp(),"resets_in_seconds":seconds}})
-                } else {
-                    json!({"type":"error","error":{"type":"rate_limit_error","message":message}})
-                };
-                (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+                synthesized_limit(provider, &message, until, seconds)
             };
             result.headers_mut().insert(
                 "retry-after",
@@ -3949,6 +3944,21 @@ impl AccountRuntime {
 /// the 5–60 s band of D41/B', past the next scheduled usage poll attempt.
 const RESERVE_POLL_RETRY_SECS: i64 = 30;
 
+/// The synthesized C6.2 limit shape (row 14 without a cached genuine body).
+fn synthesized_limit(
+    provider: Provider,
+    message: &str,
+    until: DateTime<Utc>,
+    seconds: i64,
+) -> Response {
+    let error = if provider == Provider::Codex {
+        json!({"error":{"type":"usage_limit_reached","message":message,"resets_at":until.timestamp(),"resets_in_seconds":seconds}})
+    } else {
+        json!({"type":"error","error":{"type":"rate_limit_error","message":message}})
+    };
+    (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+}
+
 /// The synthesized C6.2 limit shape; a reserve block never replays a body.
 fn reserve_limit_response(
     provider: Provider,
@@ -3957,12 +3967,7 @@ fn reserve_limit_response(
     until: DateTime<Utc>,
 ) -> Response {
     let seconds = (until - Utc::now()).num_seconds().max(1);
-    let error = if provider == Provider::Codex {
-        json!({"error":{"type":"usage_limit_reached","message":message,"resets_at":until.timestamp(),"resets_in_seconds":seconds}})
-    } else {
-        json!({"type":"error","error":{"type":"rate_limit_error","message":message}})
-    };
-    let mut result = (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+    let mut result = synthesized_limit(provider, message, until, seconds);
     result.headers_mut().insert(
         "retry-after",
         HeaderValue::from_str(&seconds.to_string()).unwrap(),
