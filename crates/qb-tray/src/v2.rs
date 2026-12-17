@@ -109,6 +109,11 @@ pub struct Account {
     #[serde(default)]
     pub outside_used: bool,
     pub drain: bool,
+    /// C7.5 reserves (D41): percent of each window kept back, and whether
+    /// the core refuses new requests on this account because of them.
+    pub reserve_5h: u8,
+    pub reserve_7d: u8,
+    pub reserve_blocked: bool,
     pub probe_pending: bool,
     pub refresh_attention: bool,
     pub token_expires_at: Option<String>,
@@ -413,6 +418,8 @@ pub struct Usage {
 pub struct UsageLine {
     pub window: WindowMetric,
     pub bar_tone: BarTone,
+    /// Remaining percent kept back by an enabled reserve on this window.
+    pub reserve_floor: Option<u8>,
 }
 #[derive(Debug, Clone)]
 pub struct CreditsLine {
@@ -1108,17 +1115,31 @@ fn window_minutes(name: &str) -> Option<u64> {
             .filter(|n| *n > 0),
     }
 }
-fn bar_tone(a: &Account, remaining: Option<u8>) -> BarTone {
+fn bar_tone(a: &Account, remaining: Option<u8>, reserve: Option<u8>) -> BarTone {
     if a.user_state == "paused" {
         BarTone::Paused
     } else {
         match remaining {
             Some(0) => BarTone::Limit,
+            // D41: at or below its reserve the window is low for QB.
+            Some(left) if reserve.is_some_and(|floor| left <= floor) && left >= 10 => BarTone::Low,
             Some(30..=100) | None => BarTone::Ok,
             Some(10..=29) => BarTone::Low,
             Some(_) => BarTone::Critical,
         }
     }
+}
+
+/// The enabled C7.5 reserve that protects this account window, if any.
+fn reserve_floor(a: &Account, window: &WindowMetric) -> Option<u8> {
+    if !window.account_scoped {
+        return None;
+    }
+    let floor = match window_minutes(&window.raw.name)? {
+        0..=300 => a.reserve_5h,
+        _ => a.reserve_7d,
+    };
+    (floor > 0).then_some(floor)
 }
 fn binding(a: &Account, windows: &[WindowMetric], now: DateTime<Utc>) -> Option<WindowMetric> {
     // C5 metadata is authoritative even when the corresponding snapshot meter is absent.
@@ -1214,7 +1235,14 @@ pub fn subscription_lines(a: &Account, now: DateTime<chrono::FixedOffset>) -> Ve
 
 fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
     let state = display_state(a);
-    let (group, chip) = state_style(state);
+    let (group, mut chip) = state_style(state);
+    if a.reserve_blocked && matches!(state, DisplayState::Ready | DisplayState::InUse) {
+        // D41: the row looks healthy, yet QB refuses new requests here.
+        chip = Some(Chip {
+            text: crate::i18n::static_text("예약분 도달 · 새 요청 안 받음").into(),
+            tone: Tone::Warn,
+        });
+    }
     let mut windows: Vec<_> = a.windows.iter().map(|w| metric(w, a, now)).collect();
     windows.sort_by_key(|w| {
         (
@@ -1235,9 +1263,13 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
                     && w.used.is_some()
             })
             .cloned()
-            .map(|window| UsageLine {
-                bar_tone: bar_tone(a, window.remaining),
-                window,
+            .map(|window| {
+                let reserve_floor = reserve_floor(a, &window);
+                UsageLine {
+                    bar_tone: bar_tone(a, window.remaining, reserve_floor),
+                    reserve_floor,
+                    window,
+                }
             })
             .collect();
         let tooltip = usage_tooltip(chosen.as_ref(), &windows, a.observed_at.as_deref(), now);
@@ -2882,6 +2914,44 @@ mod tests {
         }
         assert_eq!(window_label("10080m"), "7일");
         assert_eq!(window_label("300m"), "300분");
+    }
+    /// D41/F: a reserve-blocked account shows why QB refuses it, marks the
+    /// reserve floor on the protected bar and colours the bar low at the floor.
+    #[test]
+    fn d41_reserve_blocked_row_shows_chip_floor_and_low_bar() {
+        let mut a = base("a");
+        a["windows"] = json!([
+            window("5h", 72., "2026-10-22T00:00:00Z"),
+            window("7d", 40., "2026-10-25T00:00:00Z")
+        ]);
+        a["reserve_5h"] = json!(30);
+        a["reserve_blocked"] = json!(true);
+        let v = view(vec![a.clone()], 0);
+        let row = &codex(&v).rows[0];
+        let chip = row.chip.as_ref().expect("reserve chip");
+        assert_eq!(chip.text, "예약분 도달 · 새 요청 안 받음");
+        assert_eq!(chip.tone, Tone::Warn);
+        let lines = &row.usage.as_ref().unwrap().lines;
+        let five = lines.iter().find(|l| l.window.raw.name == "5h").unwrap();
+        let week = lines.iter().find(|l| l.window.raw.name == "7d").unwrap();
+        assert_eq!(
+            (five.reserve_floor, five.bar_tone),
+            (Some(30), BarTone::Low)
+        );
+        assert_eq!((week.reserve_floor, week.bar_tone), (None, BarTone::Ok));
+        // Without the block or the reserve the row is unchanged.
+        a["reserve_blocked"] = json!(false);
+        a["reserve_5h"] = json!(0);
+        a["windows"] = json!([window("5h", 69., "2026-10-22T00:00:00Z")]);
+        let v = view(vec![a], 1);
+        let row = &codex(&v).rows[0];
+        assert!(
+            row.chip
+                .as_ref()
+                .is_none_or(|c| c.text != "예약분 도달 · 새 요청 안 받음")
+        );
+        let line = &row.usage.as_ref().unwrap().lines[0];
+        assert_eq!((line.reserve_floor, line.bar_tone), (None, BarTone::Ok));
     }
     #[test]
     fn row_priority_and_color_semantics() {

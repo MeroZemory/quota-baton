@@ -235,6 +235,8 @@ pub enum MoveReason {
     ColdRebalance,
     ResetHoldTimeout,
     Overload,
+    /// D41: the source's C7.5 reserve blocked the group.
+    ReserveBlocked,
 }
 impl MoveReason {
     fn is_initial_placement(self) -> bool {

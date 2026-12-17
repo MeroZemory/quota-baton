@@ -741,6 +741,18 @@ impl BindingTable {
                     now,
                 )
             });
+            let reserve = source_account
+                .as_ref()
+                .and_then(|account| {
+                    crate::accounts::health::ReserveBlockedEvidence::observe(
+                        account,
+                        source.and_then(|c| c.quota.as_ref()),
+                        model,
+                        Self::legacy_accepted_in(d, Some(key), &account.id),
+                        now,
+                    )
+                })
+                .filter(|proof| proof.applies_to_context(from, model, now));
             let result = legacy.prepare_observed(
                 &self.config.move_guard,
                 key,
@@ -749,6 +761,7 @@ impl BindingTable {
                 legacy_semantic_evidence(source_account.as_ref()),
                 legacy_semantic_evidence(target_account.as_ref()),
                 unusable.as_ref(),
+                reserve.as_ref().map(|proof| proof.block()),
                 sole_target.is_some_and(|proof| proof.applies_to(from, to, model, now)),
                 observations,
                 now,
@@ -3646,6 +3659,18 @@ fn metrics(c: &Candidate, d: &Data, cfg: &RoutingConfig, now: DateTime<Utc>) -> 
             }
         } else {
             cfg.gate_5h_pct
+        };
+        // D41/C: an enabled reserve shifts the gate, so placement keeps 10 pp
+        // of room above the reserve; projection and charges stay unchanged.
+        let reserve = if weekly {
+            c.account.reserve_7d
+        } else {
+            c.account.reserve_5h
+        };
+        let gate = if reserve > 0 {
+            gate.min(90.0 - f64::from(reserve))
+        } else {
+            gate
         };
         if usage >= gate {
             m.gate = false;

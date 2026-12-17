@@ -143,6 +143,34 @@ pub struct ActivityData<Time, Session, Window, Reason, Attention, Outcome, Actio
         deserialize_with = "present"
     )]
     pub groups_hit: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub reserve: Option<ReserveFacts>,
+}
+
+/// D41: the C7.5 reserve facts of a `reserve_blocked` or `reserve_cleared`
+/// event. `cause` is `crossed`, `stale`, `missing` or `expired`; percentages
+/// are of the window, and overshoot is how far remaining fell below the reserve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "contract-tests"), serde(deny_unknown_fields))]
+pub struct ReserveFacts {
+    pub cause: String,
+    pub reserve_pct: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub remaining_pct: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub overshoot_pct: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -239,6 +267,7 @@ mod tests {
             "active",
             "threshold",
             "groups_hit",
+            "reserve",
         ] {
             let mut null = original.clone();
             null["events"][0]["data"][key] = Value::Null;

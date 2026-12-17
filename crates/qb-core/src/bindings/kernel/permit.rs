@@ -118,7 +118,7 @@ pub fn decide_move(inputs: &super::DecisionInputs) -> PermitDecision {
         return denied(Refusal::GlobalTrip, until);
     }
     let source_account = super::effective_account(inputs, from);
-    let source_unusable = source_account.as_ref().is_some_and(|account| {
+    let health_unusable = source_account.as_ref().is_some_and(|account| {
         crate::accounts::health::UnusableEvidence::observe(
             account,
             inputs.model.as_deref(),
@@ -127,7 +127,26 @@ pub fn decide_move(inputs: &super::DecisionInputs) -> PermitDecision {
         )
         .is_some_and(|proof| proof.applies_to(from, inputs.now))
     });
+    // D41: a source blocked only by its C7.5 reserve is unusable for the group.
+    let reserve = (!health_unusable)
+        .then(|| source_account.as_ref())
+        .flatten()
+        .and_then(|account| {
+            crate::accounts::health::ReserveBlockedEvidence::observe(
+                account,
+                inputs.accounts.get(from).and_then(|c| c.quota.as_ref()),
+                inputs.model.as_deref(),
+                super::accepted_in(inputs, &account.id),
+                inputs.now,
+            )
+        })
+        .filter(|proof| proof.applies_to_context(from, inputs.model.as_deref(), inputs.now))
+        .map(|proof| proof.block().clone());
+    let source_unusable = health_unusable || reserve.is_some();
     let departure_evidence = super::semantic_evidence(inputs, Some(from));
+    let departure_evidence = reserve.as_ref().map_or(departure_evidence, |block| {
+        block.departure_evidence(departure_evidence)
+    });
     let destination_evidence = super::semantic_evidence(inputs, Some(to));
     let shared_incident =
         (source_unusable && departure_evidence != 0 && permit.source_observation_age_ns.is_some())
@@ -158,14 +177,23 @@ pub fn decide_move(inputs: &super::DecisionInputs) -> PermitDecision {
             return denied(Refusal::Capacity, history[0].at + Duration::hours(1));
         }
         let after = |age: Option<u64>, committed: u64| age.is_some_and(|age| age < committed);
-        let fresh_unusable = source_unusable
+        let fresh_unusable = (health_unusable
             && history.last().is_some_and(|last| {
                 last.to == from
                     && after(permit.source_observation_age_ns, last.committed_age_ns)
                     && departure_evidence != 0
                     && last.destination_evidence != 0
                     && last.destination_evidence != departure_evidence
-            });
+            }))
+            // A group is placed only on a reserve-eligible destination, so a
+            // crossing on the account it moved to is changed evidence. Stale
+            // or missing evidence keeps the ordinary guard (D41/A').
+            || (reserve.as_ref().is_some_and(|block| block.crossed())
+                && history.last().is_some_and(|last| {
+                    last.to == from
+                        && last.destination_evidence != 0
+                        && last.destination_evidence != departure_evidence
+                }));
         if let Some(left) = history
             .iter()
             .rev()

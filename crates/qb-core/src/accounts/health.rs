@@ -659,6 +659,250 @@ impl UnusableEvidence {
     }
 }
 
+/// C7.5 move evidence (D41): the source is otherwise usable, but its reserve
+/// blocks dispatch, either below the reserve or without fresh evidence. Like
+/// `UnusableEvidence` it is valid only for the account and instant it observed.
+#[derive(Clone, Debug)]
+pub(crate) struct ReserveBlockedEvidence {
+    account: String,
+    model: Option<String>,
+    at: DateTime<Utc>,
+    block: ReserveBlock,
+}
+
+impl ReserveBlockedEvidence {
+    pub(crate) fn observe(
+        account: &Account,
+        snapshot: Option<&serde_json::Value>,
+        model: Option<&str>,
+        accepted: bool,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        if UnusableEvidence::observe(account, model, accepted, now).is_some() {
+            return None;
+        }
+        let block = account.reserve_block(snapshot, now)?;
+        Some(Self {
+            account: account.id.clone(),
+            model: model.map(str::to_owned),
+            at: now,
+            block,
+        })
+    }
+
+    pub(crate) fn applies_to_context(
+        &self,
+        account: &str,
+        model: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.account == account && self.at == now && self.model.as_deref() == model
+    }
+
+    pub(crate) fn block(&self) -> &ReserveBlock {
+        &self.block
+    }
+}
+
+/// Why C7.5 blocks one protected window (D41).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReserveCause {
+    /// A fresh reading of the current window is at or below the reserve.
+    Crossed,
+    /// The window was observed, but not within the freshness bound.
+    Stale,
+    /// No usable reading of the window exists.
+    Missing,
+    /// The reset time has passed, yet a reading taken after it still shows the
+    /// reserve crossed (reporting lag): blocked until the next observation.
+    Expired,
+}
+
+impl ReserveCause {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Crossed => "crossed",
+            Self::Stale => "stale",
+            Self::Missing => "missing",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReserveBlock {
+    pub(crate) weekly: bool,
+    pub(crate) cause: ReserveCause,
+    /// Reported remaining percentage, when a reading exists.
+    pub(crate) remaining: Option<f64>,
+    pub(crate) reserve: u8,
+    pub(crate) reset_at: Option<DateTime<Utc>>,
+    /// The account has a quota snapshot at all.
+    pub(crate) observed: bool,
+}
+
+impl ReserveBlock {
+    pub(crate) fn window(&self) -> &'static str {
+        if self.weekly { "7d" } else { "5h" }
+    }
+
+    /// Move-evidence identity (D41/A'): account-independent part of
+    /// (account, window, reset_at, crossed|evidence-missing). The remaining
+    /// percentage is excluded so one incident is shared by every leaving group.
+    pub(crate) fn identity(&self) -> (bool, Option<DateTime<Utc>>, bool) {
+        (
+            self.weekly,
+            self.reset_at,
+            matches!(self.cause, ReserveCause::Crossed | ReserveCause::Expired),
+        )
+    }
+
+    /// A crossing is changed source evidence that can override the ping-pong
+    /// guard once; stale or missing evidence is an absence, never fresh.
+    pub(crate) fn crossed(&self) -> bool {
+        matches!(self.cause, ReserveCause::Crossed | ReserveCause::Expired)
+    }
+
+    /// D41/A': whether this block alone may move a bound group. `strict`
+    /// groups never move, a block within `hold_secs` of its window reset is a
+    /// hold, and missing evidence moves only once a quota reading exists (the
+    /// first poll answers before any move).
+    pub(crate) fn movable(&self, strict: bool, hold_secs: u64, now: DateTime<Utc>) -> bool {
+        if strict {
+            return false;
+        }
+        match self.cause {
+            ReserveCause::Crossed | ReserveCause::Expired => self
+                .reset_at
+                .is_none_or(|reset| (reset - now).num_seconds().unsigned_abs() > hold_secs),
+            ReserveCause::Stale => true,
+            ReserveCause::Missing => self.observed,
+        }
+    }
+
+    /// Departure evidence for the move guard: the source's semantic evidence
+    /// plus this block's identity, so one incident is shared (D41/A').
+    pub(crate) fn departure_evidence(&self, base: u64) -> u64 {
+        use sha2::{Digest, Sha256};
+        if base == 0 {
+            return 0;
+        }
+        let value =
+            serde_json::to_vec(&(base, self.identity())).expect("reserve identity serializes");
+        u64::from_be_bytes(Sha256::digest(value)[..8].try_into().unwrap()).max(1)
+    }
+
+    /// How far the window went past the reserve, in percentage points.
+    pub(crate) fn overshoot(&self) -> Option<f64> {
+        self.remaining
+            .map(|remaining| (f64::from(self.reserve) - remaining).max(0.0))
+    }
+
+    pub(crate) fn detail(&self) -> String {
+        let name = self.window();
+        match (self.cause, self.remaining) {
+            (ReserveCause::Crossed | ReserveCause::Expired, Some(remaining)) => format!(
+                "{name} remaining {remaining:.0}% <= reserve {}%",
+                self.reserve
+            ),
+            (cause, _) => format!("{name} {} evidence", cause.as_str()),
+        }
+    }
+}
+
+struct ReserveSlot {
+    block: Option<ReserveBlock>,
+    refresh: bool,
+}
+
+/// One protected window under C7.5 and D41/E'. `max_age` bounds a reading
+/// of the current window; a reading taken before a reset that has passed is
+/// a finished window and counts as reset at any age.
+fn reserve_slot(
+    provider: super::Provider,
+    snapshot: Option<&serde_json::Value>,
+    weekly: bool,
+    floor: u8,
+    now: DateTime<Utc>,
+    max_age: i64,
+) -> ReserveSlot {
+    let date = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+    };
+    let fresh = |observed: Option<DateTime<Utc>>| {
+        observed
+            .is_some_and(|observed| observed <= now && now - observed <= Duration::seconds(max_age))
+    };
+    let blocked = |cause, remaining, reset_at| ReserveSlot {
+        block: Some(ReserveBlock {
+            weekly,
+            cause,
+            remaining,
+            reserve: floor,
+            reset_at,
+            observed: snapshot.is_some(),
+        }),
+        refresh: true,
+    };
+    let Some(windows) = snapshot.and_then(|s| s["windows"].as_array()) else {
+        return blocked(ReserveCause::Missing, None, None);
+    };
+    let mut found = false;
+    let mut refresh = false;
+    for window in windows
+        .iter()
+        .filter(|w| crate::bindings::account_window(provider, w) == Some(weekly))
+    {
+        found = true;
+        let used = window["used_pct"]
+            .as_f64()
+            .filter(|used| used.is_finite() && (0.0..=100.0).contains(used));
+        let observed = date(&window["observed_at"]).filter(|observed| *observed <= now);
+        let reset = date(&window["reset_at"]);
+        let remaining = used.map(|used| 100.0 - used);
+        let (Some(used), Some(observed)) = (used, observed) else {
+            return blocked(ReserveCause::Missing, remaining, reset);
+        };
+        match reset {
+            // The reading belongs to a window that has since reset.
+            Some(reset) if reset <= now && observed < reset => {
+                refresh = true;
+                continue;
+            }
+            // An unstarted window reports no reset.
+            None if used == 0.0 => {}
+            None => return blocked(ReserveCause::Missing, remaining, None),
+            Some(_) => {}
+        }
+        if !fresh(Some(observed)) {
+            return blocked(ReserveCause::Stale, remaining, reset);
+        }
+        if 100.0 - used <= f64::from(floor) {
+            let cause = if reset.is_some_and(|reset| reset <= now) {
+                ReserveCause::Expired
+            } else {
+                ReserveCause::Crossed
+            };
+            return blocked(cause, remaining, reset);
+        }
+    }
+    if !found {
+        // A fresh observation without this window shows it unstarted.
+        let observed = snapshot.and_then(|s| date(&s["observed_at"]));
+        if !fresh(observed) {
+            return blocked(ReserveCause::Missing, None, None);
+        }
+    }
+    ReserveSlot {
+        block: None,
+        refresh,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum HealthSignal {
     TerminalRefresh {
@@ -713,67 +957,64 @@ pub fn eligible(account: &Account, model: Option<&str>, tried: &[String]) -> boo
 
 impl Account {
     /// Reserve settings gate dispatch only, independently of health and polling.
-    /// Expired quota never implies a refill: a fresh observation must prove it.
+    /// A refill needs evidence; D41/E' lists the idle shapes that count as one.
     pub(crate) fn reserve_eligible_at(
         &self,
         snapshot: Option<&serde_json::Value>,
         now: DateTime<Utc>,
     ) -> bool {
-        self.reserve_windows_match(snapshot, now, 900, |used, floor| {
-            100.0 - used > f64::from(floor)
-        })
+        self.reserve_block(snapshot, now).is_none()
     }
 
     /// Check each protected window independently: a fresh 5h header can coexist
-    /// with an old weekly observation. A low but fresh balance needs no extra poll.
+    /// with an old weekly observation. A low but fresh balance needs no extra
+    /// poll; a passed reset is enough to dispatch but still needs a new reading.
     pub(crate) fn reserve_refresh_due(
         &self,
         snapshot: Option<&serde_json::Value>,
         now: DateTime<Utc>,
     ) -> bool {
-        !self.reserve_windows_match(snapshot, now, 600, |_, _| true)
+        self.reserve_slots().any(|(weekly, floor)| {
+            let state = reserve_slot(self.provider, snapshot, weekly, floor, now, 600);
+            match state.block {
+                Some(block) => block.cause != ReserveCause::Crossed,
+                None => state.refresh,
+            }
+        })
     }
 
-    fn reserve_windows_match(
+    /// The first protected window that blocks dispatch now (5h before 7d), or
+    /// None when C7.5 does not block this account.
+    pub(crate) fn reserve_block(
         &self,
         snapshot: Option<&serde_json::Value>,
         now: DateTime<Utc>,
-        max_age: i64,
-        accept: impl Fn(f64, u8) -> bool,
-    ) -> bool {
+    ) -> Option<ReserveBlock> {
+        self.reserve_slots().find_map(|(weekly, floor)| {
+            reserve_slot(self.provider, snapshot, weekly, floor, now, 900).block
+        })
+    }
+
+    /// C7 reset hold for a crossed reserve (D41/A'): the window resets within
+    /// `hold_secs`, so the bound group waits for it instead of moving.
+    pub(crate) fn reserve_hold_until(
+        &self,
+        snapshot: Option<&serde_json::Value>,
+        now: DateTime<Utc>,
+        hold_secs: u64,
+    ) -> Option<DateTime<Utc>> {
+        let block = self.reserve_block(snapshot, now)?;
+        let reset = block.reset_at?;
+        (block.cause == ReserveCause::Crossed
+            && reset > now
+            && (reset - now).num_seconds().unsigned_abs() <= hold_secs)
+            .then_some(reset)
+    }
+
+    fn reserve_slots(&self) -> impl Iterator<Item = (bool, u8)> {
         [(false, self.reserve_5h), (true, self.reserve_7d)]
             .into_iter()
-            .all(|(weekly, floor)| {
-                if floor == 0 {
-                    return true;
-                }
-                let Some(windows) = snapshot.and_then(|s| s["windows"].as_array()) else {
-                    return false;
-                };
-                let mut found = false;
-                for window in windows
-                    .iter()
-                    .filter(|w| crate::bindings::account_window(self.provider, w) == Some(weekly))
-                {
-                    found = true;
-                    let date = |key: &str| {
-                        window[key]
-                            .as_str()
-                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                            .map(|d| d.with_timezone(&Utc))
-                    };
-                    if !window["used_pct"].as_f64().is_some_and(|used| {
-                        used.is_finite() && (0.0..=100.0).contains(&used) && accept(used, floor)
-                    }) || date("reset_at").is_none_or(|reset| reset <= now)
-                        || !date("observed_at").is_some_and(|observed| {
-                            observed <= now && now - observed <= Duration::seconds(max_age)
-                        })
-                    {
-                        return false;
-                    }
-                }
-                found
-            })
+            .filter(|(_, floor)| *floor > 0)
     }
 
     pub fn eligible(&self, model: Option<&str>) -> bool {
@@ -1734,7 +1975,6 @@ pub(crate) mod tests {
             ("used_pct", json!(null)),
             ("used_pct", json!(-1)),
             ("used_pct", json!(101)),
-            ("reset_at", json!(now)),
             ("observed_at", json!(now - Duration::seconds(901))),
             ("observed_at", json!(now + Duration::seconds(1))),
             ("reset_at", json!(null)),
@@ -1776,6 +2016,131 @@ pub(crate) mod tests {
             snapshot["windows"][1]["name"] = json!("7d_oi");
             assert!(!account.reserve_eligible_at(Some(&snapshot), now));
         }
+    }
+
+    /// Brief test 6 and D41/E': idle windows are not a deadlock. For 5h and 7d
+    /// reserves under Claude and both Codex window spellings: a reading taken
+    /// before a passed reset counts as reset at any age; used 0 with no reset,
+    /// and a window absent from a fresh observation, count as unstarted; a
+    /// reading taken after the reset is still judged by its percentage.
+    #[test]
+    fn d41_idle_reserve_windows_count_as_reset_and_schedule_a_refresh() {
+        use serde_json::json;
+        let now = Utc::now();
+        for (provider, short, long) in [
+            (Provider::Claude, "5h", "7d"),
+            (Provider::Codex, "primary", "secondary"),
+            (Provider::Codex, "300m", "43200m"),
+        ] {
+            for weekly in [false, true] {
+                let mut account = fixture();
+                account.provider = provider;
+                if weekly {
+                    account.reserve_7d = 15;
+                } else {
+                    account.reserve_5h = 30;
+                }
+                let (name, other) = if weekly { (long, short) } else { (short, long) };
+                let label = format!("{provider:?} {name}");
+                let snapshot = |window: serde_json::Value| {
+                    json!({"observed_at": now, "windows": [window,
+                        {"name": other, "used_pct": 10, "observed_at": now,
+                         "reset_at": now + Duration::days(2)}]})
+                };
+                // The incident: 0% observed one minute after a reset that passed.
+                let live = snapshot(json!({"name": name, "used_pct": 0,
+                    "observed_at": now - Duration::minutes(5),
+                    "reset_at": now - Duration::minutes(6)}));
+                assert!(
+                    account.reserve_eligible_at(Some(&live), now),
+                    "{label} live"
+                );
+                // A pre-reset reading of any age and percentage is a finished window.
+                for (age, used) in [(10, 95.0), (60 * 24 * 3, 72.0)] {
+                    let old = snapshot(json!({"name": name, "used_pct": used,
+                        "observed_at": now - Duration::minutes(age),
+                        "reset_at": now - Duration::minutes(1)}));
+                    assert!(
+                        account.reserve_eligible_at(Some(&old), now),
+                        "{label} pre-reset {age}"
+                    );
+                    assert!(
+                        account.reserve_refresh_due(Some(&old), now),
+                        "{label} refresh {age}"
+                    );
+                }
+                // A post-reset reading that still shows the old usage stays blocked.
+                let lag = snapshot(json!({"name": name, "used_pct": 90,
+                    "observed_at": now - Duration::minutes(1),
+                    "reset_at": now - Duration::minutes(2)}));
+                assert!(!account.reserve_eligible_at(Some(&lag), now), "{label} lag");
+                assert!(
+                    account.reserve_refresh_due(Some(&lag), now),
+                    "{label} lag refresh"
+                );
+                assert_eq!(
+                    account.reserve_block(Some(&lag), now).map(|b| b.cause),
+                    Some(ReserveCause::Expired),
+                    "{label}"
+                );
+                // Unstarted: used 0 with an explicit null reset.
+                let unstarted = snapshot(json!({"name": name, "used_pct": 0,
+                    "observed_at": now, "reset_at": null}));
+                assert!(
+                    account.reserve_eligible_at(Some(&unstarted), now),
+                    "{label} null reset"
+                );
+                // Absent from a fresh observation.
+                let mut absent = snapshot(json!({"name": other, "used_pct": 10,
+                    "observed_at": now, "reset_at": now + Duration::days(2)}));
+                absent["windows"].as_array_mut().unwrap().truncate(1);
+                assert!(
+                    account.reserve_eligible_at(Some(&absent), now),
+                    "{label} absent"
+                );
+                // ... but not from an old one, and never without any snapshot.
+                absent["observed_at"] = json!(now - Duration::minutes(20));
+                assert!(
+                    !account.reserve_eligible_at(Some(&absent), now),
+                    "{label} absent stale"
+                );
+                assert!(!account.reserve_eligible_at(None, now), "{label} none");
+            }
+        }
+    }
+
+    /// D41/A': strict never moves, a block within the hold bound of its reset
+    /// holds, stale evidence moves, missing evidence moves only with a reading.
+    #[test]
+    fn d41_reserve_block_movability() {
+        let now = Utc::now();
+        let block = |cause, reset: Option<i64>, observed| ReserveBlock {
+            weekly: false,
+            cause,
+            remaining: Some(25.0),
+            reserve: 30,
+            reset_at: reset.map(|s| now + Duration::seconds(s)),
+            observed,
+        };
+        assert!(block(ReserveCause::Crossed, Some(3600), true).movable(false, 60, now));
+        assert!(!block(ReserveCause::Crossed, Some(3600), true).movable(true, 60, now));
+        assert!(!block(ReserveCause::Crossed, Some(30), true).movable(false, 60, now));
+        assert!(!block(ReserveCause::Expired, Some(-30), true).movable(false, 60, now));
+        assert!(block(ReserveCause::Expired, Some(-3600), true).movable(false, 60, now));
+        assert!(block(ReserveCause::Stale, Some(3600), true).movable(false, 60, now));
+        assert!(block(ReserveCause::Missing, None, true).movable(false, 60, now));
+        assert!(!block(ReserveCause::Missing, None, false).movable(false, 60, now));
+        // The move identity ignores the remaining percentage.
+        let mut other = block(ReserveCause::Crossed, Some(3600), true);
+        other.remaining = Some(2.0);
+        assert_eq!(
+            other.departure_evidence(7),
+            block(ReserveCause::Crossed, Some(3600), true).departure_evidence(7)
+        );
+        assert_ne!(
+            block(ReserveCause::Stale, Some(3600), true).departure_evidence(7),
+            block(ReserveCause::Crossed, Some(3600), true).departure_evidence(7)
+        );
     }
 
     pub(crate) fn fixture() -> Account {

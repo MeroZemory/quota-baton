@@ -1,6 +1,7 @@
 //! Active usage observations. Polls share the relay credential gates and client.
 mod parse;
 mod profile;
+mod reserve_watch;
 mod reset_credits;
 
 use crate::{
@@ -77,6 +78,7 @@ pub struct UsagePoller {
     bindings: Mutex<Option<Weak<crate::bindings::BindingTable>>>,
     reset_credits: crate::reset_credits::ResetCredits,
     automation: reset_credits::automation::Runtime,
+    reserve_watch: reserve_watch::ReserveWatch,
 }
 
 pub(crate) struct EventGuard(Weak<UsagePoller>);
@@ -172,6 +174,7 @@ impl UsagePoller {
             bindings: Mutex::new(None),
             reset_credits: Default::default(),
             automation: Default::default(),
+            reserve_watch: Default::default(),
         })
     }
     pub(crate) fn set_bindings(&self, bindings: &Arc<crate::bindings::BindingTable>) {
@@ -794,6 +797,13 @@ impl UsagePoller {
                     clock.running || clock.profile.running || ids.contains(id.as_str())
                 });
         }
+        self.reserve_watch.observe(
+            &accounts,
+            |id| self.obs.quota_snapshot(id),
+            chrono::Duration::seconds(2 * self.min_interval.min(i64::MAX as u64 / 2) as i64),
+            Utc::now(),
+            |event| self.obs.dashboard().activity(event),
+        );
         let mut pending = futures_util::stream::FuturesUnordered::new();
         for account in accounts {
             let placement = self.placement_due(&account.id, Utc::now());

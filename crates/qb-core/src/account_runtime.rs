@@ -1126,6 +1126,9 @@ struct UsageWindowHistory {
 #[cfg(test)]
 #[path = "account_runtime/r18_usage_tests.rs"]
 mod r18_usage_tests;
+#[cfg(test)]
+#[path = "account_runtime/reserve_answer_tests.rs"]
+mod reserve_answer_tests;
 
 #[cfg(test)]
 #[path = "account_runtime/orphan_reconciliation_tests.rs"]
@@ -3663,6 +3666,56 @@ impl AccountRuntime {
         self.unavailable_known(provider, websocket, model).await
     }
 
+    /// D41/B': when C7.5 alone keeps an otherwise usable account from serving,
+    /// and when to retry: the crossed window's reset, or the next permitted
+    /// usage poll when only stale, missing or post-reset evidence blocks.
+    pub(crate) fn reserve_until(
+        &self,
+        a: &Account,
+        model: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, crate::accounts::health::ReserveBlock)> {
+        if (a.reserve_5h == 0 && a.reserve_7d == 0) || !a.eligible_at(model, now) {
+            return None;
+        }
+        let block = a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)?;
+        let until = block
+            .reset_at
+            .filter(|reset| {
+                block.cause == crate::accounts::health::ReserveCause::Crossed && *reset > now
+            })
+            .unwrap_or(now + Duration::seconds(RESERVE_POLL_RETRY_SECS));
+        Some((until, block))
+    }
+
+    /// D41/B': a refused move off a reserve-blocked source answers like row
+    /// 14, retrying at the earlier of the reserve reset and the guard's end.
+    pub(crate) async fn reserve_guard_response(
+        &self,
+        provider: Provider,
+        websocket: bool,
+        model: Option<&str>,
+        source: Option<&str>,
+        guard_until: DateTime<Utc>,
+    ) -> Option<Response> {
+        let store = self.store.clone();
+        let id = source?.to_owned();
+        let account = crate::boxes::spawn_blocking(move || store.load(&id))
+            .await
+            .ok()?
+            .ok()?;
+        let now = Utc::now();
+        let (until, block) = self.reserve_until(&account, model, now)?;
+        let until = until.min(guard_until).max(now + Duration::seconds(1));
+        let message = unavailable_message::reserve_sentence(
+            &account.id,
+            &block,
+            until,
+            &format!("quota-baton: no usable {} account now", provider.as_str()),
+        );
+        Some(reserve_limit_response(provider, websocket, &message, until))
+    }
+
     /// Only the authorized strict anchor can supply this limit response.
     /// Other unavailable states remain policy refusals, never pool evidence.
     pub(crate) async fn strict_quota_response(
@@ -3704,6 +3757,16 @@ impl AccountRuntime {
         }
         if account.provider != provider || account.user_state != UserState::Active {
             return None;
+        }
+        // D41/B': strict never moves; a reserve-blocked anchor answers row 14.
+        if let Some((until, block)) = self.reserve_until(&account, model, Utc::now()) {
+            let message = unavailable_message::reserve_sentence(
+                &account.id,
+                &block,
+                until,
+                &format!("quota-baton: strict account {} is not serving", account.id),
+            );
+            return Some(reserve_limit_response(provider, websocket, &message, until));
         }
         let Health::Cooling {
             reason: HealthReason::Quota,
@@ -3786,6 +3849,7 @@ impl AccountRuntime {
         let volatile = self.volatile.lock().map(|v| v.clone()).unwrap_or_default();
         let now = Utc::now();
         let mut cooling = Vec::new();
+        let mut reserve_blocks = BTreeMap::new();
         for a in &candidates {
             let quota = self.model_quota_status(a, model, now);
             if let Some(until) = quota
@@ -3808,6 +3872,12 @@ impl AccountRuntime {
             {
                 cooling.push((*a, now + Duration::seconds(1), false, false));
             }
+            // D41/B': a reserve block ends by itself like a genuine limit, so it
+            // is answered as row 14, but never with a cached genuine body.
+            if let Some((until, block)) = self.reserve_until(a, model, now) {
+                cooling.push((*a, until, false, true));
+                reserve_blocks.insert(a.id.clone(), (until, block));
+            }
         }
         // Display metadata comes from this branch's existing operational holds,
         // never a second eligibility or gate evaluation by the formatter.
@@ -3818,7 +3888,7 @@ impl AccountRuntime {
                 .and_modify(|value: &mut DateTime<Utc>| *value = (*value).max(*until))
                 .or_insert(*until);
         }
-        let message = unavailable_message::format_accounts(
+        let mut message = unavailable_message::format_accounts(
             provider,
             model,
             list_known.then_some(accounts.as_slice()),
@@ -3831,6 +3901,9 @@ impl AccountRuntime {
             // recovery; only a native selected account can replay its body.
             cooling.sort_by_key(|(_, until, replay, priority)| (!*priority, *until, !*replay));
             let (a, until, replay, _) = cooling[0];
+            if let Some((_, block)) = reserve_blocks.get(&a.id) {
+                message = unavailable_message::reserve_sentence(&a.id, block, until, &message);
+            }
             let seconds = (until - Utc::now()).num_seconds().max(1);
             let mut result = if !websocket
                 && replay
@@ -3854,6 +3927,15 @@ impl AccountRuntime {
             );
             result
         } else {
+            if candidates.iter().any(|a| {
+                a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)
+                    .is_some()
+            }) {
+                tracing::warn!(
+                    provider = provider.as_str(),
+                    "answered no-usable-account while an account is reserve-blocked"
+                );
+            }
             let mut error = json!({"error":{"type":"invalid_request_error","message":message}});
             if provider == Provider::Claude {
                 error["type"] = "error".into();
@@ -3861,6 +3943,31 @@ impl AccountRuntime {
             (StatusCode::BAD_REQUEST, Json(error)).into_response()
         }
     }
+}
+
+/// Retry advice while only stale or missing reserve evidence blocks: inside
+/// the 5–60 s band of D41/B', past the next scheduled usage poll attempt.
+const RESERVE_POLL_RETRY_SECS: i64 = 30;
+
+/// The synthesized C6.2 limit shape; a reserve block never replays a body.
+fn reserve_limit_response(
+    provider: Provider,
+    _websocket: bool,
+    message: &str,
+    until: DateTime<Utc>,
+) -> Response {
+    let seconds = (until - Utc::now()).num_seconds().max(1);
+    let error = if provider == Provider::Codex {
+        json!({"error":{"type":"usage_limit_reached","message":message,"resets_at":until.timestamp(),"resets_in_seconds":seconds}})
+    } else {
+        json!({"type":"error","error":{"type":"rate_limit_error","message":message}})
+    };
+    let mut result = (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+    result.headers_mut().insert(
+        "retry-after",
+        HeaderValue::from_str(&seconds.to_string()).unwrap(),
+    );
+    result
 }
 
 /// Per-provider subscription pool counts shared by admin state and CLI status.

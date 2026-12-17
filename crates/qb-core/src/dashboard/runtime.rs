@@ -551,6 +551,7 @@ impl Runtime {
             "cold_rebalance" => MoveReason::ColdRebalance,
             "reset_hold_timeout" => MoveReason::ResetHoldTimeout,
             "overload" => MoveReason::Overload,
+            "reserve_blocked" => MoveReason::ReserveBlocked,
             _ => return,
         };
         let (Some(id), Ok(to)) = (self.ensure(key, None), AccountId::try_from(to.to_owned()))

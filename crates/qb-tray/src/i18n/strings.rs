@@ -787,6 +787,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("모든 일", "All activity"),
     ("목", "Thu"),
     ("몰린 세션 나눔", "Redistributed crowded sessions"),
+    (
+        "남겨 둘 사용량에 닿아 전환",
+        "Moved off an account at its reserve",
+    ),
     ("몰림", "Crowded"),
     ("무제한", "Unlimited"),
     ("미측정", "Unmeasured"),

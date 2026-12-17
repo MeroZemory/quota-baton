@@ -151,3 +151,49 @@ fn complete_requires_explicit_slot_inventory_and_each_window_field() {
         &serde_json::to_vec(&unknown).unwrap()
     ));
 }
+
+/// D41 liveness for the whole class: for every complete idle shape the usage
+/// parsers produce, an active account with 5h and 7d reserves is reserve
+/// eligible right after the poll that observed it, so it never stays
+/// unservable while idle (no traffic means no new window and no future reset).
+#[test]
+fn d41_every_complete_idle_usage_shape_leaves_reserves_eligible() {
+    let now = Utc::now();
+    let claude = [
+        json!({"five_hour":null,"seven_day":null}),
+        json!({"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":0.0,"resets_at":null}}),
+        json!({"five_hour":{"utilization":0.0,"reset_at":null},"seven_day":null}),
+        json!({"limits":[{"kind":"session","percent":0.0,"resets_at":null,"scope":null},
+                         {"kind":"weekly_all","percent":0.0,"resets_at":null,"scope":null}]}),
+    ];
+    let codex = [
+        json!({"plan_type":"pro","rate_limit":{"limit_reached":false,"primary_window":null,"secondary_window":null}}),
+        json!({"plan_type":"pro","rate_limit":{"limit_reached":false,
+            "primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":0},
+            "secondary_window":null}}),
+    ];
+    let mut checked = 0;
+    for (provider, body) in claude
+        .iter()
+        .map(|b| (Provider::Claude, b))
+        .chain(codex.iter().map(|b| (Provider::Codex, b)))
+    {
+        let raw = serde_json::to_vec(body).unwrap();
+        assert!(is_complete_snapshot(provider, &raw), "{body}");
+        // A body the parser rejects publishes nothing; the earlier reading
+        // stays and the pre-reset rule covers it.
+        let Some(snapshot) = snapshot(provider, &raw, now) else {
+            continue;
+        };
+        let mut account = crate::accounts::health::tests::fixture();
+        account.provider = provider;
+        account.reserve_5h = 30;
+        account.reserve_7d = 15;
+        assert!(
+            account.reserve_eligible_at(Some(&snapshot), now),
+            "{provider:?} {body} -> {snapshot}"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 4, "{checked}");
+}

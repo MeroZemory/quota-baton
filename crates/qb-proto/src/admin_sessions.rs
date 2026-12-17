@@ -134,6 +134,7 @@ pub enum MoveReason {
     ColdRebalance,
     ResetHoldTimeout,
     Overload,
+    ReserveBlocked,
 }
 impl MoveReason {
     pub fn as_str(self) -> &'static str {
@@ -146,6 +147,7 @@ impl MoveReason {
             Self::ColdRebalance => "cold_rebalance",
             Self::ResetHoldTimeout => "reset_hold_timeout",
             Self::Overload => "overload",
+            Self::ReserveBlocked => "reserve_blocked",
         }
     }
 }

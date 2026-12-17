@@ -421,18 +421,25 @@ impl Breaker {
         departure_evidence: u64,
         destination_evidence: u64,
         source_unusable: Option<&crate::accounts::health::UnusableEvidence>,
+        reserve: Option<&crate::accounts::health::ReserveBlock>,
         sole_target: bool,
         observations: Observations,
         now: DateTime<Utc>,
     ) -> Result<Permit, Denied> {
-        self.prepare_checked(
+        let health_unusable = source_unusable.is_some_and(|proof| proof.applies_to(from, now));
+        let reserve = reserve.filter(|_| !health_unusable);
+        let departure_evidence = reserve.map_or(departure_evidence, |block| {
+            block.departure_evidence(departure_evidence)
+        });
+        self.prepare_checked_with(
             limits,
             key,
             from,
             to,
             departure_evidence,
             destination_evidence,
-            source_unusable.is_some_and(|proof| proof.applies_to(from, now)),
+            health_unusable,
+            reserve.map(|block| (true, block.crossed())),
             sole_target,
             observations,
             now,
@@ -484,6 +491,42 @@ impl Breaker {
         observations: Observations,
         now: DateTime<Utc>,
     ) -> Result<Permit, Denied> {
+        self.prepare_checked_with(
+            limits,
+            key,
+            from,
+            to,
+            departure_evidence,
+            destination_evidence,
+            source_unusable,
+            None,
+            sole_target,
+            observations,
+            now,
+        )
+    }
+
+    /// `reserve` (blocked, crossed) mirrors the D41 kernel rule: a source blocked only by
+    /// its C7.5 reserve is unusable, and fresh when the group moved onto it.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    fn prepare_checked_with(
+        &mut self,
+        limits: &Limits,
+        key: &str,
+        from: &str,
+        to: &str,
+        departure_evidence: u64,
+        destination_evidence: u64,
+        health_unusable: bool,
+        reserve: Option<(bool, bool)>,
+        sole_target: bool,
+        observations: Observations,
+        now: DateTime<Utc>,
+    ) -> Result<Permit, Denied> {
+        let reserve = reserve.filter(|_| !health_unusable);
+        let source_unusable = health_unusable || reserve.is_some();
+        let reserve_crossed = reserve.is_some_and(|(_, crossed)| crossed);
         let limits = limits.clone().bounded();
         let now = self.prune(now);
         let denial = |reason, until| Denied {
@@ -538,14 +581,20 @@ impl Breaker {
             }
             // A differing old snapshot is not a failure since arrival. Stale,
             // equal or untracked observations keep the ordinary budget/hold.
-            let fresh_unusable = source_unusable
+            let fresh_unusable = (health_unusable
                 && history.back().is_some_and(|last| {
                     last.to == from
                         && observations.source.after(last.committed)
                         && departure_evidence != 0
                         && last.destination_evidence != 0
                         && last.destination_evidence != departure_evidence
-                });
+                }))
+                || (reserve_crossed
+                    && history.back().is_some_and(|last| {
+                        last.to == from
+                            && last.destination_evidence != 0
+                            && last.destination_evidence != departure_evidence
+                    }));
             if let Some(left) = history
                 .iter()
                 .rev()
@@ -749,6 +798,7 @@ mod tests {
                     2,
                     1,
                     proof,
+                    None,
                     false,
                     observations,
                     now,
@@ -767,6 +817,7 @@ mod tests {
                 2,
                 1,
                 Some(&valid),
+                None,
                 false,
                 observations,
                 now,

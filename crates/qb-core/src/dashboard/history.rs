@@ -82,6 +82,9 @@ pub enum ActivityKind {
     Login,
     AccountChanged,
     PlanChanged,
+    /// D41: C7.5 started blocking an otherwise usable account, or its cause changed.
+    ReserveBlocked,
+    ReserveCleared,
 }
 
 /// Only product-recognized plan names can enter the durable event stream.
@@ -195,6 +198,8 @@ pub struct ActivityData {
     pub threshold: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub groups_hit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<qb_proto::history_response::ReserveFacts>,
 }
 impl ActivityData {
     fn valid(&self) -> bool {

@@ -99,6 +99,8 @@ pub(in crate::relay) struct Completion {
     pub policy_blocked: bool,
     pub(super) selection_rejections: crate::bindings::selection_diagnostics::Rejections,
     pub strict_quota_response: Option<axum::response::Response>,
+    /// Bound source and guard end of a refused move (D41/B').
+    pub move_guard_source: Option<(String, chrono::DateTime<chrono::Utc>)>,
     pub usage_prepolled: bool,
     pub reset_hold_timed_out: bool,
     observability: Arc<Observability>,
@@ -146,6 +148,7 @@ impl Completion {
             policy_blocked: false,
             selection_rejections: Default::default(),
             strict_quota_response: None,
+            move_guard_source: None,
             usage_prepolled: false,
             reset_hold_timed_out: false,
             input_bytes: Arc::new(AtomicU64::new(0)),

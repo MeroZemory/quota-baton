@@ -422,6 +422,18 @@ fn calculate(
         } else {
             cfg.gate_5h_pct
         };
+        // D41/C: an enabled reserve shifts the gate, so placement keeps 10 pp
+        // of room above the reserve; projection and charges stay unchanged.
+        let reserve = if weekly {
+            c.account.reserve_7d
+        } else {
+            c.account.reserve_5h
+        };
+        let gate = if reserve > 0 {
+            gate.min(90.0 - f64::from(reserve))
+        } else {
+            gate
+        };
         if usage >= gate {
             m.gate = false;
         }

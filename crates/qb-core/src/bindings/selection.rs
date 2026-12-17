@@ -235,17 +235,21 @@ impl BindingTable {
         let Some(from) = self.rebind_budget_source(d, provider, key, account) else {
             return (selected.0, selected.1, None);
         };
-        let Some(source) = sources.iter().find(|c| c.account.id == from) else {
+        let Some(source_row) = sources.iter().find(|c| c.account.id == from) else {
             return (selected.0, selected.1, None);
         };
-        let source = effective_account(source, d, &self.config, model, now);
-        if crate::accounts::health::UnusableEvidence::observe(
-            &source,
-            model,
-            Self::accepted_in(d, key, &from),
-            now,
-        )
-        .is_none()
+        let source = effective_account(source_row, d, &self.config, model, now);
+        let accepted = Self::accepted_in(d, key, &from);
+        if crate::accounts::health::UnusableEvidence::observe(&source, model, accepted, now)
+            .is_none()
+            && crate::accounts::health::ReserveBlockedEvidence::observe(
+                &source,
+                source_row.quota.as_ref(),
+                model,
+                accepted,
+                now,
+            )
+            .is_none()
         {
             return (selected.0, selected.1, None);
         }
@@ -684,6 +688,17 @@ impl BindingTable {
                         reason = skip_reason,
                         "reset hold skipped"
                     );
+                }
+                if hold_allowed
+                    && !*eligible
+                    && effective_account(c, d, &self.config, model, now).eligible_at(model, now)
+                    && let Some(reset) = c.account.reserve_hold_until(
+                        c.quota.as_ref(),
+                        now,
+                        plan.settings.reset_wait_secs,
+                    )
+                {
+                    return (PreviewDecision::Hold { until: reset }, reason);
                 }
                 if *eligible && plan.settings.mode != crate::routing::Mode::Rebalance {
                     return (

@@ -160,6 +160,7 @@ Derive one display state per active or paused account. The first matching row wi
 | 11 | `drain=true` | 새 대화 안 받음 (off) | ready | none |
 | 12 | otherwise (ready, idle) | **no chip** | ready | none, or pacing |
 
+- **Reserve reached (D41).** When `reserve_blocked=true` and the row would be 10, 11 or 12, the chip is 예약분 도달 · 새 요청 안 받음 / Reserve reached · no new requests (warn); the group is unchanged. On a usage bar whose window has an enabled reserve (`reserve_5h` for windows up to five hours, `reserve_7d` otherwise), draw a warn-coloured tick at the reserve's remaining percentage, and colour the bar at least Low once remaining is at or below the reserve.
 - **Model-scoped coolings.** They never produce a chip. They appear only in the menu info block.
 - **Sort order.** Sort by group: in-use, then needs-action, then ready, then waiting, then paused.
   - **Waiting** rows are ordered by soonest `health.until`.

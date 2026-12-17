@@ -183,17 +183,28 @@ pub fn select(inputs: &DecisionInputs) -> Result<SelectionEvaluation, SelectionI
     let Some(from) = rebind_budget_source(inputs, account) else {
         return Ok(selected);
     };
-    let Some(source) = s.source_accounts.iter().find(|row| row.account.id == from) else {
+    let Some(source_row) = s.source_accounts.iter().find(|row| row.account.id == from) else {
         return Ok(selected);
     };
-    let source = effective_for(inputs, source, inputs.model.as_deref());
+    let source = effective_for(inputs, source_row, inputs.model.as_deref());
+    let accepted = super::accepted_in(inputs, &from);
+    // D41: a source blocked only by its C7.5 reserve is as unusable to the
+    // group as a health block.
     if crate::accounts::health::UnusableEvidence::observe(
         &source,
         inputs.model.as_deref(),
-        super::accepted_in(inputs, &from),
+        accepted,
         inputs.now,
     )
     .is_none()
+        && crate::accounts::health::ReserveBlockedEvidence::observe(
+            &source,
+            source_row.quota.as_ref(),
+            inputs.model.as_deref(),
+            accepted,
+            inputs.now,
+        )
+        .is_none()
     {
         return Ok(selected);
     }
@@ -544,13 +555,15 @@ fn select_ranked(
                 rejections.push((c.account.id.clone(), "strict_anchor"));
                 return None;
             }
-            let eligible = effective_for(inputs, c, model).eligible_at(model, now)
-                && c.account.reserve_eligible_at(c.quota.as_ref(), now);
+            let health_eligible = effective_for(inputs, c, model).eligible_at(model, now);
+            let eligible = health_eligible && c.account.reserve_eligible_at(c.quota.as_ref(), now);
             if !eligible {
                 let gate = match c.account.user_state {
                     UserState::Disabled => "disabled",
                     UserState::Paused => "paused",
                     _ if matches!(c.account.health, Health::NeedsRelogin { .. }) => "needs_relogin",
+                    // D41: name the C7.5 reserve instead of a generic hold.
+                    _ if health_eligible => "reserve",
                     _ => "runtime_eligibility_or_cooling",
                 };
                 rejections.push((c.account.id.clone(), gate));
@@ -658,6 +671,19 @@ fn select_ranked(
                     account: b.account.clone(),
                     reason: skip_reason,
                 });
+            }
+            // D41/A': a crossed reserve whose window resets within the bound
+            // holds like a genuine limit on that window.
+            if hold_allowed
+                && !*eligible
+                && effective_for(inputs, c, model).eligible_at(model, now)
+                && let Some(reset) = c.account.reserve_hold_until(
+                    c.quota.as_ref(),
+                    now,
+                    plan.settings.reset_wait_secs,
+                )
+            {
+                return (SelectionChoice::Hold { until: reset }, reason);
             }
             if *eligible && plan.settings.mode != crate::routing::Mode::Rebalance {
                 return (

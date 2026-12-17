@@ -25,6 +25,35 @@ impl AccountRuntime {
     }
 }
 
+/// D41/B': name the reserve, its window and reset, and how to release it.
+pub(crate) fn reserve_sentence(
+    account: &str,
+    block: &crate::accounts::health::ReserveBlock,
+    until: DateTime<Utc>,
+    message: &str,
+) -> String {
+    let setting = if block.weekly {
+        "reserve_7d"
+    } else {
+        "reserve_5h"
+    };
+    let when = match (block.cause, block.reset_at) {
+        (crate::accounts::health::ReserveCause::Crossed, Some(reset)) if reset > Utc::now() => {
+            format!(
+                "the {} window resets at {}",
+                block.window(),
+                reset.to_rfc3339()
+            )
+        }
+        _ => format!("usage is checked again; retry after {}", until.to_rfc3339()),
+    };
+    format!(
+        "{message}; {account} keeps its {setting} reserve of {}% ({}), so it takes no new requests: {when}. To release it sooner, lower {setting} for this account in config.toml",
+        block.reserve,
+        block.detail()
+    )
+}
+
 struct Row<'a> {
     id: &'a str,
     plan: Option<&'a str>,
@@ -79,6 +108,11 @@ fn gate_label(gate: Option<&&'static str>) -> (&'static str, &'static str, bool)
         Some("assignability") => ("assignability", "not assignable", false),
         Some("catalog_lookup") => ("catalog_lookup", "catalog lookup refused", false),
         Some("strict_anchor") => ("strict_anchor", "strict account anchor", false),
+        Some("reserve") => (
+            "reserve",
+            "C7.5 reserve reached (reserve_5h/reserve_7d in config.toml)",
+            false,
+        ),
         Some("runtime_eligibility_or_cooling") => (
             "runtime_eligibility_or_cooling",
             "runtime eligibility or cooling hold",

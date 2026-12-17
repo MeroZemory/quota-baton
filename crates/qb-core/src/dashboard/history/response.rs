@@ -46,6 +46,7 @@ impl From<super::ActivityData> for ActivityData {
             active: data.active,
             threshold: data.threshold,
             groups_hit: data.groups_hit,
+            reserve: data.reserve,
         }
     }
 }

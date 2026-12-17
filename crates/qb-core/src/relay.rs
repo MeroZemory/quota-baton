@@ -714,6 +714,27 @@ impl RelayState {
             return handover_unavailable();
         }
         if completion.record.outcome == "move_guard_hold" {
+            // D41/B': a refused move off a reserve-blocked source keeps the
+            // row 14 shape, retrying no later than the guard's own advice.
+            if let Some(response) = self
+                .accounts
+                .reserve_guard_response(
+                    provider,
+                    websocket,
+                    model,
+                    completion
+                        .move_guard_source
+                        .as_ref()
+                        .map(|(id, _)| id.as_str()),
+                    completion.move_guard_source.as_ref().map_or_else(
+                        || chrono::Utc::now() + chrono::Duration::seconds(60),
+                        |(_, until)| *until,
+                    ),
+                )
+                .await
+            {
+                return response;
+            }
             let mut response = native_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 provider,
@@ -1708,6 +1729,7 @@ impl RelayState {
                         .await
                     {
                         completion.record.outcome = "move_guard_hold".into();
+                        completion.move_guard_source = current.clone().map(|id| (id, until));
                         return Ok(None);
                     }
                 }

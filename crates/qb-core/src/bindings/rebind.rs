@@ -4,6 +4,9 @@ use std::sync::MutexGuard;
 
 pub(super) enum MoveReason<'a> {
     Health(crate::accounts::health::UnusableEvidence),
+    /// C7.5 alone blocks the source (D41): its reserve is crossed or its
+    /// protected-window evidence is missing or stale.
+    ReserveBlocked(crate::accounts::health::ReserveBlockedEvidence),
     PolicyAnchor(crate::routing::AnchorChoiceEvidence<'a>),
     AnchoredRecovery(
         crate::routing::AnchorRecoveryEvidence<'a>,
@@ -51,6 +54,7 @@ impl MoveReason<'_> {
     fn label(&self) -> &'static str {
         match self {
             Self::ExplicitModelConsent(_) => "model_choice",
+            Self::ReserveBlocked(_) => "reserve_blocked",
             Self::AnchoredRecovery(_, reason) => reason.label(),
             Self::Discretionary(proof) => proof.label(),
             _ => "forced",
@@ -139,6 +143,7 @@ impl MoveReason<'_> {
             }
             Self::RuntimeUnavailable(proof) => proof.applies_to(from),
             Self::Health(proof) => proof.applies_to_context(from, cx.model, cx.now),
+            Self::ReserveBlocked(proof) => proof.applies_to_context(from, cx.model, cx.now),
             Self::Capacity(proof) => proof.applies_to(from, cx.account),
             Self::Rejected(proof) => source.is_some_and(|source| {
                 proof.applies_to(cx.key, source, cx.model, std::time::Instant::now())
@@ -249,16 +254,41 @@ impl BindingTable {
         {
             return Some(MoveReason::PolicyAnchor(proof));
         }
+        let source = source.map(|source| {
+            (
+                source,
+                effective_account(source, &d, &self.config, cx.model, cx.now),
+            )
+        });
+        let accepted = Self::accepted_in(&d, cx.key, from);
         source
-            .and_then(|source| {
+            .as_ref()
+            .and_then(|(_, account)| {
                 crate::accounts::health::UnusableEvidence::observe(
-                    &effective_account(source, &d, &self.config, cx.model, cx.now),
-                    cx.model,
-                    Self::accepted_in(&d, cx.key, from),
-                    cx.now,
+                    account, cx.model, accepted, cx.now,
                 )
             })
             .map(MoveReason::Health)
+            .or_else(|| {
+                source.as_ref().and_then(|(raw, account)| {
+                    let plan = self.policies.plan(launch::policy_key(&d, cx.key));
+                    crate::accounts::health::ReserveBlockedEvidence::observe(
+                        account,
+                        raw.quota.as_ref(),
+                        cx.model,
+                        accepted,
+                        cx.now,
+                    )
+                    .filter(|proof| {
+                        proof.block().movable(
+                            plan.settings.mode == crate::routing::Mode::Strict,
+                            plan.settings.reset_wait_secs,
+                            cx.now,
+                        )
+                    })
+                    .map(MoveReason::ReserveBlocked)
+                })
+            })
     }
 
     /// Caller retains mutations. Breaker preparation is a no-charge preflight;
@@ -321,7 +351,11 @@ impl BindingTable {
             return Err(RebindError::Evidence);
         }
         decision_tape::check(self, decision_tape::Check::RebindPermit, true);
-        let label = if moving
+        let reserve_move = matches!(reason, Some(MoveReason::ReserveBlocked(_)));
+        let label = if moving && reserve_move {
+            // D41: the reserve reason stays visible, also for a charged return.
+            "reserve_blocked"
+        } else if moving
             && permit
                 .as_ref()
                 .is_some_and(|permit| permit.emergency_return())
@@ -333,6 +367,14 @@ impl BindingTable {
             cx.label
         };
         drop(d);
+        if moving && let Some(MoveReason::ReserveBlocked(proof)) = reason.as_ref() {
+            tracing::warn!(
+                from = cx.from.unwrap_or_default(),
+                to = cx.account,
+                evidence = proof.block().detail(),
+                "Moving a session group off a reserve-blocked account"
+            );
+        }
         let authorization = authorize(label);
         decision_tape::check(self, decision_tape::Check::Authorize, authorization.is_ok());
         authorization.map_err(|_| RebindError::Policy)?;
@@ -468,8 +510,11 @@ impl BindingTable {
             let g = group(k);
             let accepted = Self::accepted_in(d, Some(k), account);
             let selected_reason = reason;
-            let reason = if hold_timed_out && reason != "ping_pong_return_forced_by_unusable_source"
-            {
+            let reason = if hold_timed_out
+                && !matches!(
+                    reason,
+                    "ping_pong_return_forced_by_unusable_source" | "reserve_blocked"
+                ) {
                 "reset_hold_timeout"
             } else {
                 reason
