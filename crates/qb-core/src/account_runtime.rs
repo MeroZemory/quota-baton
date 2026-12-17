@@ -398,11 +398,55 @@ mod release_probe_tests {
         assert_eq!(view["credits_in_use"], false);
         assert!(view["usage_forecast"]["credit"].is_null());
         assert!((view["recent_credits_per_hour"].as_f64().unwrap() - 60.).abs() < 1.);
+        let bindings = crate::bindings::BindingTable::new(
+            f._home.path(),
+            crate::config::RoutingConfig::default(),
+        )
+        .unwrap();
+        let bound = &f.runtime.views_with_bindings(&bindings).await.unwrap()[0];
+        assert_eq!(bound["credits_in_use"], false);
+        assert!(bound["usage_forecast"]["credit"].is_null());
+        // Each read has its own time cutoff for the rolling rate.
+        assert!((bound["recent_credits_per_hour"].as_f64().unwrap() - 60.).abs() < 1.);
         f.runtime
             .store
             .update_metadata(&f.id, |a| a.allow_credits = false)
             .unwrap();
         assert!(f.runtime.views().await.unwrap()[0]["recent_credits_per_hour"].is_null());
+    }
+
+    #[tokio::test]
+    async fn credit_pace_mismatched_balance_hides_both_rates_but_keeps_paid_signal() {
+        let f = PollFixture::new();
+        let now = Utc::now();
+        let dashboard = f.runtime.obs.dashboard();
+        dashboard.observe_credit_forecast(&f.id, 120., now - Duration::minutes(12));
+        dashboard.observe_credit_forecast(&f.id, 114., now - Duration::minutes(6));
+        let mut paid = HeaderMap::new();
+        paid.insert("x-codex-active-limit", "credits".parse().unwrap());
+        paid.insert("x-codex-credits-has-credits", "true".parse().unwrap());
+        paid.insert("x-codex-credits-balance", "108".parse().unwrap());
+        f.runtime.obs.observe_headers(&f.id, Provider::Codex, &paid);
+        let revision = QuotaObservation {
+            observed_at: f.runtime.obs.quota_snapshot(&f.id).unwrap()["observed_at"].clone(),
+            ..Default::default()
+        };
+        f.runtime.credit_headers(&f.id, &paid, &revision).await;
+        let bindings = crate::bindings::BindingTable::new(
+            f._home.path(),
+            crate::config::RoutingConfig::default(),
+        )
+        .unwrap();
+        let bound = &f.runtime.views_with_bindings(&bindings).await.unwrap()[0];
+        assert_eq!(bound["credits_in_use"], true);
+        assert!(bound["recent_credits_per_hour"].is_number());
+        assert!(bound["usage_forecast"]["credit"]["recent_credits_per_hour"].is_number());
+        dashboard.observe_credit_forecast(&f.id, 106., Utc::now());
+        let bound = &f.runtime.views_with_bindings(&bindings).await.unwrap()[0];
+        assert_eq!(bound["credits_in_use"], true);
+        assert_eq!(bound["credits"]["balance"], 108.);
+        assert!(bound["recent_credits_per_hour"].is_null());
+        assert!(bound["usage_forecast"]["credit"].is_null());
     }
 
     #[tokio::test]
@@ -2454,6 +2498,13 @@ impl AccountRuntime {
     }
 
     pub async fn typed_views(&self) -> Result<Vec<qb_proto::AdminAccount>, ()> {
+        self.account_views(None).await
+    }
+
+    async fn account_views(
+        &self,
+        bindings: Option<&crate::bindings::BindingTable>,
+    ) -> Result<Vec<qb_proto::AdminAccount>, ()> {
         use qb_proto::admin_account::*;
 
         let store = self.store.clone();
@@ -2650,17 +2701,24 @@ impl AccountRuntime {
                 } else {
                     admin_view::health(&health)
                 };
-                let forecast = self.obs.dashboard().usage_forecast(&a.id, now, None);
+                // Derive the observed rate and the visible forecast from one
+                // read, even when a balance update races the account list.
+                let mut forecast = self.obs.dashboard().current_usage_forecast(
+                    &a.id,
+                    bindings.and_then(|table| table.account_count_changed_at(&a.id)),
+                );
                 // A balance can fall without a paid-serving header. Expose its
                 // observed rate separately from confirmed paid usage and ETA.
+                // Suppress both rate paths on a concurrent balance change.
+                // The paid-serving fact above is independent of either rate.
+                forecast.credit = forecast.credit.filter(|c| {
+                    a.provider == Provider::Codex
+                        && a.allow_credits
+                        && quota["credits"]["balance"].as_f64() == Some(c.balance)
+                });
                 let recent_credits_per_hour = forecast
                     .credit
                     .as_ref()
-                    .filter(|c| {
-                        a.provider == Provider::Codex
-                            && a.allow_credits
-                            && quota["credits"]["balance"].as_f64() == Some(c.balance)
-                    })
                     .and_then(|c| c.recent_credits_per_hour);
                 let usage_forecast = visible_usage_forecast(forecast, &quota, credits_in_use);
                 Ok(AdminAccount {
@@ -2765,7 +2823,7 @@ impl AccountRuntime {
         &self,
         bindings: &crate::bindings::BindingTable,
     ) -> Result<Vec<qb_proto::AdminAccount>, ()> {
-        let mut views = self.typed_views().await?;
+        let mut views = self.account_views(Some(bindings)).await?;
         for view in &mut views {
             let (count, last_used) = bindings.account_stats(&view.id);
             view.bound_sessions = count as u64;
@@ -2773,16 +2831,6 @@ impl AccountRuntime {
             let active = bindings.active_sessions(&view.id, Utc::now());
             view.active_sessions = active as u64;
             view.spread_threshold = bindings.spread_threshold_for(&view.id) as u64;
-            let forecast = self.obs.dashboard().usage_forecast(
-                &view.id,
-                Utc::now(),
-                bindings.account_count_changed_at(&view.id),
-            );
-            let forecast =
-                visible_usage_forecast_for_names(forecast, view.credits_in_use, |name| {
-                    view.windows.iter().any(|window| window.name == name)
-                });
-            view.usage_forecast = admin_view::wire(&forecast)?;
         }
         Ok(views)
     }

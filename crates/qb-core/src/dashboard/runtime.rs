@@ -903,6 +903,17 @@ impl Runtime {
                 .observe(id, name, used_pct, reset_at, observed_at);
         }
     }
+    // Take the clock reading after acquiring the same lock as observation.
+    // A report accepted while the admin request waited must not appear future-dated.
+    pub(crate) fn current_usage_forecast(
+        &self,
+        id: &str,
+        count_changed_at: Option<DateTime<Utc>>,
+    ) -> crate::usage_forecast::AccountUsageForecast {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.usage_forecasts.view(id, Utc::now(), count_changed_at)
+    }
+
     pub fn usage_forecast(
         &self,
         id: &str,
@@ -1479,6 +1490,27 @@ mod tests {
         );
         runtime.state.lock().unwrap().quota_waits.clear();
         assert!(!runtime.detail(&id).unwrap().session.quota_wait_known);
+    }
+
+    #[test]
+    fn credit_pace_includes_a_report_received_after_the_list_started() {
+        let runtime = super::Runtime::new();
+        let id = "cx-123abc";
+        let last = chrono::Utc::now();
+        let list_started = last - chrono::Duration::seconds(1);
+        for (minutes, balance) in [(12, 120.), (6, 114.), (0, 108.)] {
+            runtime.observe_credit_forecast(id, balance, last - chrono::Duration::minutes(minutes));
+        }
+        assert!(
+            runtime
+                .usage_forecast(id, list_started, None)
+                .credit
+                .is_none()
+        );
+        let fresh = runtime.current_usage_forecast(id, None);
+        let credit = fresh.credit.unwrap();
+        assert_eq!(credit.balance, 108.);
+        assert!((credit.recent_credits_per_hour.unwrap() - 60.).abs() < 1.);
     }
 
     #[test]
