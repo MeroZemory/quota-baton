@@ -261,7 +261,6 @@ fn friendly_error(error: &anyhow::Error) -> String {
     if error.downcast_ref::<reqwest::Error>().is_some() {
         return "코어와 통신하지 못했습니다. 실행 상태와 관리 토큰을 확인해 주세요.".into();
     }
-    let detail = error.to_string();
     if error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -270,19 +269,110 @@ fn friendly_error(error: &anyhow::Error) -> String {
         return "포트 인계 대기 시간(2초)이 지났습니다. 포트를 사용하는 프로세스를 확인해 주세요."
             .into();
     }
-    if detail.contains("websocket.upstream_deflate") {
+    // Exact source messages only: a substring test also matched paths such as
+    // `...\quota-baton\journal\wiring.json` in unrelated I/O errors.
+    let exact = |list: &[&str]| {
+        error
+            .chain()
+            .any(|cause| list.contains(&cause.to_string().as_str()))
+    };
+    if exact(DEFLATE_DIAGNOSTICS) {
         return "WebSocket upstream_deflate=true는 지원되지 않습니다. deflate 지원 라이브러리를 채택하기 전에는 false로 설정해 주세요.".into();
     }
-    if detail.contains("capture") {
+    if exact(CAPTURE_DIAGNOSTICS) {
         return "요청 구조를 기록할 폴더를 확인해 주세요. (capture-dir)".into();
     }
-    if detail.contains("quota") {
-        return "할당량 상태 파일을 확인해 주세요. (state/quota.json)".into();
-    }
-    if detail.contains("config") || detail.contains("upstream base") {
+    if exact(CONFIG_DIAGNOSTICS) {
         return "설정 파일을 확인해 주세요. (config.toml)".into();
     }
     "요청을 처리하지 못했습니다. 데이터 폴더와 설정을 확인해 주세요.".into()
+}
+
+const DEFLATE_DIAGNOSTICS: &[&str] = &[
+    "websocket.upstream_deflate=true requires a deflate-capable tungstenite fork; this build supports false only",
+];
+const CAPTURE_DIAGNOSTICS: &[&str] = &[
+    "capture directory must already exist",
+    "capture limit must be positive",
+    "capture file creation failed",
+    "shape capture is unavailable in this build",
+    "capture path must exist",
+    "invalid capture path",
+    "capture body exceeds limit",
+    "capture body is not JSON",
+    "capture header is not text",
+    "capture serialization failed",
+    "capture file exceeds limit",
+    "capture file write failed",
+    "capture file read failed",
+    "invalid capture file",
+    "unsupported capture route",
+    "invalid capture header",
+    "invalid capture body encoding",
+    "capture 경로가 존재해야 합니다",
+];
+const CONFIG_DIAGNOSTICS: &[&str] = &[
+    "invalid upstream base",
+    "upstream base is not allowed in this build",
+    "invalid config.toml",
+    "invalid config.toml types",
+    "box configuration capacity reached",
+    "managed reload configuration invalid",
+    "quota.poll_min_interval_secs must be between 1 and 3600 to permit hourly cooling polls",
+];
+
+#[cfg(test)]
+mod friendly_error_tests {
+    use super::*;
+
+    #[test]
+    fn friendly_error_lists_name_messages_that_exist_in_the_sources() {
+        let sources = [
+            include_str!("../../qb-core/src/capture.rs"),
+            include_str!("../../qb-core/src/config.rs"),
+            include_str!("../../qb-core/src/observability.rs"),
+            include_str!("../../qb-core/src/phase0.rs"),
+            include_str!("../../qb-core/src/platform/unix/service.rs"),
+            include_str!("main.rs")
+                .rsplit_once("async fn run(cli: Cli)")
+                .unwrap()
+                .1,
+        ];
+        for message in DEFLATE_DIAGNOSTICS
+            .iter()
+            .chain(CAPTURE_DIAGNOSTICS)
+            .chain(CONFIG_DIAGNOSTICS)
+        {
+            let quoted = format!("\"{message}\"");
+            assert!(
+                sources.iter().any(|source| source.contains(&quoted)),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn friendly_error_never_matches_path_text() {
+        let generic = "요청을 처리하지 못했습니다. 데이터 폴더와 설정을 확인해 주세요.";
+        for path in [
+            r"C:\synthetic\AppData\Local\quota-baton\journal\wiring.json",
+            r"C:\synthetic\capture\config\upstream base\state\quota.json",
+        ] {
+            let io = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+            let error = anyhow::Error::new(io).context(format!("rename {path}"));
+            let message = friendly_error(&error);
+            assert_eq!(message, generic, "{path}");
+            assert!(!message.contains("synthetic"));
+        }
+        // Exact messages still map, also behind a context layer.
+        let error = anyhow::anyhow!("invalid config.toml").context("load");
+        assert_eq!(
+            friendly_error(&error),
+            "설정 파일을 확인해 주세요. (config.toml)"
+        );
+        let error = anyhow::anyhow!("capture directory must already exist");
+        assert!(friendly_error(&error).contains("capture-dir"));
+    }
 }
 
 async fn request_takeover(
