@@ -71,6 +71,19 @@ impl RetainedUpload {
         self.bytes.clone()
     }
 
+    pub(super) fn for_inspection(&self, limit: usize) -> Option<Bytes> {
+        if !self.compressed {
+            return (self.bytes.len() <= limit).then(|| self.bytes.clone());
+        }
+        let mut out = Vec::new();
+        zstd::stream::read::Decoder::new(Cursor::new(&self.bytes))
+            .ok()?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut out)
+            .ok()?;
+        (out.len() <= limit).then(|| Bytes::from(out))
+    }
+
     pub fn retry_body(&self) -> reqwest::Body {
         if !self.compressed {
             return reqwest::Body::wrap_stream(stream::once(std::future::ready(
@@ -236,6 +249,7 @@ impl RetainedHandle {
     }
     pub async fn complete(&self) -> Option<RetainedUpload> {
         loop {
+            let notified = self.done.notified();
             let complete = self.state.lock().expect("upload state poisoned").complete;
             if complete {
                 let mut state = self.state.lock().expect("upload state poisoned");
@@ -260,7 +274,7 @@ impl RetainedHandle {
                     compressed: retained.compressed,
                 });
             }
-            self.done.notified().await;
+            notified.await;
         }
     }
 

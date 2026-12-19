@@ -18,6 +18,7 @@ pub(crate) mod launch_path;
 pub mod launch_tokens;
 pub mod oauth;
 pub mod observability;
+pub mod paid;
 #[cfg(all(feature = "phase0", debug_assertions))]
 pub mod phase0;
 pub(crate) mod placement_capacity;

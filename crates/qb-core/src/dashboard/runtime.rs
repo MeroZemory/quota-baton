@@ -1329,7 +1329,9 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 pub fn request_outcome(outcome: &str) -> RequestOutcome {
     match outcome {
-        "ok" | "success" | "updated" | "completed" | "ws_complete" => RequestOutcome::Ok,
+        "ok" | "paid_ok" | "success" | "updated" | "completed" | "ws_complete" => {
+            RequestOutcome::Ok
+        }
         "rate_hold_ok" => RequestOutcome::RateHoldOk,
         "client_drop" => RequestOutcome::ClientDrop,
         "rate_429" | "relayed_rate_429" | "rate_hold_relayed_429" => RequestOutcome::RelayedRate429,

@@ -26,6 +26,7 @@ pub(crate) use launch::catalog_assignable;
 mod native_reset;
 pub(crate) mod notices;
 mod outcome;
+mod paid_fallback;
 mod quota_wait;
 mod response;
 mod selection_guard;
@@ -1434,6 +1435,7 @@ impl RelayState {
         launch: Option<&http_data::ManagedHttp>,
     ) -> Result<Option<Account>, ()> {
         completion.strict_quota_response = None;
+        completion.subscription_exhausted = false;
         if session.key.is_none()
             && self.bindings.routing_plan(None).settings.mode == crate::routing::Mode::Strict
         {
@@ -1852,6 +1854,11 @@ impl RelayState {
                                 .await;
                         }
                     }
+                    // Only a fully exhausted selection, never a guard refusal,
+                    // is evidence that a metered reserve may be considered.
+                    completion.subscription_exhausted = provider == Provider::Claude
+                        && completion.usage_prepolled
+                        && !completion.policy_blocked;
                     return Ok(None);
                 }
                 crate::bindings::Decision::Hold { until } => {
@@ -2802,6 +2809,25 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
     }
     let account = match selection {
         Ok(Some(account)) => account,
+        Ok(None)
+            if paid_fallback::permitted(
+                &state,
+                &parts,
+                &session,
+                &completion,
+                allow_initial_fallback,
+            ) =>
+        {
+            drop(upload.body);
+            return paid_fallback::dispatch(
+                &state,
+                &parts,
+                &session,
+                completion,
+                retained.as_ref(),
+            )
+            .await;
+        }
         Ok(None) => {
             let response = state
                 .unavailable(&mut completion, provider, false, request_model.as_deref())
@@ -3807,6 +3833,26 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                 ) =>
             {
                 break (status, response_headers, held);
+            }
+            Ok(None)
+                if decision.kind == outcome::Kind::Quota
+                    && tried.len() < 4
+                    && paid_fallback::permitted(
+                        &state,
+                        &parts,
+                        &session,
+                        &completion,
+                        allow_initial_fallback,
+                    ) =>
+            {
+                return paid_fallback::dispatch(
+                    &state,
+                    &parts,
+                    &session,
+                    completion,
+                    retained.as_ref(),
+                )
+                .await;
             }
             Ok(None) => {
                 let response = state

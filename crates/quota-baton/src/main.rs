@@ -10,6 +10,7 @@ macro_rules! println_utf8 {
 mod account_display;
 mod accounts_cli;
 mod admin_transport;
+mod paid_cli;
 
 mod debug_snapshot;
 
@@ -46,6 +47,11 @@ struct Cli {
 enum Command {
     #[command(flatten)]
     Platform(platform::PlatformCommand),
+    #[command(about = "Claude API 키와 유료 전환 한도를 관리합니다")]
+    ApiKeys {
+        #[command(subcommand)]
+        command: paid_cli::Command,
+    },
     #[command(about = "Export diagnostic display data")]
     #[command(display_order = 0)]
     Debug {
@@ -191,6 +197,12 @@ async fn main_async(cli: Cli) -> i32 {
 }
 
 fn friendly_error(error: &anyhow::Error) -> String {
+    if let Some(message) = error.downcast_ref::<paid_cli::PaidCliError>() {
+        return message.to_string();
+    }
+    if let Some(message) = error.downcast_ref::<qb_core::paid::PaidError>() {
+        return message.to_string();
+    }
     if let Some(message) = error
         .chain()
         .find_map(qb_core::startup_permission_diagnostic)
@@ -399,6 +411,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
     let home = qb_core::home()?;
     match cli.command {
+        Command::ApiKeys { command } => paid_cli::run(&home, command).await?,
         Command::Debug { command } => debug_snapshot::run(&home, command).await?,
         Command::Platform(_) => unreachable!("platform commands handled before home resolution"),
         Command::Sessions { command } => platform::run_sessions(command, &home).await?,

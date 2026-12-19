@@ -97,6 +97,7 @@ pub(in crate::relay) struct Completion {
     pub binding: Option<crate::bindings::BindingLease>,
     pub reset_hold_used: bool,
     pub policy_blocked: bool,
+    pub subscription_exhausted: bool,
     pub(super) selection_rejections: crate::bindings::selection_diagnostics::Rejections,
     pub strict_quota_response: Option<axum::response::Response>,
     /// Bound source and guard end of a refused move (D41/B').
@@ -146,6 +147,7 @@ impl Completion {
             burst_client: crate::burst::client_identity(headers),
             reset_hold_used: false,
             policy_blocked: false,
+            subscription_exhausted: false,
             selection_rejections: Default::default(),
             strict_quota_response: None,
             move_guard_source: None,
