@@ -470,6 +470,8 @@ enum Command {
 }
 
 pub struct Observability {
+    placement_shadow_sessions: std::sync::Mutex<crate::bindings::placement_shadow::SessionBurn>,
+    placement_shadow_loss_at: std::sync::atomic::AtomicI64,
     placement_capacity: std::sync::Mutex<crate::placement_capacity::Measurements>,
     forecast_log: std::sync::Mutex<Option<Arc<forecast_log::ForecastLog>>>,
     replay: std::sync::Mutex<Option<Arc<replay_runtime::Runtime>>>,
@@ -1079,6 +1081,8 @@ impl Observability {
                 });
             })?;
         Ok(Self {
+            placement_shadow_sessions: std::sync::Mutex::new(Default::default()),
+            placement_shadow_loss_at: std::sync::atomic::AtomicI64::new(0),
             placement_capacity: std::sync::Mutex::new(
                 crate::placement_capacity::Measurements::default(),
             ),
@@ -1437,6 +1441,42 @@ impl Observability {
         }
         #[cfg(not(all(feature = "shape-capture", debug_assertions)))]
         let _ = (ticket, counts);
+    }
+
+    pub(crate) fn note_placement_shadow_completion(
+        &self,
+        key: Option<&str>,
+        record: &RequestRecord,
+    ) {
+        let now = Utc::now();
+        if let Some(key) = key {
+            if let Ok(mut sessions) = self.placement_shadow_sessions.try_lock() {
+                sessions.observe(key, record, now);
+                return;
+            }
+        } else if record.session.is_none() {
+            return;
+        }
+        self.placement_shadow_loss_at
+            .fetch_max(now.timestamp(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn placement_shadow_session_burn(
+        &self,
+        key: &str,
+        now: DateTime<Utc>,
+    ) -> Option<f64> {
+        if now
+            .timestamp()
+            .saturating_sub(self.placement_shadow_loss_at.load(Ordering::Relaxed))
+            <= 3600
+        {
+            return None;
+        }
+        self.placement_shadow_sessions
+            .try_lock()
+            .ok()?
+            .hourly_tokens(key, now)
     }
 
     pub fn record_request(&self, mut record: RequestRecord) {
@@ -4096,6 +4136,8 @@ mod tests {
     fn retained_burst_is_bounded_fresh_and_expires_without_persistence() {
         let (tx, rx) = mpsc::sync_channel(16);
         let obs = Observability {
+            placement_shadow_sessions: std::sync::Mutex::new(Default::default()),
+            placement_shadow_loss_at: std::sync::atomic::AtomicI64::new(0),
             placement_capacity: std::sync::Mutex::new(
                 crate::placement_capacity::Measurements::default(),
             ),
@@ -4149,6 +4191,8 @@ mod tests {
         // 작성자가 멈춘 큐로 느린 디스크를 결정적으로 재현한다.
         let (tx, rx) = mpsc::sync_channel(2);
         let obs = Observability {
+            placement_shadow_sessions: std::sync::Mutex::new(Default::default()),
+            placement_shadow_loss_at: std::sync::atomic::AtomicI64::new(0),
             placement_capacity: std::sync::Mutex::new(
                 crate::placement_capacity::Measurements::default(),
             ),
@@ -4293,6 +4337,8 @@ mod tests {
             let _ = done_tx.send(drained);
         });
         let obs = Observability {
+            placement_shadow_sessions: std::sync::Mutex::new(Default::default()),
+            placement_shadow_loss_at: std::sync::atomic::AtomicI64::new(0),
             placement_capacity: std::sync::Mutex::new(
                 crate::placement_capacity::Measurements::default(),
             ),

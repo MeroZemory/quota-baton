@@ -194,7 +194,7 @@ impl BindingTable {
             preference,
             root_hint,
         );
-        self.selection_from_snapshot(inputs)
+        self.selection_from_snapshot(inputs, d)
     }
 
     #[cfg(test)]
@@ -397,7 +397,7 @@ impl BindingTable {
             preference,
             root_hint,
         );
-        let (choice, reason, _) = self.selection_from_snapshot(inputs);
+        let (choice, reason, _) = self.selection_from_snapshot(inputs, d);
         (choice, reason)
     }
 
@@ -409,6 +409,7 @@ impl BindingTable {
             super::kernel::DecisionInputs,
             super::kernel_shell::SelectionSnapshotRefusal,
         >,
+        data: &Data,
     ) -> (PreviewDecision, SelectionReason, Option<SoleEligibleTarget>) {
         let evaluated = inputs.ok().and_then(|inputs| {
             super::kernel::selection::select(&inputs)
@@ -428,6 +429,60 @@ impl BindingTable {
                 None,
             );
         };
+        // Only the actual chooser's native selection proposal is sampled.
+        // Preview and retained affinity do not constitute placement decisions.
+        use super::kernel::selection::{SelectionChoice, SelectionEntry, SelectionLabel};
+        if !self.writes_stopped.load(Ordering::Acquire)
+            && inputs
+                .selection
+                .as_deref()
+                .is_some_and(|s| s.entry == SelectionEntry::ReturnGuard)
+            && matches!(
+                evaluation.decision.label,
+                SelectionLabel::New | SelectionLabel::ColdRebalance | SelectionLabel::Overload
+            )
+            && let SelectionChoice::Selected { account } = &evaluation.decision.choice
+            && evaluation.decision.budget_source.as_ref() != Some(account)
+        {
+            let new_root = evaluation.decision.label == SelectionLabel::New
+                && evaluation.decision.budget_source.is_none()
+                && inputs
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| super::group(key) == key)
+                && inputs
+                    .selection
+                    .as_deref()
+                    .is_some_and(|s| s.parent.is_none());
+            let runways = super::placement_shadow::runways(self, data, &inputs, new_root);
+            let compare = |runway: &BTreeMap<String, bool>| {
+                if runway.is_empty() {
+                    return None;
+                }
+                let shadow = super::kernel::selection::RunwayComparison {
+                    runway,
+                    comparable: std::cell::Cell::new(false),
+                };
+                super::kernel::selection::select_with_shadow(&inputs, Some(&shadow))
+                    .ok()
+                    .filter(|_| shadow.comparable.get())
+                    .map(|candidate| candidate.decision.choice != evaluation.decision.choice)
+            };
+            let compared = compare(&runways.full);
+            let account_only = if runways.account_only == runways.full {
+                compared
+            } else {
+                compare(&runways.account_only)
+            };
+            if let Ok(mut summary) = self.placement_shadow.try_lock() {
+                summary.record(inputs.now, compared);
+                if new_root {
+                    summary.record_account_only(inputs.now, account_only);
+                }
+            } else {
+                self.placement_shadow_missed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         super::decision_tape::observe_selection(self, &inputs, &evaluation.decision);
         for diagnostic in evaluation.diagnostics {
             tracing::debug!(

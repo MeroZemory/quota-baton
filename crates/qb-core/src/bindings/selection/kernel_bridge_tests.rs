@@ -160,7 +160,7 @@ fn snapshot_and_evaluation_refusals_never_construct_native_authority() {
         SelectionSnapshotRefusal::Clock,
     ] {
         assert_same(
-            table.selection_from_snapshot(Err(refusal)),
+            table.selection_from_snapshot(Err(refusal), &data),
             (
                 PreviewDecision::None,
                 SelectionReason {
@@ -195,7 +195,7 @@ fn snapshot_and_evaluation_refusals_never_construct_native_authority() {
     // though this row would otherwise produce an ordinary selection.
     inputs.selection.as_mut().unwrap().account_order.clear();
     assert_same(
-        table.selection_from_snapshot(Ok(inputs)),
+        table.selection_from_snapshot(Ok(inputs), &data),
         (
             PreviewDecision::None,
             SelectionReason {

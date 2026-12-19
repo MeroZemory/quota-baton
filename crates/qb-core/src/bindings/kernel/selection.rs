@@ -146,6 +146,18 @@ pub struct SelectionInputs {
 /// Entry identity is native caller metadata. All eligibility and ranking reads
 /// below are from this supplied transaction, including the distinct source set.
 pub fn select(inputs: &DecisionInputs) -> Result<SelectionEvaluation, SelectionInputError> {
+    select_with_shadow(inputs, None)
+}
+
+pub(in crate::bindings) struct RunwayComparison<'a> {
+    pub(in crate::bindings) runway: &'a BTreeMap<String, bool>,
+    pub(in crate::bindings) comparable: std::cell::Cell<bool>,
+}
+
+pub(in crate::bindings) fn select_with_shadow(
+    inputs: &DecisionInputs,
+    shadow: Option<&RunwayComparison<'_>>,
+) -> Result<SelectionEvaluation, SelectionInputError> {
     let s = inputs
         .selection
         .as_deref()
@@ -173,7 +185,7 @@ pub fn select(inputs: &DecisionInputs) -> Result<SelectionEvaluation, SelectionI
     if s.entry == SelectionEntry::ReturnGuard && s.return_guard.is_none() {
         return Err(SelectionInputError::MissingReturnHistory);
     }
-    let mut selected = select_ordered(inputs, &s.candidates);
+    let mut selected = select_ordered(inputs, &s.candidates, shadow);
     if s.entry == SelectionEntry::Ordered {
         return Ok(selected);
     }
@@ -253,7 +265,10 @@ pub fn select(inputs: &DecisionInputs) -> Result<SelectionEvaluation, SelectionI
         .is_some_and(|row| return_blocked(inputs, row));
     if selected_blocked && !alternatives.is_empty() {
         selected.rejections.push((account.clone(), "return_guard"));
-        let mut alternative = select_ordered(inputs, &alternatives);
+        if let Some(shadow) = shadow {
+            shadow.comparable.set(false);
+        }
+        let mut alternative = select_ordered(inputs, &alternatives, shadow);
         selected.diagnostics.append(&mut alternative.diagnostics);
         alternative.diagnostics = selected.diagnostics;
         selected.rejections.append(&mut alternative.rejections);
@@ -308,7 +323,11 @@ pub(crate) fn rebind_budget_source(inputs: &DecisionInputs, to: &str) -> Option<
     s.policy.plan().anchor.or(physical)
 }
 
-fn select_ordered(inputs: &DecisionInputs, candidates: &[CandidateInput]) -> SelectionEvaluation {
+fn select_ordered(
+    inputs: &DecisionInputs,
+    candidates: &[CandidateInput],
+    shadow: Option<&RunwayComparison<'_>>,
+) -> SelectionEvaluation {
     let s = inputs.selection.as_deref().expect("selection context");
     let key = inputs.key.as_deref();
     let (plan, policy_exists) = if s.root_hint.is_some() {
@@ -350,6 +369,7 @@ fn select_ordered(inputs: &DecisionInputs, candidates: &[CandidateInput]) -> Sel
         hinted_account,
         &mut diagnostics,
         &mut rejections,
+        shadow,
     );
     let rebalance = if matches!(
         label,
@@ -524,6 +544,7 @@ fn select_ranked(
     hinted_account: Option<&str>,
     diagnostics: &mut Vec<HoldDiagnostic>,
     rejections: &mut Vec<(String, &'static str)>,
+    shadow: Option<&RunwayComparison<'_>>,
 ) -> (SelectionChoice, SelectionLabel) {
     let s = inputs.selection.as_deref().expect("selection context");
     let provider = s.provider;
@@ -1041,6 +1062,29 @@ fn select_ranked(
         prefer_pacing_and_evidence(&mut gated, inputs, rejections);
         prefer(&mut gated, preference);
         prefer_root_hint(&mut gated, hinted_account);
+        // Shadow policy only: keep all native partitions and preferences, and
+        // refuse comparison unless the remaining destinations all have evidence.
+        let use_shadow = shadow.is_some_and(|shadow| {
+            let placement = matches!(
+                reason,
+                SelectionLabel::New | SelectionLabel::ColdRebalance | SelectionLabel::Overload
+            );
+            let comparable = placement
+                && gated.len() > 1
+                && gated
+                    .iter()
+                    .all(|(row, _)| shadow.runway.contains_key(&row.account.id));
+            // If every destination fails, preserve the entire live ordering.
+            let any_passes = gated
+                .iter()
+                .any(|(row, _)| shadow.runway.get(&row.account.id) == Some(&true));
+            shadow.comparable.set(comparable);
+            if comparable && any_passes {
+                gated.retain(|(row, _)| shadow.runway.get(&row.account.id) == Some(&true));
+                return true;
+            }
+            false
+        });
         // Approximate reset cohorts require one fixed anchor.
         let anchor = gated
             .iter()
@@ -1055,7 +1099,7 @@ fn select_ranked(
         // that result; otherwise compare measured absolute room. Mixing a
         // token comparator with percent pairwise would be non-transitive.
         let legacy = gated.first().copied();
-        if legacy.is_some_and(|(_, metric)| metric.remaining_tokens.is_some()) {
+        if !use_shadow && legacy.is_some_and(|(_, metric)| metric.remaining_tokens.is_some()) {
             gated
                 .iter()
                 .copied()

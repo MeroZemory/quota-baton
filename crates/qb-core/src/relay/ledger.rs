@@ -551,6 +551,8 @@ impl Drop for Completion {
                 },
             );
         }
+        self.observability
+            .note_placement_shadow_completion(self.dashboard_key.as_deref(), &self.record);
         self.observability.record_request(self.record.clone());
     }
 }

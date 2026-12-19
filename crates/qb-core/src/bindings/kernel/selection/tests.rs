@@ -430,3 +430,68 @@ fn selection_kernel_matches_native_return_alternative_after_real_fixture_move() 
         }
     );
 }
+
+#[test]
+fn p5_shadow_keeps_native_choice_and_falls_back_on_unknown_or_all_fail() {
+    let (_home, table) = table();
+    let rows = rows();
+    let d = table.data.lock().unwrap();
+    let inputs = kernel_shell::selection_snapshot(
+        &table,
+        &d,
+        SelectionEntry::ReturnGuard,
+        Provider::Claude,
+        Some("claude:new-shadow"),
+        None,
+        None,
+        &rows,
+        &rows,
+        None,
+        MoveObservations::untracked(),
+        None,
+        Utc::now(),
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let live = select(&inputs).unwrap().decision;
+    let SelectionChoice::Selected { account: actual } = &live.choice else {
+        panic!("fixture not selected")
+    };
+    let alternative = rows
+        .iter()
+        .find(|r| r.account.id != *actual)
+        .unwrap()
+        .account
+        .id
+        .clone();
+    let map = BTreeMap::from([(actual.clone(), false), (alternative.clone(), true)]);
+    let shadow = RunwayComparison {
+        runway: &map,
+        comparable: std::cell::Cell::new(false),
+    };
+    let hypothetical = select_with_shadow(&inputs, Some(&shadow)).unwrap().decision;
+    assert!(shadow.comparable.get());
+    assert_eq!(
+        hypothetical.choice,
+        SelectionChoice::Selected {
+            account: alternative.clone()
+        }
+    );
+    assert_eq!(select(&inputs).unwrap().decision, live);
+    for map in [
+        BTreeMap::from([(actual.clone(), false)]),
+        BTreeMap::from([(actual.clone(), false), (alternative, false)]),
+    ] {
+        let shadow = RunwayComparison {
+            runway: &map,
+            comparable: std::cell::Cell::new(false),
+        };
+        assert_eq!(
+            select_with_shadow(&inputs, Some(&shadow)).unwrap().decision,
+            live
+        );
+        assert_eq!(shadow.comparable.get(), map.len() == 2);
+    }
+}

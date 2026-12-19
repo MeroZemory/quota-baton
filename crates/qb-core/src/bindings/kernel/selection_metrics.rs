@@ -101,6 +101,24 @@ pub(super) fn metrics_for(
     ))
 }
 
+/// Exact projected gating windows used by the live metric calculation.
+pub(in crate::bindings) fn projected_windows_for(
+    inputs: &DecisionInputs,
+    c: &CandidateInput,
+) -> Option<BTreeMap<String, f64>> {
+    let raw = &inputs.selection.as_deref()?.metrics;
+    let facts = super::candidate_facts(inputs, c, inputs.model.as_deref());
+    let (metric, windows) = calculate_projected(
+        c,
+        raw,
+        &raw.config,
+        inputs.pending.get(&c.account.id).copied().unwrap_or(0),
+        inputs.now,
+        |w| super::stale_window(&facts, &c.account.id, w).expect("provided candidate row"),
+    );
+    (!metric.unknown).then_some(windows)
+}
+
 fn placement_state(c: &CandidateInput, raw: &MetricInputs) -> PlacementState {
     let mut state = raw
         .placements
@@ -353,6 +371,17 @@ fn calculate(
     now: DateTime<Utc>,
     stale: impl Fn(&Value) -> bool,
 ) -> Metrics {
+    calculate_projected(c, raw, cfg, pending, now, stale).0
+}
+
+fn calculate_projected(
+    c: &CandidateInput,
+    raw: &MetricInputs,
+    cfg: &RoutingConfig,
+    pending: usize,
+    now: DateTime<Utc>,
+    stale: impl Fn(&Value) -> bool,
+) -> (Metrics, BTreeMap<String, f64>) {
     let mut m = Metrics {
         remaining_tokens: None,
         gate: true,
@@ -364,7 +393,7 @@ fn calculate(
     let Some(windows) = c.quota.as_ref().and_then(|q| q["windows"].as_array()) else {
         m.unknown = true;
         m.usage = f64::INFINITY;
-        return m;
+        return (m, BTreeMap::new());
     };
     let pending = pending.max(c.inflight);
     let state = placement_state(c, raw);
@@ -457,7 +486,7 @@ fn calculate(
                 )
             });
     }
-    m
+    (m, projected_windows)
 }
 
 #[cfg(test)]

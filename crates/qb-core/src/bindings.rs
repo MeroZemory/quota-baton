@@ -38,6 +38,7 @@ mod move_guard;
 #[cfg(any(test, feature = "testkit"))]
 pub mod permit_fixture;
 pub mod permit_tape;
+pub(crate) mod placement_shadow;
 pub(crate) mod quota_wait;
 mod rebind;
 mod selection;
@@ -593,6 +594,8 @@ pub struct BindingTable {
     selection_recorder: Mutex<Option<decision_tape::SelectionRecorder>>,
     permit_commit_recorder: Mutex<Option<kernel_shell::CommitRecorder>>,
     decision_capture_losses: AtomicU64,
+    placement_shadow: Mutex<placement_shadow::Summary>,
+    placement_shadow_missed: AtomicU64,
 }
 
 impl BindingTable {
@@ -1489,6 +1492,8 @@ impl BindingTable {
                 g.account.as_str(),
             )
         }))?;
+        let placement_shadow =
+            placement_shadow::Summary::load(&path.with_file_name("placement-shadow.json"));
         let table = Arc::new(Self {
             policies,
             path,
@@ -1510,6 +1515,8 @@ impl BindingTable {
             selection_recorder: Mutex::new(None),
             permit_commit_recorder: Mutex::new(None),
             decision_capture_losses: AtomicU64::new(0),
+            placement_shadow: Mutex::new(placement_shadow),
+            placement_shadow_missed: AtomicU64::new(0),
         });
         table.prune(
             &mut table.data.lock().unwrap_or_else(|e| e.into_inner()),
@@ -3333,6 +3340,18 @@ impl BindingTable {
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if self.writes_stopped.load(Ordering::Acquire) {
             return Ok(());
+        }
+        // The selection summary is independent of binding persistence. It has no
+        // authority, and a failed telemetry write must never block freeze/flush.
+        if let Ok(mut shadow) = self.placement_shadow.lock() {
+            let now = Utc::now();
+            shadow.record_missed(now, self.placement_shadow_missed.swap(0, Ordering::Relaxed));
+            if shadow
+                .flush(&self.path.with_file_name("placement-shadow.json"), now)
+                .is_err()
+            {
+                tracing::warn!("Placement shadow summary write failed; will retry");
+            }
         }
         let (state, revision) = {
             let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());

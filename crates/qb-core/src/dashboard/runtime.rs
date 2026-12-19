@@ -915,6 +915,16 @@ impl Runtime {
         state.usage_forecasts.view(id, Utc::now(), count_changed_at)
     }
 
+    /// Observation-only read. Selection must never wait on dashboard activity.
+    pub(crate) fn try_placement_usage_forecast(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+        count_changed_at: Option<DateTime<Utc>>,
+    ) -> Option<crate::usage_forecast::AccountUsageForecast> {
+        let state = self.state.try_lock().ok()?;
+        Some(state.usage_forecasts.view(id, now, count_changed_at))
+    }
     pub fn usage_forecast(
         &self,
         id: &str,
