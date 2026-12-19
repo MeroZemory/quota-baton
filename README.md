@@ -22,7 +22,12 @@ In this example, `dana` has **36% left this week** and **0% left in its five-hou
 
 ## Quick start (Windows)
 
-On Windows 11 x64, install the CLI you want to use first. For a new Codex setup, use the npm installer for Codex CLI. Review your provider’s terms and [install.ps1](install.ps1), then run the installer in PowerShell with English prompts.
+On Windows 11 x64, install the CLI you want to use first.
+
+- Both launchers go in `%APPDATA%\npm`. Make sure this folder exists and is on your user `PATH`, even for a Claude-only setup.
+- For Codex, install the CLI through npm so that `%APPDATA%\npm\codex.cmd` exists. For Claude Code, check that `claude --version` works in a new terminal.
+
+Review your provider’s terms and [install.ps1](install.ps1), then run the installer in PowerShell with English prompts.
 
 ```powershell
 $installer = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/MeroZemory/quota-baton/main/install.ps1'
@@ -31,7 +36,7 @@ $installer = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/MeroZemor
 
 The installer verifies the release archive’s SHA-256 checksum and previews the new launchers. Confirm the changes to install the launchers and start the tray app at sign-in. Your existing `codex` and `claude` commands retain their settings.
 
-Open a new terminal. Repeat the login command for each ChatGPT subscription you want to use.
+For **Codex**, open a new terminal and run these commands. For **Claude Code**, skip to [Claude sign-in](#claude-sign-in).
 
 ```powershell
 quota-baton accounts login codex
@@ -43,21 +48,26 @@ Send a prompt, then double-click the tray icon. In **Overview**, select **Group 
 
 **Want the tray in English?** Open **설정 → 모든 설정… → 화면**, select **English** under **표시 언어** and click **저장**. You can also change notifications, the theme and placement for new sessions in **All settings** without restarting. The installer’s `-Lang en` flag only changes its own prompts.
 
-<details>
-<summary>Use Claude Code with a subscription</summary>
+### Claude sign-in
 
 Read the [credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) before connecting. In the tray, add a Claude account and choose **Copy URL** or **Open browser**. You can also run `quota-baton accounts login claude` from a terminal. Start the CLI with `claude-qb`. You can leave paid API access off.
 
 On a fresh install, `claude-qb` requests a one-hour prompt cache for the main conversation unless you’ve set a cache lifetime yourself. It leaves subagent settings alone. To use the client default, run `quota-baton wire --cache-only --claude-main-cache-ttl default --apply`. See the [cache settings guide in Korean](docs/user-guide.md#claude-qb-주-대화의-1시간-캐시).
-
-</details>
 
 <details>
 <summary>Update, uninstall or install manually</summary>
 
 Rerun the installer to update quota-baton in `%LOCALAPPDATA%\Programs\quota-baton`. [uninstall.ps1](uninstall.ps1) keeps your account data unless you add `-RemoveData`.
 
-For a manual installation, extract a [Windows release](https://github.com/MeroZemory/quota-baton/releases) or run `cargo build --release --workspace` with Rust 1.93+ and MSVC. Put both executables on your `PATH`. Start `quota-baton-tray.exe` to run the core, preview changes with `quota-baton wire` and apply them with `quota-baton wire --apply`. Undo with `quota-baton unwire --apply`.
+For a manual installation, extract a [Windows release](https://github.com/MeroZemory/quota-baton/releases) or run `cargo build --release --workspace` with Rust 1.93+ and MSVC. Put both executables on your `PATH`. Start `quota-baton-tray.exe` to run the core. Preview the command for the clients you use.
+
+| Clients | Preview |
+|---|---|
+| Codex | `quota-baton wire --codex-mode dedicated --claude-mode none` |
+| Claude Code | `quota-baton wire --codex-mode none --claude-mode dedicated` |
+| Both | `quota-baton wire --codex-mode dedicated --claude-mode dedicated` |
+
+Review the preview and repeat the same command with `--apply`. Undo with `quota-baton unwire --apply`.
 
 </details>
 
@@ -184,15 +194,15 @@ In the tray, open **Settings → All settings… → Subscriptions** and choose 
 
 For file-based configuration, under `[accounts."<account-id>"]` in `config.toml`, set `reserve_5h = 20` to keep 20% of the five-hour allowance or `reserve_7d = 10` to keep 10% of the weekly allowance. Both default to zero.
 
-If you set a reserve, the proxy checks that limit before routing requests. When the remaining quota reaches the reserve or there’s no recent reading, the proxy stops sending requests to that account. In-flight requests, delayed usage reports and usage outside quota-baton can still reduce the balance below the reserve.
+If you set a reserve, the proxy checks that limit before routing requests. The proxy stops using the account at the reserve or if it can’t verify the current balance. It treats an idle window as full when the last known reset has passed or a fresh snapshot shows no active window. In-flight requests, delayed usage reports and usage outside quota-baton can still reduce the balance below the reserve.
 
 ## Optional Claude API fallback on Windows
 
-If you want Claude Code to keep working after subscriptions run out, choose **Add Claude API key** in the tray. The key appears under Claude with its own status and estimated daily spend. It starts off. Enter a daily limit in USD and confirm paid use to enable it. This permission covers existing and new conversations. A long conversation can be expensive to send again. Each new request tries subscriptions first.
+If you want Claude Code to keep working after subscriptions run out, choose **Add Claude API key** in the tray. The key appears under Claude with its own status and estimated daily spend. It starts off. Enter a daily limit in USD and confirm paid use to enable it. This permission covers existing and new conversations. A long conversation can be expensive to send again. Each new request tries subscriptions first. Sessions pinned to an account and sessions in `strict` mode cannot switch to a paid key.
 
-The daily and lifetime limits apply across keys for the same Anthropic organization on this PC. The lowest configured limit wins, including limits on disabled keys. QB reserves the estimated maximum cost before sending a request. It may decline a request even when some budget remains. Choose the key in the tray to stop new paid requests immediately.
+Keys for the same Anthropic organization share daily and lifetime limits within one quota-baton data directory. Each separate `QB_HOME` has its own budget. The lowest configured limit wins, including limits on disabled keys. quota-baton reserves the estimated maximum cost before sending a request. It may decline a request even when some budget remains. Choose the key in the tray to stop new paid requests immediately.
 
-**Check funding in the [Claude Console](https://platform.claude.com/spending/billing).** QB cannot tell which balance paid for a request. [Subscriber API credits](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers) exclude Claude Code. Purchased funds or automatic reload may be used. A blocked key in the tray means QB has stopped sending paid requests. The key may still work in other apps. QB estimates can differ from your invoice. Requests sent directly by other apps are outside QB’s spending limits and estimates. See the [Windows guide](docs/user-guide.md#claude-api-키) for limits and recovery.
+**Check funding in the [Claude Console](https://platform.claude.com/spending/billing).** quota-baton cannot tell which balance paid for a request. [Subscriber API credits](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers) exclude Claude Code. Purchased funds or automatic reload may be used. A blocked key in the tray means quota-baton has stopped sending paid requests. The key may still work in other apps. The estimate can differ from your invoice. Requests sent directly by other apps are outside quota-baton’s spending limits and estimates. See the [Windows guide](docs/user-guide.md#claude-api-키) for limits and recovery.
 
 ## Paid credits in Codex
 
