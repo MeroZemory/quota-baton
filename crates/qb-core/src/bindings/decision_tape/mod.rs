@@ -486,6 +486,7 @@ pub(super) fn observe_choice(
                 .is_some_and(|f| f.load(Ordering::Acquire));
         let mut order: Vec<_> = candidates.iter().map(|c| c.account.id.as_str()).collect();
         order.sort_unstable();
+        let spread = table.spread_threshold_snapshot();
         let reads = candidates
             .iter()
             .map(|c| {
@@ -513,7 +514,7 @@ pub(super) fn observe_choice(
                     usage: m.usage.is_finite().then_some(m.usage),
                     active: table.active_sessions_in(d, &c.account.id, now),
                     reserved: table.reserved_in(d, &c.account.id, key.map(group), now),
-                    threshold: table.spread_threshold_for(&c.account.id),
+                    threshold: spread.for_account(&c.account.id),
                     pacing: d.pacing.get(&c.account.id).copied().unwrap_or(false),
                     capped: placement_capped(c, d, &table.config, now),
                     placed: placement_evidence(c, d, now).1,
@@ -673,14 +674,15 @@ impl BindingTable {
         let digest = |value: &Value| -> Result<String> {
             Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
         };
+        let spread = self.spread_threshold_snapshot();
+        let mut config = self.config.clone();
+        config.spread_threshold = spread.default;
         Ok(InitialImage {
             schema: 2,
             bindings_sha256: digest(&serde_json::to_value(snapshot(&d))?)?,
             policies_sha256: digest(&self.policies.list())?,
-            routing_sha256: digest(&serde_json::to_value(&self.config)?)?,
-            thresholds_sha256: digest(&serde_json::to_value(
-                &*self.thresholds.lock().unwrap_or_else(|e| e.into_inner()),
-            )?)?,
+            routing_sha256: digest(&serde_json::to_value(&config)?)?,
+            thresholds_sha256: digest(&serde_json::to_value(&spread.overrides)?)?,
             outside_sha256: digest(&serde_json::json!({
                 "used": &d.outside_used,
                 "unknown": d.outside_unknown,

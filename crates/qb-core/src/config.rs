@@ -598,9 +598,13 @@ impl Config {
             }
             Err(error) => return Err(error.into()),
         };
+        Self::parse_text(&text)
+    }
+
+    pub(crate) fn parse_text(text: &str) -> anyhow::Result<Self> {
         // 파싱 오류에 설정 원문이 포함되지 않도록 외부 오류는 고정 문구로 제한한다.
         let mut value: toml::Value =
-            toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid config.toml"))?;
+            toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid config.toml"))?;
         for key in clamp_numeric_bounds(&mut value) {
             config_warning("config_value_clamped", &key);
         }

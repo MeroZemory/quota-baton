@@ -2292,22 +2292,55 @@ impl AccountRuntime {
         reserve_5h: Option<u8>,
         reserve_7d: Option<u8>,
     ) -> Result<Account, ()> {
+        self.change_with_reserves_revision(
+            id,
+            user_state,
+            label,
+            drain,
+            allow_credits,
+            reserve_5h,
+            reserve_7d,
+            None,
+        )
+        .await
+        .map_err(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn change_with_reserves_revision(
+        &self,
+        id: &str,
+        user_state: Option<UserState>,
+        label: Option<String>,
+        drain: Option<bool>,
+        allow_credits: Option<bool>,
+        reserve_5h: Option<u8>,
+        reserve_7d: Option<u8>,
+        revision: Option<String>,
+    ) -> Result<Account, crate::accounts::StoreError> {
+        use crate::accounts::StoreError;
         if reserve_5h.is_some_and(|v| v > 100) || reserve_7d.is_some_and(|v| v > 100) {
-            return Err(());
+            return Err(StoreError::InvalidData);
         }
         if label
             .as_ref()
             .is_some_and(|l| l.len() > 256 || l.chars().any(char::is_control))
         {
-            return Err(());
+            return Err(StoreError::InvalidData);
         }
         let store = self.store.clone();
         let id = id.to_owned();
         let obs = self.obs.clone();
         let notices = self.quota_notices.clone();
         let account = crate::boxes::spawn_blocking(move || {
-            store
-                .update_reserve_settings(&id, drain, allow_credits, reserve_5h, reserve_7d, |a| {
+            store.update_reserve_settings_revision(
+                &id,
+                drain,
+                allow_credits,
+                reserve_5h,
+                reserve_7d,
+                revision.as_deref(),
+                |a| {
                     if let Some(state) = user_state {
                         a.user_state = state;
                     }
@@ -2373,11 +2406,11 @@ impl AccountRuntime {
                         // Settings and observed health commit under the same store lock.
                         a.apply_health_signal(signal(), now);
                     }
-                })
-                .map_err(|_| ())
+                },
+            )
         })
         .await
-        .map_err(|_| ())??;
+        .map_err(|_| StoreError::Synchronization)??;
         Ok(account)
     }
 
@@ -2827,13 +2860,14 @@ impl AccountRuntime {
         bindings: &crate::bindings::BindingTable,
     ) -> Result<Vec<qb_proto::AdminAccount>, ()> {
         let mut views = self.account_views(Some(bindings)).await?;
+        let spread = bindings.spread_threshold_snapshot();
         for view in &mut views {
             let (count, last_used) = bindings.account_stats(&view.id);
             view.bound_sessions = count as u64;
             view.last_used_at = last_used.map(admin_view::time);
             let active = bindings.active_sessions(&view.id, Utc::now());
             view.active_sessions = active as u64;
-            view.spread_threshold = bindings.spread_threshold_for(&view.id) as u64;
+            view.spread_threshold = spread.for_account(&view.id) as u64;
         }
         Ok(views)
     }

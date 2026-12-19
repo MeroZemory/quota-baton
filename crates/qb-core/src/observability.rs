@@ -958,6 +958,10 @@ impl Observability {
         values.extend(warnings.iter().map(|(_, value)| value.clone()));
         values
     }
+    pub(crate) fn update_burst_threshold_warning(&self, excess: Option<u32>) {
+        *self.recent_burst.lock().unwrap_or_else(|e| e.into_inner()) =
+            excess.map(|count| (std::time::Instant::now(), Utc::now(), count));
+    }
     pub(crate) fn remember_burst(&self, observed_count: u32) {
         *self.recent_burst.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((std::time::Instant::now(), Utc::now(), observed_count));

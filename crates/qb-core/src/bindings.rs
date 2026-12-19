@@ -568,11 +568,23 @@ impl Data {
         self.revision = self.revision.wrapping_add(1);
     }
 }
+#[derive(Clone)]
+pub(crate) struct SpreadThresholds {
+    pub(crate) default: usize,
+    overrides: BTreeMap<String, usize>,
+}
+
+impl SpreadThresholds {
+    pub(crate) fn for_account(&self, id: &str) -> usize {
+        self.overrides.get(id).copied().unwrap_or(self.default)
+    }
+}
+
 pub struct BindingTable {
     pub policies: crate::routing::PolicyStore,
     path: PathBuf,
     config: RoutingConfig,
-    thresholds: Mutex<BTreeMap<String, usize>>,
+    thresholds: Mutex<SpreadThresholds>,
     data: Mutex<Data>,
     writer: Mutex<()>,
     mutations: Mutex<()>,
@@ -1497,8 +1509,11 @@ impl BindingTable {
         let table = Arc::new(Self {
             policies,
             path,
+            thresholds: Mutex::new(SpreadThresholds {
+                default: config.spread_threshold,
+                overrides: BTreeMap::new(),
+            }),
             config,
-            thresholds: Mutex::new(BTreeMap::new()),
             data: Mutex::new(data),
             writer: Mutex::new(()),
             mutations: Mutex::new(()),
@@ -1766,26 +1781,53 @@ impl BindingTable {
             .count()
     }
 
+    pub(crate) fn spread_threshold_snapshot(&self) -> SpreadThresholds {
+        self.thresholds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn spread_threshold(&self) -> usize {
-        self.config.spread_threshold
+        self.thresholds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .default
+    }
+
+    /// Install a global default and its account overrides as one settings change.
+    /// Mutations which compare thresholds more than once (e.g. overload marking)
+    /// finish before this change takes effect. Pure chooser snapshots capture both
+    /// values under the separate thresholds lock.
+    pub(crate) fn set_spread_thresholds<'a>(
+        &self,
+        default: Option<usize>,
+        overrides: impl IntoIterator<Item = (&'a str, Option<usize>)>,
+    ) -> SpreadThresholds {
+        let _mutation = self.mutations.lock().unwrap_or_else(|e| e.into_inner());
+        let mut thresholds = self.thresholds.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(default) = default {
+            thresholds.default = default.max(1);
+        }
+        for (id, threshold) in overrides {
+            if let Some(threshold) = threshold {
+                thresholds.overrides.insert(id.to_owned(), threshold.max(1));
+            } else {
+                thresholds.overrides.remove(id);
+            }
+        }
+        thresholds.clone()
     }
 
     pub fn set_account_threshold(&self, id: &str, threshold: Option<usize>) {
-        let mut thresholds = self.thresholds.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(threshold) = threshold {
-            thresholds.insert(id.to_owned(), threshold.max(1));
-        } else {
-            thresholds.remove(id);
-        }
+        self.set_spread_thresholds(None, [(id, threshold)]);
     }
 
     pub fn spread_threshold_for(&self, id: &str) -> usize {
         self.thresholds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .copied()
-            .unwrap_or(self.config.spread_threshold)
+            .for_account(id)
     }
 
     pub fn note_client_rate(

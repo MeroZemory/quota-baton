@@ -285,6 +285,43 @@ impl RelayState {
         Ok(self)
     }
 
+    pub(crate) fn live_settings(
+        &self,
+        patch: Option<&crate::settings_live::SettingsPatch>,
+    ) -> Result<crate::settings_live::SettingsSnapshot, crate::settings_live::SettingsError> {
+        use crate::settings_live::{RuntimeSettings, SettingsError};
+        if self.is_draining() {
+            return Err(SettingsError::Unavailable);
+        }
+        self.store.live_settings(patch, |snapshot| {
+            let spread = if let Some(patch) = patch {
+                self.bindings.set_spread_thresholds(
+                    patch.spread_threshold,
+                    patch
+                        .accounts
+                        .iter()
+                        .map(|(id, settings)| (id.as_str(), settings.spread_threshold)),
+                )
+            } else {
+                self.bindings.spread_threshold_snapshot()
+            };
+            let mut burst = self.burst.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(threshold) = patch.and_then(|p| p.burst_new_sessions) {
+                let excess = burst.set_threshold(threshold, Instant::now());
+                self.observability.update_burst_threshold_warning(excess);
+            }
+            snapshot.runtime = Some(RuntimeSettings {
+                burst_new_sessions: burst.threshold(),
+                spread_threshold: spread.default,
+                account_spread_thresholds: snapshot
+                    .accounts
+                    .keys()
+                    .map(|id| (id.clone(), spread.for_account(id)))
+                    .collect(),
+            });
+        })
+    }
+
     pub(crate) fn recent_warnings(
         &self,
     ) -> Vec<qb_proto::admin_warning::AdminWarning<chrono::DateTime<chrono::Utc>>> {
@@ -1787,13 +1824,9 @@ impl RelayState {
                         if event.reason == "new"
                             && let Some(client) = completion.burst_client
                         {
-                            let (crossed, excess) = {
-                                let mut tracker =
-                                    self.burst.lock().unwrap_or_else(|e| e.into_inner());
-                                let crossed =
-                                    tracker.new_placement(Instant::now(), client, &event.key);
-                                (crossed, tracker.excess(client))
-                            };
+                            let mut tracker = self.burst.lock().unwrap_or_else(|e| e.into_inner());
+                            let crossed = tracker.new_placement(Instant::now(), client, &event.key);
+                            let excess = tracker.excess(client);
                             if let Some(count) = crossed {
                                 self.observability.burst_warning(count);
                             } else if let Some(count) = excess {

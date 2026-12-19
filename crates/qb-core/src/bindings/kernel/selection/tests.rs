@@ -7,6 +7,78 @@ use crate::routing::{Mode, On5hLimit, Settings};
 use std::sync::Arc;
 
 #[test]
+fn global_spread_update_changes_next_kernel_choice_and_preserves_override() {
+    let (_home, table) = table();
+    let mut data = Data::default();
+    let rows = [
+        crate::bindings::tests::candidate("spread-a", 10.0, 168, 5),
+        crate::bindings::tests::candidate("spread-b", 25.0, 168, 5),
+    ];
+    let now = Utc::now();
+    data.accounts
+        .entry("spread-a".into())
+        .or_default()
+        .recent
+        .insert((now, "claude:previous".into()));
+    let capture = || {
+        kernel_shell::selection_snapshot(
+            &table,
+            &data,
+            SelectionEntry::Ordered,
+            Provider::Claude,
+            Some("claude:new-spread"),
+            None,
+            None,
+            &rows,
+            &[],
+            None,
+            MoveObservations::untracked(),
+            None,
+            now,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    table.set_spread_thresholds(Some(1), [("spread-b", Some(1))]);
+    let before = capture();
+    assert_eq!(
+        select(&before).unwrap().decision.choice,
+        SelectionChoice::Selected {
+            account: "spread-b".into()
+        }
+    );
+    let spread = table.set_spread_thresholds(Some(2), []);
+    assert_eq!(spread.default, 2);
+    assert_eq!(spread.for_account("spread-a"), 2);
+    assert_eq!(spread.for_account("spread-b"), 1);
+    assert_eq!(table.spread_threshold(), 2);
+    assert_eq!(table.spread_threshold_for("spread-b"), 1);
+    let after = capture();
+    let metrics = &after.selection.as_ref().unwrap().metrics;
+    assert_eq!(metrics.config.spread_threshold, 2);
+    assert_eq!(metrics.thresholds["spread-b"], 1);
+    assert_eq!(
+        select(&after).unwrap().decision.choice,
+        SelectionChoice::Selected {
+            account: "spread-a".into()
+        }
+    );
+    assert_eq!(
+        select(&before).unwrap().decision.choice,
+        SelectionChoice::Selected {
+            account: "spread-b".into()
+        }
+    );
+    table.set_spread_thresholds(Some(3), [("spread-b", None)]);
+    assert_eq!(table.spread_threshold_for("spread-b"), 3);
+    // A previously captured runtime view stays coherent after another edit.
+    assert_eq!(spread.default, 2);
+    assert_eq!(spread.for_account("spread-b"), 1);
+}
+
+#[test]
 fn r21_measured_room_changes_only_measured_placement_and_replays_raw_facts() {
     use crate::bindings::kernel::selection_capacity::{
         CapacityFacts, CapacitySample, WindowSamples,

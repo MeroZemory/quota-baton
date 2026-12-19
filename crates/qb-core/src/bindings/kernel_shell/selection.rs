@@ -229,6 +229,9 @@ pub(in crate::bindings) fn snapshot(
             .entry(candidate.account.id.clone())
             .or_insert_with(|| row(candidate));
     }
+    let spread = table.spread_threshold_snapshot();
+    let mut config = table.config.clone();
+    config.spread_threshold = spread.default;
     let selection = SelectionInputs {
         entry,
         provider,
@@ -279,17 +282,15 @@ pub(in crate::bindings) fn snapshot(
                             .collect()
                     }),
             ),
-            config: table.config.clone(),
+            config,
             recent,
             idle_placements: activity_groups
                 .iter()
                 .filter(|key| launch::idle_placement(d, key))
                 .cloned()
                 .collect(),
-            thresholds: table
-                .thresholds
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
+            thresholds: spread
+                .overrides
                 .iter()
                 .filter(|(id, _)| activity_accounts.contains(*id))
                 .map(|(id, value)| (id.clone(), *value))

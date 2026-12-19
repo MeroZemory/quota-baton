@@ -1,0 +1,536 @@
+//! Owner-only edits of settings that have an explicit runtime consumer.
+use std::{collections::BTreeMap, path::Path};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
+
+use crate::{accounts::StoreError, config::Config};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Light,
+    Dark,
+    System,
+}
+
+impl Theme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Ko,
+    En,
+}
+
+impl Language {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ko => "ko",
+            Self::En => "en",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSettings {
+    #[serde(deserialize_with = "deserialize_spread")]
+    pub spread_threshold: Option<usize>,
+}
+
+// The key must be present. JSON null explicitly removes the override.
+fn deserialize_spread<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    Option::<usize>::deserialize(deserializer)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsSnapshot {
+    pub revision: String,
+    pub theme: Theme,
+    pub language: Language,
+    pub burst_new_sessions: u32,
+    pub spread_threshold: usize,
+    pub accounts: BTreeMap<String, AccountSettings>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub runtime: Option<RuntimeSettings>,
+}
+
+/// Values actually used by the running core, including the effective (inherited
+/// or overridden) spread threshold for each account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeSettings {
+    pub burst_new_sessions: u32,
+    pub spread_threshold: usize,
+    pub account_spread_thresholds: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsPatch {
+    pub revision: String,
+    pub theme: Option<Theme>,
+    pub language: Option<Language>,
+    pub burst_new_sessions: Option<u32>,
+    pub spread_threshold: Option<usize>,
+    #[serde(default)]
+    pub accounts: BTreeMap<String, AccountSettings>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("Settings changed; reload and try again")]
+    Conflict,
+    #[error("Invalid settings")]
+    Invalid,
+    #[error("Settings unavailable")]
+    Unavailable,
+}
+
+impl From<StoreError> for SettingsError {
+    fn from(_: StoreError) -> Self {
+        Self::Unavailable
+    }
+}
+
+/// No textual config, including TOML parse diagnostics, leaves this module.
+pub(crate) fn checked_read(home: &Path) -> Result<Option<String>, SettingsError> {
+    // Refuse redirecting the settings writer through a home directory alias.
+    for ancestor in home.ancestors().filter(|path| !path.as_os_str().is_empty()) {
+        let metadata =
+            std::fs::symlink_metadata(ancestor).map_err(|_| SettingsError::Unavailable)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || crate::platform::metadata_is_reparse(&metadata)
+        {
+            return Err(SettingsError::Unavailable);
+        }
+    }
+    crate::platform::read_takeover_bytes(&home.join("config.toml"))?
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| SettingsError::Invalid))
+        .transpose()
+}
+
+pub(crate) fn revision(text: Option<&str>) -> String {
+    match text {
+        Some(text) => format!("{:x}", Sha256::digest(text.as_bytes())),
+        None => "missing".into(),
+    }
+}
+
+pub(crate) fn read_snapshot(
+    home: &Path,
+    account_ids: &[String],
+) -> Result<(Option<String>, SettingsSnapshot), SettingsError> {
+    let original = checked_read(home)?;
+    let config = match original.as_deref() {
+        Some(text) => Config::parse_text(text).map_err(|_| SettingsError::Invalid)?,
+        None => Config::default(),
+    };
+    let settings = SettingsSnapshot {
+        revision: revision(original.as_deref()),
+        theme: match config.tray.theme {
+            crate::config::TrayTheme::Light => Theme::Light,
+            crate::config::TrayTheme::Dark => Theme::Dark,
+            crate::config::TrayTheme::System => Theme::System,
+        },
+        language: match config.ui.language {
+            crate::config::UiLanguage::Ko => Language::Ko,
+            crate::config::UiLanguage::En => Language::En,
+        },
+        burst_new_sessions: config.tray.burst_new_sessions,
+        spread_threshold: config.routing.spread_threshold,
+        accounts: account_ids
+            .iter()
+            .map(|id| {
+                let spread_threshold = config
+                    .accounts
+                    .get(id)
+                    .and_then(|account| account.spread_threshold);
+                (id.clone(), AccountSettings { spread_threshold })
+            })
+            .collect(),
+        runtime: None,
+    };
+    Ok((original, settings))
+}
+
+fn table<'a>(
+    parent: &'a mut dyn TableLike,
+    name: &str,
+) -> Result<&'a mut dyn TableLike, SettingsError> {
+    parent
+        .entry(name)
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or(SettingsError::Invalid)
+}
+
+fn put(table: &mut dyn TableLike, key: &str, mut value: Value) {
+    if let Some(previous) = table.get(key).and_then(Item::as_value) {
+        *value.decor_mut() = previous.decor().clone();
+    }
+    table.insert(key, Item::Value(value));
+}
+
+pub(crate) fn prepare_edit(
+    original: Option<&str>,
+    mut snapshot: SettingsSnapshot,
+    patch: &SettingsPatch,
+    account_defaults: &BTreeMap<String, crate::config::AccountConfig>,
+) -> Result<(String, SettingsSnapshot), SettingsError> {
+    if snapshot.revision != patch.revision {
+        return Err(SettingsError::Conflict);
+    }
+    if patch
+        .spread_threshold
+        .is_some_and(|v| v == 0 || i64::try_from(v).is_err())
+    {
+        return Err(SettingsError::Invalid);
+    }
+    for (id, account) in &patch.accounts {
+        if !snapshot.accounts.contains_key(id)
+            || account
+                .spread_threshold
+                .is_some_and(|v| v == 0 || i64::try_from(v).is_err())
+        {
+            return Err(SettingsError::Invalid);
+        }
+    }
+    let mut doc: DocumentMut = original
+        .unwrap_or_default()
+        .parse()
+        .map_err(|_| SettingsError::Invalid)?;
+    if let Some(theme) = patch.theme {
+        put(
+            table(doc.as_table_mut(), "tray")?,
+            "theme",
+            Value::from(theme.as_str()),
+        );
+        snapshot.theme = theme;
+    }
+    if let Some(language) = patch.language {
+        put(
+            table(doc.as_table_mut(), "ui")?,
+            "language",
+            Value::from(language.as_str()),
+        );
+        snapshot.language = language;
+    }
+    if let Some(threshold) = patch.burst_new_sessions {
+        put(
+            table(doc.as_table_mut(), "tray")?,
+            "burst_new_sessions",
+            Value::from(i64::from(threshold)),
+        );
+        snapshot.burst_new_sessions = threshold;
+    }
+    if let Some(threshold) = patch.spread_threshold {
+        put(
+            table(doc.as_table_mut(), "routing")?,
+            "spread_threshold",
+            Value::from(threshold as i64),
+        );
+        snapshot.spread_threshold = threshold;
+    }
+    for (id, account) in &patch.accounts {
+        let exists = doc
+            .get("accounts")
+            .and_then(Item::as_table_like)
+            .and_then(|accounts| accounts.get(id))
+            .is_some();
+        if exists || account.spread_threshold.is_some() {
+            let account_table = table(table(doc.as_table_mut(), "accounts")?, id)?;
+            if !exists {
+                // Creating an account config section also activates its other
+                // defaults at startup. Preserve the existing durable metadata.
+                let defaults = account_defaults.get(id).ok_or(SettingsError::Invalid)?;
+                if defaults.drain {
+                    put(account_table, "drain", Value::from(true));
+                }
+                if defaults.allow_credits {
+                    put(account_table, "allow_credits", Value::from(true));
+                }
+                if defaults.reserve_5h != 0 {
+                    put(
+                        account_table,
+                        "reserve_5h",
+                        Value::from(i64::from(defaults.reserve_5h)),
+                    );
+                }
+                if defaults.reserve_7d != 0 {
+                    put(
+                        account_table,
+                        "reserve_7d",
+                        Value::from(i64::from(defaults.reserve_7d)),
+                    );
+                }
+            }
+            match account.spread_threshold {
+                Some(threshold) => put(
+                    account_table,
+                    "spread_threshold",
+                    Value::from(threshold as i64),
+                ),
+                None => {
+                    account_table.remove("spread_threshold");
+                }
+            }
+        }
+        snapshot.accounts.insert(id.clone(), account.clone());
+    }
+    let updated = doc.to_string();
+    // Validate the candidate with the same parser startup uses. An inline or
+    // dotted TOML representation must round-trip before it can be persisted.
+    let candidate = Config::parse_text(&updated).map_err(|_| SettingsError::Invalid)?;
+    if patch.theme.is_some_and(|theme| {
+        !matches!(
+            (theme, candidate.tray.theme),
+            (Theme::Light, crate::config::TrayTheme::Light)
+                | (Theme::Dark, crate::config::TrayTheme::Dark)
+                | (Theme::System, crate::config::TrayTheme::System)
+        )
+    }) || patch.language.is_some_and(|language| {
+        !matches!(
+            (language, candidate.ui.language),
+            (Language::Ko, crate::config::UiLanguage::Ko)
+                | (Language::En, crate::config::UiLanguage::En)
+        )
+    }) || patch
+        .burst_new_sessions
+        .is_some_and(|threshold| threshold != candidate.tray.burst_new_sessions)
+        || patch
+            .spread_threshold
+            .is_some_and(|threshold| threshold != candidate.routing.spread_threshold)
+        || patch.accounts.iter().any(|(id, account)| {
+            candidate
+                .accounts
+                .get(id)
+                .and_then(|entry| entry.spread_threshold)
+                != account.spread_threshold
+        })
+    {
+        return Err(SettingsError::Invalid);
+    }
+    snapshot.revision = revision(Some(&updated));
+    Ok((updated, snapshot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(original: &str) -> SettingsSnapshot {
+        SettingsSnapshot {
+            revision: revision(Some(original)),
+            theme: Theme::Light,
+            language: Language::Ko,
+            burst_new_sessions: 30,
+            spread_threshold: 5,
+            accounts: BTreeMap::from([(
+                "synthetic".into(),
+                AccountSettings {
+                    spread_threshold: Some(4),
+                },
+            )]),
+            runtime: None,
+        }
+    }
+
+    #[test]
+    fn live_store_rejects_stale_edits_and_never_opens_a_redirected_config() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".sandbox/live-settings-fixtures");
+        std::fs::create_dir_all(&base).unwrap();
+        let home = qb_testkit::fixture::home_in(base).unwrap();
+        let store = crate::accounts::AccountStore::acquire(home.path()).unwrap();
+        let initial = store.live_settings(None, |_| {}).unwrap();
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": initial.revision, "burst_new_sessions":42
+        }))
+        .unwrap();
+        let mut applied = false;
+        let saved = store
+            .live_settings(Some(&patch), |snapshot| {
+                assert_eq!(
+                    Config::load(home.path()).unwrap().tray.burst_new_sessions,
+                    42
+                );
+                assert_eq!(snapshot.burst_new_sessions, 42);
+                applied = true;
+            })
+            .unwrap();
+        assert!(applied);
+        assert!(matches!(
+            store.live_settings(Some(&patch), |_| panic!("stale edit applied")),
+            Err(SettingsError::Conflict)
+        ));
+        assert_ne!(saved.revision, patch.revision);
+        let stale_external: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": saved.revision, "theme":"dark"
+        }))
+        .unwrap();
+        let path = home.path().join("config.toml");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let external = format!("{original}\n# an external user edit\n");
+        qb_testkit::fixture::write_private(&path, external.as_bytes()).unwrap();
+        assert!(matches!(
+            store.live_settings(Some(&stale_external), |_| panic!(
+                "external edit overwritten"
+            )),
+            Err(SettingsError::Conflict)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        std::fs::remove_file(&path).unwrap();
+        // A directory at the config path is refused on either platform.
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            store
+                .live_settings(None, |_| panic!("unsafe path accepted"))
+                .is_err()
+        );
+        assert!(path.is_dir());
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&path).unwrap();
+            let outside = home.path().join("synthetic-target");
+            qb_testkit::fixture::write_private(&outside, external.as_bytes()).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(
+                store
+                    .live_settings(None, |_| panic!("symlink accepted"))
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(outside).unwrap(), external);
+        }
+        drop(store);
+    }
+
+    #[test]
+    fn global_spread_edit_preserves_account_override_and_routing_comments() {
+        let original = "[routing]\nspread_threshold = 5 # default spread\ngate_5h_pct = 91.0 # keep\n[accounts.synthetic]\nspread_threshold = 4 # per account\n";
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": revision(Some(original)), "spread_threshold": 8
+        }))
+        .unwrap();
+        let (edited, state) =
+            prepare_edit(Some(original), snapshot(original), &patch, &BTreeMap::new()).unwrap();
+        assert!(edited.contains("spread_threshold = 8 # default spread"));
+        assert!(edited.contains("gate_5h_pct = 91.0 # keep"));
+        assert!(edited.contains("spread_threshold = 4 # per account"));
+        let config = Config::parse_text(&edited).unwrap();
+        assert_eq!(config.routing.spread_threshold, 8);
+        assert_eq!(config.accounts["synthetic"].spread_threshold, Some(4));
+        assert_eq!(state.spread_threshold, 8);
+        assert_eq!(state.accounts["synthetic"].spread_threshold, Some(4));
+        let invalid: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": revision(Some(original)), "spread_threshold": 0
+        }))
+        .unwrap();
+        assert!(matches!(
+            prepare_edit(
+                Some(original),
+                snapshot(original),
+                &invalid,
+                &BTreeMap::new()
+            ),
+            Err(SettingsError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn valid_edits_preserve_comments_and_unedited_fields() {
+        let original = "# header\n[tray]\ntheme = 'light' # current\n[accounts.synthetic]\nreserve_5h = 27 # keep\nspread_threshold = 4\n[other]\nfuture = true\n";
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": revision(Some(original)), "theme":"dark", "language":"en",
+            "burst_new_sessions":32, "accounts":{"synthetic":{"spread_threshold":null}}
+        }))
+        .unwrap();
+        let (edited, state) =
+            prepare_edit(Some(original), snapshot(original), &patch, &BTreeMap::new()).unwrap();
+        assert!(edited.contains("# header"));
+        assert!(edited.contains("# current"));
+        assert!(edited.contains("reserve_5h = 27 # keep"));
+        assert!(edited.contains("future = true"));
+        let config: Config = toml::from_str(&edited).unwrap();
+        assert_eq!(config.tray.theme, crate::config::TrayTheme::Dark);
+        assert_eq!(config.ui.language, crate::config::UiLanguage::En);
+        assert_eq!(config.tray.burst_new_sessions, 32);
+        assert_eq!(config.accounts["synthetic"].spread_threshold, None);
+        assert_eq!(state.revision, revision(Some(&edited)));
+    }
+
+    #[test]
+    fn new_override_preserves_legacy_metadata_and_null_does_not_create_section() {
+        let original = "# new account section absent\n";
+        let defaults = BTreeMap::from([(
+            "synthetic".into(),
+            crate::config::AccountConfig {
+                drain: true,
+                allow_credits: true,
+                reserve_5h: 20,
+                reserve_7d: 30,
+                ..Default::default()
+            },
+        )]);
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": revision(Some(original)), "accounts":{"synthetic":{"spread_threshold":2}}
+        }))
+        .unwrap();
+        let (edited, _) =
+            prepare_edit(Some(original), snapshot(original), &patch, &defaults).unwrap();
+        let config: Config = toml::from_str(&edited).unwrap();
+        let account = &config.accounts["synthetic"];
+        assert_eq!(account.spread_threshold, Some(2));
+        assert_eq!((account.reserve_5h, account.reserve_7d), (20, 30));
+        assert!(account.drain && account.allow_credits);
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": revision(Some(original)), "accounts":{"synthetic":{"spread_threshold":null}}
+        }))
+        .unwrap();
+        let (edited, _) =
+            prepare_edit(Some(original), snapshot(original), &patch, &defaults).unwrap();
+        assert!(!edited.contains("accounts"));
+        assert_eq!(edited, original);
+    }
+
+    #[test]
+    fn rejects_stale_revision_unknown_account_invalid_spread_and_unsupported_fields() {
+        let original = "";
+        for (rev, id, spread) in [
+            ("stale".into(), "synthetic", 2),
+            (revision(Some(original)), "unknown", 2),
+            (revision(Some(original)), "synthetic", 0),
+        ] {
+            let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+                "revision":rev, "accounts":{(id):{"spread_threshold":spread}}
+            }))
+            .unwrap();
+            assert!(
+                prepare_edit(Some(original), snapshot(original), &patch, &BTreeMap::new()).is_err()
+            );
+        }
+        for patch in [
+            serde_json::json!({"revision":"missing","theme":"invalid"}),
+            serde_json::json!({"revision":"missing","admin_port":5}),
+            serde_json::json!({"revision":"missing","accounts":{"synthetic":{}}}),
+        ] {
+            assert!(serde_json::from_value::<SettingsPatch>(patch).is_err());
+        }
+    }
+}

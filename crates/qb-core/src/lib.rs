@@ -40,6 +40,7 @@ pub fn reset_credit_display_choice(
 pub mod routing;
 pub mod service;
 pub mod session;
+pub mod settings_live;
 pub mod usage_forecast;
 pub mod usage_forecast_display;
 

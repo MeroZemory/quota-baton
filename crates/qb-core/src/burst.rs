@@ -47,6 +47,20 @@ impl BurstTracker {
         }
     }
 
+    pub(crate) fn threshold(&self) -> u32 {
+        self.threshold
+    }
+
+    pub(crate) fn set_threshold(&mut self, threshold: u32, now: Instant) -> Option<u32> {
+        self.expire(now);
+        self.threshold = threshold;
+        self.counts
+            .values()
+            .copied()
+            .filter(|count| *count > threshold)
+            .max()
+    }
+
     // Caller supplies monotonic time; expiry is lazy, also bounded while idle.
     pub(crate) fn expire(&mut self, now: Instant) {
         let now = self.last_now.map_or(now, |last| last.max(now));
@@ -106,6 +120,18 @@ impl BurstTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_threshold_preserves_rolling_counts() {
+        let mut tracker = BurstTracker::new(30);
+        let now = Instant::now();
+        assert_eq!(tracker.new_placement(now, [1; 32], "one"), None);
+        assert_eq!(tracker.new_placement(now, [1; 32], "two"), None);
+        assert_eq!(tracker.set_threshold(1, now), Some(2));
+        assert_eq!(tracker.excess([1; 32]), Some(2));
+        assert_eq!(tracker.set_threshold(2, now), None);
+        assert_eq!(tracker.new_placement(now, [1; 32], "three"), Some(3));
+    }
 
     #[test]
     fn threshold_is_strict_and_reports_observed_count() {

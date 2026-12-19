@@ -46,6 +46,8 @@ pub enum StoreError {
     CredentialHealthChange,
     #[error("account store synchronization failed")]
     Synchronization,
+    #[error("settings changed; reload and try again")]
+    SettingsConflict,
 }
 
 /// Why `DELETE /accounts/{id}` did not remove an account (R33).
@@ -143,29 +145,40 @@ impl AccountStore {
 
     fn write_settings_unlocked(
         &self,
-        id: &str,
+        account: &Account,
         drain: Option<bool>,
         allow_credits: Option<bool>,
         reserve_5h: Option<u8>,
         reserve_7d: Option<u8>,
-    ) -> Result<(), StoreError> {
+        previous: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let id = &account.id;
         self.path(id)?;
         let path = self.home().join("config.toml");
-        let mut value: toml_edit::DocumentMut = match crate::platform::read_config(self.home()) {
-            Ok(Some(text)) => text.parse().map_err(|_| StoreError::InvalidData)?,
-            Ok(None) => toml_edit::DocumentMut::new(),
-            Err(_) => return Err(StoreError::Io),
-        };
+        let mut value: toml_edit::DocumentMut = previous
+            .unwrap_or_default()
+            .parse()
+            .map_err(|_| StoreError::InvalidData)?;
         let accounts = value
             .entry("accounts")
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
             .as_table_like_mut()
             .ok_or(StoreError::InvalidData)?;
+        let new_section = !accounts.contains_key(id);
         let settings = accounts
             .entry(id)
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
             .as_table_like_mut()
             .ok_or(StoreError::InvalidData)?;
+        // A new TOML section activates defaults for all other account settings
+        // on startup. Persist pre-existing metadata for the unspecified fields.
+        let drain = drain.or_else(|| (new_section && account.drain).then_some(true));
+        let allow_credits =
+            allow_credits.or_else(|| (new_section && account.allow_credits).then_some(true));
+        let reserve_5h = reserve_5h
+            .or_else(|| (new_section && account.reserve_5h != 0).then_some(account.reserve_5h));
+        let reserve_7d = reserve_7d
+            .or_else(|| (new_section && account.reserve_7d != 0).then_some(account.reserve_7d));
         for (key, flag) in [("drain", drain), ("allow_credits", allow_credits)] {
             if let Some(flag) = flag {
                 let decor = settings
@@ -191,7 +204,70 @@ impl AccountStore {
             }
         }
         let bytes = value.to_string();
-        self.atomic_write(&path, bytes.as_bytes())
+        crate::config::Config::parse_text(&bytes).map_err(|_| StoreError::InvalidData)?;
+        if crate::settings_live::checked_read(self.home())
+            .map_err(|_| StoreError::Io)?
+            .as_deref()
+            != previous
+        {
+            return Err(StoreError::SettingsConflict);
+        }
+        self.atomic_write(&path, bytes.as_bytes())?;
+        Ok(bytes)
+    }
+
+    /// Caller holds the store transaction across reading, persistence and the
+    /// infallible live-setting callback. Other config writers share this gate.
+    pub(crate) fn live_settings(
+        &self,
+        patch: Option<&crate::settings_live::SettingsPatch>,
+        apply: impl FnOnce(&mut crate::settings_live::SettingsSnapshot),
+    ) -> Result<crate::settings_live::SettingsSnapshot, crate::settings_live::SettingsError> {
+        use crate::settings_live::{self, SettingsError};
+        let _guard = self.transaction()?;
+        if self.writes_stopped() {
+            return Err(SettingsError::Unavailable);
+        }
+        let accounts = Self::read_metadata_dir(&self.dir)?;
+        let ids = accounts
+            .iter()
+            .map(|account| account.id.clone())
+            .collect::<Vec<_>>();
+        let account_defaults = accounts
+            .into_iter()
+            .map(|account| {
+                (
+                    account.id,
+                    crate::config::AccountConfig {
+                        drain: account.drain,
+                        allow_credits: account.allow_credits,
+                        reserve_5h: account.reserve_5h,
+                        reserve_7d: account.reserve_7d,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let (original, mut snapshot) = settings_live::read_snapshot(self.home(), &ids)?;
+        if let Some(patch) = patch {
+            let (updated, result) = settings_live::prepare_edit(
+                original.as_deref(),
+                snapshot,
+                patch,
+                &account_defaults,
+            )?;
+            if settings_live::checked_read(self.home())? != original {
+                return Err(SettingsError::Conflict);
+            }
+            snapshot = result;
+            if original.as_deref().unwrap_or_default() != updated {
+                self.atomic_write(&self.home().join("config.toml"), updated.as_bytes())?;
+            } else {
+                snapshot.revision = settings_live::revision(original.as_deref());
+            }
+        }
+        apply(&mut snapshot);
+        Ok(snapshot)
     }
     // 조회와 미리보기는 실행 중인 코어의 lease를 빼앗지 않는다.
     pub fn list_metadata(home: &Path) -> Result<Vec<Account>, StoreError> {
@@ -448,12 +524,44 @@ impl AccountStore {
         reserve_7d: Option<u8>,
         update: impl FnOnce(&mut Account),
     ) -> Result<Account, StoreError> {
+        self.update_reserve_settings_revision(
+            id,
+            drain,
+            allow_credits,
+            reserve_5h,
+            reserve_7d,
+            None,
+            update,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_reserve_settings_revision(
+        &self,
+        id: &str,
+        drain: Option<bool>,
+        allow_credits: Option<bool>,
+        reserve_5h: Option<u8>,
+        reserve_7d: Option<u8>,
+        expected_revision: Option<&str>,
+        update: impl FnOnce(&mut Account),
+    ) -> Result<Account, StoreError> {
         if reserve_5h.is_some_and(|v| v > 100) || reserve_7d.is_some_and(|v| v > 100) {
             return Err(StoreError::InvalidData);
         }
         let _guard = self.transaction()?;
+        let checked = if let Some(expected) = expected_revision {
+            let previous =
+                crate::settings_live::checked_read(self.home()).map_err(|_| StoreError::Io)?;
+            if crate::settings_live::revision(previous.as_deref()) != expected {
+                return Err(StoreError::SettingsConflict);
+            }
+            Some(previous)
+        } else {
+            None
+        };
         self.before_mutation(BeforeAccountMutation::Settings { id });
-        self.read(id)?;
+        let account = self.read(id)?.account;
         if self.writes_stopped() {
             return Err(StoreError::LeaseUnavailable);
         }
@@ -464,12 +572,31 @@ impl AccountStore {
         {
             // Startup applies config over metadata. A refused metadata edit must
             // therefore restore the exact previous config, including comments.
-            let previous = crate::platform::read_config(self.home()).map_err(|_| StoreError::Io)?;
-            self.write_settings_unlocked(id, drain, allow_credits, reserve_5h, reserve_7d)?;
+            let previous = match checked {
+                Some(previous) => previous,
+                None => {
+                    crate::settings_live::checked_read(self.home()).map_err(|_| StoreError::Io)?
+                }
+            };
+            let written = self.write_settings_unlocked(
+                &account,
+                drain,
+                allow_credits,
+                reserve_5h,
+                reserve_7d,
+                previous.as_deref(),
+            )?;
             return match self.update_metadata_unlocked(id, update) {
                 Ok(account) => Ok(account),
                 Err(error) => {
                     let path = self.home().join("config.toml");
+                    if crate::settings_live::checked_read(self.home())
+                        .map_err(|_| StoreError::Io)?
+                        .as_deref()
+                        != Some(written.as_str())
+                    {
+                        return Err(StoreError::Io);
+                    }
                     match previous {
                         Some(text) => self.atomic_write(&path, text.as_bytes())?,
                         None => fs::remove_file(path).map_err(|_| StoreError::Io)?,
@@ -2406,6 +2533,46 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(events[0].starts_with("Settings"));
         assert!(events[1].starts_with("Metadata"));
+    }
+
+    #[test]
+    fn reserve_settings_revision_preserves_other_legacy_values_and_refuses_stale() {
+        let (_root, store, events) = n5a_hook_store();
+        let mut account = super::super::health::tests::fixture();
+        account.reserve_7d = 20;
+        account.drain = true;
+        n5a_seed_metadata(&store, &account);
+        let revision = crate::settings_live::revision(None);
+        store
+            .update_reserve_settings_revision(
+                &account.id,
+                None,
+                None,
+                Some(15),
+                None,
+                Some(&revision),
+                |a| a.reserve_5h = 15,
+            )
+            .unwrap();
+        let config = crate::config::Config::load(store.home()).unwrap();
+        let settings = &config.accounts[&account.id];
+        assert_eq!((settings.reserve_5h, settings.reserve_7d), (15, 20));
+        assert!(settings.drain);
+        let old_events = events.lock().unwrap().len();
+        assert!(matches!(
+            store.update_reserve_settings_revision(
+                &account.id,
+                None,
+                None,
+                Some(99),
+                None,
+                Some(&revision),
+                |_| panic!("stale mutation")
+            ),
+            Err(StoreError::SettingsConflict)
+        ));
+        assert_eq!(events.lock().unwrap().len(), old_events);
+        assert_eq!(store.read(&account.id).unwrap().account.reserve_5h, 15);
     }
 
     #[test]

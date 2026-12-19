@@ -170,6 +170,12 @@ fn runtime_router(state: RuntimeAdmin) -> Router {
                 "/admin/v1/routing",
                 axum::routing::get(routing_view).post(routing_update),
             )
+            .route(
+                "/admin/v1/settings",
+                axum::routing::get(settings_view)
+                    .patch(settings_update)
+                    .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            )
             .route("/admin/v1/routing/move-guard/clear", post(clear_move_guard))
             .route("/admin/v1/sessions", axum::routing::get(dashboard_sessions))
             .route(
@@ -307,6 +313,40 @@ enum RoutingUpdate {
         #[serde(default)]
         inherit: bool,
     },
+}
+
+async fn settings_view(State(state): State<RuntimeAdmin>) -> Response {
+    settings_reply(crate::boxes::spawn_blocking(move || state.relay.live_settings(None)).await)
+}
+
+async fn settings_update(
+    State(state): State<RuntimeAdmin>,
+    request: Result<Json<crate::settings_live::SettingsPatch>, JsonRejection>,
+) -> Response {
+    let Ok(Json(patch)) = request else {
+        return error(StatusCode::BAD_REQUEST, "Invalid settings");
+    };
+    settings_reply(
+        crate::boxes::spawn_blocking(move || state.relay.live_settings(Some(&patch))).await,
+    )
+}
+
+fn settings_reply(
+    result: Result<
+        Result<crate::settings_live::SettingsSnapshot, crate::settings_live::SettingsError>,
+        tokio::task::JoinError,
+    >,
+) -> Response {
+    use crate::settings_live::SettingsError;
+    match result {
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Err(SettingsError::Conflict)) => error(
+            StatusCode::CONFLICT,
+            "Settings changed; reload and try again",
+        ),
+        Ok(Err(SettingsError::Invalid)) => error(StatusCode::BAD_REQUEST, "Invalid settings"),
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, "Settings unavailable"),
+    }
 }
 
 async fn routing_view(State(state): State<RuntimeAdmin>) -> Response {
@@ -633,6 +673,7 @@ struct AccountPatch {
     allow_credits: Option<bool>,
     reserve_5h: Option<u8>,
     reserve_7d: Option<u8>,
+    revision: Option<String>,
 }
 
 async fn account_action(
@@ -905,7 +946,7 @@ async fn change_account(
     match state
         .relay
         .accounts
-        .change_with_reserves(
+        .change_with_reserves_revision(
             &id,
             user_state,
             patch.label,
@@ -913,6 +954,7 @@ async fn change_account(
             patch.allow_credits,
             patch.reserve_5h,
             patch.reserve_7d,
+            patch.revision,
         )
         .await
     {
@@ -939,7 +981,11 @@ async fn change_account(
             })
             .into_response()
         }
-        Err(()) => error(StatusCode::INTERNAL_SERVER_ERROR, "Account update failed"),
+        Err(crate::accounts::StoreError::SettingsConflict) => error(
+            StatusCode::CONFLICT,
+            "Settings changed; reload and try again",
+        ),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Account update failed"),
     }
 }
 
