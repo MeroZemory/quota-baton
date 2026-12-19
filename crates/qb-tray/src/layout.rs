@@ -37,6 +37,7 @@ pub mod v2_render;
 pub mod v2_session;
 #[cfg(windows)]
 pub mod v2_text;
+pub mod weekly_goal;
 
 #[cfg(windows)]
 pub mod native_render;

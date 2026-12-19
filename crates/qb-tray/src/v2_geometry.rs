@@ -272,6 +272,7 @@ pub struct RowBox {
 }
 #[derive(Debug, Clone)]
 pub struct UsageLineBox {
+    pub goal: Option<GoalMarker>,
     pub credit_markers: Vec<CreditMarker>,
     pub line: Rect,
     pub reset: Option<Rect>,
@@ -1347,12 +1348,14 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                     bar = Some(track);
                     bar_fill = fill;
                 }
+                let credit_markers = credit_markers(
+                    track,
+                    item.window.pace_remaining(row.projected_at),
+                    &row.credit_paces(&item.window, row.projected_at),
+                );
                 usage_lines.push(UsageLineBox {
-                    credit_markers: credit_markers(
-                        track,
-                        item.window.pace_remaining(row.projected_at),
-                        &row.credit_paces(&item.window, row.projected_at),
-                    ),
+                    goal: goal_marker(track, item.window.goal.as_ref(), &credit_markers),
+                    credit_markers,
                     line: text,
                     reset: reset_box,
                     bar: track,
@@ -1365,6 +1368,7 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                 let track = r(16., top + 20., 344., top + 24.);
                 bar = Some(track);
                 usage_lines.push(UsageLineBox {
+                    goal: None,
                     credit_markers: Vec::new(),
                     line: usage.unwrap(),
                     reset: None,
@@ -2227,6 +2231,56 @@ pub(crate) fn pace_marker(bar: Rect, fraction: f32) -> (Rect, Rect) {
     )
 }
 
+/// The triangle sits above the track. Even a coincident white tick or
+/// reset-credit marker remains visible through the body of the bar.
+#[derive(Clone, Debug)]
+pub struct GoalMarker {
+    pub hit: Rect,
+    pub tooltip: String,
+}
+
+impl GoalMarker {
+    /// Opaque border first, then the four teal rows, in DIPs.
+    pub(crate) fn bands(&self) -> impl Iterator<Item = (Rect, bool)> {
+        let x = (self.hit.left + self.hit.right) / 2.;
+        let y = self.hit.top;
+        [
+            (0., 5.),
+            (1., 5.),
+            (2., 4.),
+            (3., 3.),
+            (4., 2.),
+            (5., 1.),
+            (1., 4.),
+            (2., 3.),
+            (3., 2.),
+            (4., 1.),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(move |(i, (dy, half))| (r(x - half, y + dy, x + half, y + dy + 1.), i >= 6))
+    }
+}
+
+pub(crate) fn goal_marker(
+    bar: Rect,
+    goal: Option<&crate::weekly_goal::Pace>,
+    credits: &[CreditMarker],
+) -> Option<GoalMarker> {
+    let goal = goal?;
+    let x = (bar.left + ((bar.right - bar.left) * goal.fraction).round())
+        .clamp(bar.left + 2., bar.right - 2.);
+    let hit = r(x - 5., bar.top - 5., x + 5., bar.bottom);
+    let mut tooltip = goal.tooltip.clone();
+    for c in credits {
+        if c.hit.left < hit.right && hit.left < c.hit.right {
+            tooltip.push('\n');
+            tooltip.push_str(&c.tooltip);
+        }
+    }
+    Some(GoalMarker { hit, tooltip })
+}
+
 #[derive(Clone, Debug)]
 pub struct CreditMarker {
     pub edge: Rect,
@@ -2504,6 +2558,9 @@ fn shift_row(row: &mut RowBox, dy: f32) {
             shift(reset, dy);
         }
         shift(&mut line.bar, dy);
+        if let Some(goal) = &mut line.goal {
+            shift(&mut goal.hit, dy);
+        }
         for m in &mut line.credit_markers {
             shift(&mut m.edge, dy);
             shift(&mut m.tick, dy);
@@ -2693,6 +2750,31 @@ mod tests {
                 assert!(m.edge.left >= bar.left && m.edge.right <= bar.right);
                 assert_eq!(m.tooltip, "A\nB");
             }
+        }
+    }
+
+    #[test]
+    fn weekly_goal_preserves_credit_tooltip_and_tick_at_both_widths() {
+        for width in [64., 328.] {
+            let track = r(16., 24., 16. + width, 28.);
+            let credits = credit_markers(
+                track,
+                Some(0.5),
+                &[v2::CreditPace {
+                    fraction: 0.5,
+                    tooltip: "credit".into(),
+                }],
+            );
+            let goal = crate::weekly_goal::Pace {
+                fraction: 0.5,
+                tooltip: "weekly".into(),
+            };
+            let m = goal_marker(track, Some(&goal), &credits).unwrap();
+            assert_eq!(m.tooltip, "weekly\ncredit");
+            assert_eq!((m.hit.left + m.hit.right) / 2., track.left + width / 2.);
+            assert!(m.bands().all(|(r, _)| r.bottom <= track.top + 1.));
+            assert!(m.bands().any(|(_, inner)| inner));
+            assert!(goal_marker(track, None, &credits).is_none());
         }
     }
 

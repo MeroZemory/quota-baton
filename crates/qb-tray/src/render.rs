@@ -684,6 +684,7 @@ pub fn color(p: Palette, c: Color) -> Rgb {
         Color::BarPaused => p.bars[3],
         Color::PaceEdge => crate::v2_colors::PACE_EDGE,
         Color::PaceTick => crate::v2_colors::PACE_TICK,
+        Color::GoalTick => crate::v2_colors::GOAL_TICK,
         Color::CreditTick => crate::v2_colors::CREDIT_TICK,
         Color::PipOutline => Rgb::hex(0x9db8d6),
         Color::Verdict(tone) => p.tone(tone),

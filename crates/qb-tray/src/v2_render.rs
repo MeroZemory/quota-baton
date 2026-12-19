@@ -1198,6 +1198,16 @@ impl Renderer {
                             0.,
                         )?;
                     }
+                    if let Some(goal) = &boxes.goal {
+                        for (rect, inner) in goal.bands() {
+                            let color = if inner {
+                                crate::v2_colors::GOAL_TICK
+                            } else {
+                                crate::v2_colors::PACE_EDGE
+                            };
+                            self.fill(target, rect, color, alpha, 0.)?;
+                        }
+                    }
                 }
             }
         }

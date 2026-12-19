@@ -1,6 +1,10 @@
 //! Client presentation copy only; protocol codes and account metadata stay unchanged.
 pub(crate) const STRINGS: &[(&str, &str)] = &[
     (
+        "내 주간 목표 · {0}까지 {1}% 남기기\n{2}시간 {3}분 남음 · 시간당 {4}%p 필요\n현재 잔여량 {5}% · 목표 잔여량 {6}%",
+        "My weekly goal · {1}% left by {0}\n{2}h {3}m left · Need {4} pp/h\nRemaining: {5}% · Target: {6}%",
+    ),
+    (
         "리셋권 {0}개 만료 · {1}\n{2}시간 {3}분 남음\n{4} 목표 사용률 {5}% · 현재 {6}%",
         "Reset credits expiring: {0} · {1}\n{2}h {3}m left\n{4} target used {5}% · current {6}%",
     ),

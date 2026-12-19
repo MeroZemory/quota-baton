@@ -102,6 +102,9 @@ pub(super) fn next_visible_time_change(
     }
     let mut due = Deadlines { now, next: None };
     due.add(Some(clock.day_end));
+    if matches!(state.tab, Tab::Overview | Tab::Usage) {
+        due.add(qb_tray::weekly_goal::next_change(&snapshot.accounts, now));
+    }
 
     if state.tab == Tab::Overview {
         let memo_visible = scene.accessibility.iter().any(|n| {

@@ -1880,6 +1880,7 @@ fn r27_reset_cta_requires_actual_exhaustion_and_actionable_nonzero_or_unknown_co
                             reset: "synthetic reset".into(),
                             remaining_pct,
                             pace_remaining: None,
+                            goal: None,
                             credit_paces: vec![],
                         })
                         .into_iter()
@@ -1987,6 +1988,7 @@ fn r27_reset_card_height_and_node_reservation_follow_only_visible_reset_geometry
                 reset: "later".into(),
                 remaining_pct: 50,
                 pace_remaining: None,
+                goal: None,
                 credit_paces: vec![],
             },
             m::AccountUsageWindow {
@@ -1995,6 +1997,7 @@ fn r27_reset_card_height_and_node_reservation_follow_only_visible_reset_geometry
                 reset: "later".into(),
                 remaining_pct: 50,
                 pace_remaining: None,
+                goal: None,
                 credit_paces: vec![],
             },
         ];
@@ -2088,6 +2091,10 @@ fn reset_credit_pace_markers_draw_after_white_and_expose_hover_tooltips() {
                 reset: "synthetic reset".into(),
                 remaining_pct: 50,
                 pace_remaining: Some(0.5),
+                goal: Some(crate::weekly_goal::Pace {
+                    fraction: 0.5,
+                    tooltip: "my weekly goal".into(),
+                }),
                 credit_paces: vec![
                     v2::CreditPace {
                         fraction: 0.5,
@@ -2132,7 +2139,7 @@ fn reset_credit_pace_markers_draw_after_white_and_expose_hover_tooltips() {
                 assert_eq!(credits.len(), 2);
                 assert!(credits.iter().all(|index| *index > white));
                 for text in [
-                    "synthetic first reset credit pace",
+                    "my weekly goal\nsynthetic first reset credit pace",
                     "synthetic second reset credit pace",
                 ] {
                     let tip = scene

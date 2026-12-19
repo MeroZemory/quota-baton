@@ -4002,6 +4002,14 @@ fn tooltip_content(
         {
             return Some((text, boxrow.rect));
         }
+        if let Some(goal) = boxrow
+            .usage_lines
+            .iter()
+            .filter_map(|line| line.goal.as_ref())
+            .find(|goal| contains(goal.hit, x, y))
+        {
+            return Some((goal.tooltip.clone(), goal.hit));
+        }
         if let Some(marker) = boxrow
             .usage_lines
             .iter()
@@ -6329,6 +6337,31 @@ mod tests {
                 .0,
             m.tooltip
         );
+        let mut marked = v.clone();
+        let fraction = (m.tick.left + 1. - bar.bar.left) / (bar.bar.right - bar.bar.left);
+        for row in marked.sections.iter_mut().flat_map(|s| &mut s.rows) {
+            let Some(usage) = &mut row.usage else {
+                continue;
+            };
+            if let Some(line) = usage.lines.last_mut() {
+                line.window.goal = Some(qb_tray::weekly_goal::Pace {
+                    fraction,
+                    tooltip: "weekly goal".into(),
+                });
+            }
+        }
+        let shifted = geometry::Scene::build(
+            &marked,
+            geometry::Presentation {
+                offset: f32::MAX,
+                ..Default::default()
+            },
+            420.,
+        );
+        let tip = tooltip_content(&marked, &shifted, m.tick.left + 1., bar.bar.top - 2.)
+            .unwrap()
+            .0;
+        assert!(tip.contains("weekly goal") && tip.contains(&m.tooltip));
         let later = v2::project(&input, (now + chrono::Duration::minutes(5)).into()).unwrap();
         let stale = geometry::Scene::build(&later, geometry::Presentation::default(), 900.);
         assert!(

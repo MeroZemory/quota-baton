@@ -178,7 +178,12 @@ fn run() -> anyhow::Result<()> {
     }
     let language = qb_core::home()
         .ok()
-        .and_then(|home| qb_core::config::Config::load(&home).ok())
+        .and_then(|home| {
+            if args.fixture.is_none() {
+                qb_tray::weekly_goal::load(&home);
+            }
+            qb_core::config::Config::load(&home).ok()
+        })
         .map(|config| config.ui.language)
         .unwrap_or_default();
     qb_tray::i18n::set_language(language);

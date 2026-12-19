@@ -596,6 +596,7 @@ pub struct AccountUsageWindow {
     pub remaining_pct: u8,
     pub pace_remaining: Option<f32>,
     pub credit_paces: Vec<v2::CreditPace>,
+    pub goal: Option<crate::weekly_goal::Pace>,
 }
 #[derive(Clone, Debug)]
 pub struct EventRow {
@@ -906,6 +907,7 @@ fn account_windows(a: &v2::AccountRow, clock: &Clock) -> Vec<AccountUsageWindow>
                 remaining_pct: pct,
                 pace_remaining: w.pace_remaining(clock.utc()),
                 credit_paces: a.credit_paces(w, clock.utc()),
+                goal: crate::weekly_goal::pace(&a.raw, w, clock.utc()),
             })
         })
         .collect()

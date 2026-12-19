@@ -73,6 +73,7 @@ pub enum Color {
     PaceEdge,
     PaceTick,
     CreditTick,
+    GoalTick,
     PipOutline,
     Verdict(v2::Tone),
     Series7d,
@@ -2520,11 +2521,27 @@ fn usage_bar(b: &mut Builder<'_>, r: Rect, window: &m::AccountUsageWindow, pause
         b.fill(edge, Color::PaceEdge, 0.);
         b.fill(tick, Color::PaceTick, 0.);
     }
-    for marker in crate::v2_geometry::credit_markers(r, window.pace_remaining, &window.credit_paces)
-    {
+    let markers =
+        crate::v2_geometry::credit_markers(r, window.pace_remaining, &window.credit_paces);
+    let goal = crate::v2_geometry::goal_marker(r, window.goal.as_ref(), &markers);
+    for marker in markers {
         b.fill(marker.edge, Color::PaceEdge, 0.);
         b.fill(marker.tick, Color::CreditTick, 0.);
         b.tooltip(marker.hit, marker.tooltip);
+    }
+    if let Some(goal) = goal {
+        for (rect, inner) in goal.bands() {
+            b.fill(
+                rect,
+                if inner {
+                    Color::GoalTick
+                } else {
+                    Color::PaceEdge
+                },
+                0.,
+            );
+        }
+        b.tooltip(goal.hit, goal.tooltip);
     }
 }
 fn group_header(b: &mut Builder<'_>, g: &m::AccountGroup, r: Rect, sticky: bool) {

@@ -20,6 +20,7 @@ fn fixture() -> (m::DashboardView, m::UsageTile) {
             reset: "09:40 초기화".into(),
             remaining_pct: 64,
             pace_remaining: None,
+            goal: None,
             credit_paces: vec![],
         },
         m::AccountUsageWindow {
@@ -28,6 +29,7 @@ fn fixture() -> (m::DashboardView, m::UsageTile) {
             reset: "10/27 15:33 초기화".into(),
             remaining_pct: 65,
             pace_remaining: None,
+            goal: None,
             credit_paces: vec![],
         },
     ];

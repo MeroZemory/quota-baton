@@ -402,6 +402,7 @@ pub enum BarTone {
 }
 #[derive(Debug, Clone)]
 pub struct WindowMetric {
+    pub goal: Option<crate::weekly_goal::Pace>,
     pub raw: Window,
     pub label: String,
     pub ambiguous_duration: bool,
@@ -967,7 +968,8 @@ fn metric(w: &Window, a: &Account, now: DateTime<Utc>) -> WindowMetric {
     let slot_label = ambiguous_slot_label(&a.provider, &w.name, |name| {
         a.windows.iter().any(|other| other.name == name)
     });
-    WindowMetric {
+    let mut window = WindowMetric {
+        goal: None,
         raw: w.clone(),
         ambiguous_duration: slot_label.is_some(),
         label: if let Some(label) = slot_label {
@@ -989,7 +991,9 @@ fn metric(w: &Window, a: &Account, now: DateTime<Utc>) -> WindowMetric {
             && a.health.kind == "cooling"
             && scope != "account"
             && (scope == w.name || scope.strip_prefix("model:") == Some(w.name.as_str())),
-    }
+    };
+    window.goal = crate::weekly_goal::pace(a, &window, now);
+    window
 }
 impl WindowMetric {
     // The bar shows remaining quota, so equal consumption over the whole
@@ -1904,6 +1908,9 @@ fn finish_row(row: &mut AccountRow, summary: &Summary, serving: Option<&str>, no
         row.outside_note.clone(),
         row.chip.as_ref().map(|c| c.text.clone()),
         usage_accessibility,
+        row.windows
+            .iter()
+            .find_map(|w| w.goal.as_ref().map(|p| p.tooltip.replace('\n', ", "))),
         row.forecast_lines.first().cloned(),
         row.reset_credits.as_ref().map(|line| line.text.clone()),
     ]
