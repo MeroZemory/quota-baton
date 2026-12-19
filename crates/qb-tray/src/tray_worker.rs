@@ -304,6 +304,7 @@ fn request_credit_dates(read: &TrayRead) {
 }
 
 async fn refresh_state(hwnd: isize, health: Arc<Mutex<CoreHealth>>) {
+    let _ = tokio::task::spawn_blocking(super::update_paid_snapshot).await;
     let result: anyhow::Result<TrayRead> = async {
         let client = AdminClient::from_home()?;
         let snapshot = client.snapshot().await?;

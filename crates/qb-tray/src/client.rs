@@ -21,6 +21,9 @@ pub mod reset_credits;
 #[path = "client/reset_automation.rs"]
 pub mod reset_automation;
 
+#[path = "client/settings_server.rs"]
+pub mod settings_server;
+
 #[path = "client/history.rs"]
 mod history;
 

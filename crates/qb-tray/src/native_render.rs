@@ -38,7 +38,17 @@ fn input(rows: &[Row], now: SystemTime) -> Result<v2::View> {
             .as_deref()
             .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?
     };
-    v2::project(json, now).map_err(|_| Error::from_hresult(E_INVALIDARG))
+    // PNG fixtures contain synthetic display metadata only. The renderer
+    // must never query the user's real key vault.
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        #[serde(default)]
+        paid_keys: Vec<qb_core::paid::PaidKeyView>,
+    }
+    let fixture: Fixture =
+        serde_json::from_str(json).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+    v2::project_with_paid(json, now, &fixture.paid_keys)
+        .map_err(|_| Error::from_hresult(E_INVALIDARG))
 }
 fn presentation(
     view: &v2::View,

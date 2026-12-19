@@ -161,12 +161,16 @@ pub enum MenuAction {
     Disable,
     Enable,
     Delete,
+    OpenSettings,
+    PaidSettings,
+    PaidDisable,
     OpenDashboard,
     OpenResetAutomation,
     OpenConfig,
     OpenLogs,
     AddClaude,
     AddCodex,
+    AddPaid,
     Takeover,
     TakeoverCodex,
     TakeoverClaude,
@@ -244,6 +248,9 @@ pub struct RowBox {
     pub more: Rect,
     pub name: Rect,
     pub plan: Option<Rect>,
+    /// Native key pictogram beside the plan. Its presence also identifies a
+    /// locally managed row whose emergency stop is available without the core.
+    pub paid_key: Option<Rect>,
     pub outside_note: Option<Rect>,
     pub subscription: Vec<Rect>,
     pub chip: Option<Rect>,
@@ -800,7 +807,7 @@ impl Scene {
                     row.hover,
                     self.list,
                     Target::Row(row.id.clone()),
-                    self.core_ok,
+                    self.core_ok || row.paid_key.is_some(),
                 );
                 for b in row.button.iter().chain(row.reset_credit_action.iter()) {
                     push_target(
@@ -1013,7 +1020,9 @@ fn ordered<'a>(
     }
     for row in all {
         if seen.insert(row.raw.id.clone()) {
-            if section.provider == v2::EXCLUDED_GROUP_KEY || row.raw.user_state == "disabled" {
+            if row.paid.is_none()
+                && (section.provider == v2::EXCLUDED_GROUP_KEY || row.raw.user_state == "disabled")
+            {
                 disabled.push(row)
             } else {
                 main.push(row)
@@ -1024,6 +1033,13 @@ fn ordered<'a>(
 }
 
 pub fn row_height(row: &v2::AccountRow, disabled_slot: bool) -> f32 {
+    if let Some(paid) = &row.paid {
+        return if paid.remaining_fraction.is_some() {
+            74.
+        } else {
+            66.
+        };
+    }
     if row.excluded_reason.is_some() {
         return 44.;
     }
@@ -1118,7 +1134,10 @@ fn forecast_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
         .map_or(0., |text| 6. + paragraph_height(p, text, 328.))
 }
 fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) -> RowBox {
-    if let Some(reason) = row.excluded_reason {
+    let disabled_slot = disabled_slot && row.paid.is_none();
+    if let Some(reason) = row.excluded_reason
+        && row.paid.is_none()
+    {
         // Allocate reason space first; long identities trim instead of displacing the menu.
         let visible_reason = v2::compact_reason(row);
         let plan_width = row
@@ -1140,6 +1159,7 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
             more: r(324., y + 10., 352., y + 34.),
             name: r(16., y + 13., name_right, y + 31.),
             plan,
+            paid_key: None,
             compact_reason: Some(InfoLine {
                 rect: r(reason_left, y + 14., 320., y + 30.),
                 text: visible_reason.into(),
@@ -1214,14 +1234,23 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
         })
     };
     let plan_width = row.plan.as_deref().map(|s| advance(p, s, 12, false));
+    let key_space = if row.paid.is_some() { 17. } else { 0. };
     let name_width = advance(p, &row.name, 13, !disabled_slot)
-        .min((right - 16. - plan_width.map(|w| w + 6.).unwrap_or(0.)).max(0.));
+        .min((right - 16. - key_space - plan_width.map(|w| w + 6.).unwrap_or(0.)).max(0.));
     let name = r(16., line1.top + 3., 16. + name_width, line1.top + 21.);
-    let plan = plan_width.map(|width| {
+    let paid_key = row.paid.as_ref().map(|_| {
         r(
             name.right + 6.,
+            line1.top + 5.,
+            name.right + 20.,
+            line1.top + 19.,
+        )
+    });
+    let plan = plan_width.map(|width| {
+        r(
+            name.right + 6. + key_space,
             line1.top + 4.,
-            name.right + 6. + width,
+            name.right + 6. + key_space + width,
             line1.top + 20.,
         )
     });
@@ -1255,7 +1284,22 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
     let mut reason = None;
     let mut forecast = None;
     if !disabled_slot {
-        if let Some(u) = &row.usage {
+        if let Some(paid) = &row.paid {
+            // The line is spending to date, while the bar tracks what is left,
+            // just like adjacent subscription rows. Unknown is not zero.
+            usage = Some(r(16., next + 6., 344., next + 22.));
+            if let Some(fraction) = paid.remaining_fraction.filter(|f| f.is_finite()) {
+                let track = r(16., next + 26., 344., next + 30.);
+                bar = Some(track);
+                if fraction > 0. {
+                    let width = (328. * fraction.min(1.) as f32).round().max(1.);
+                    bar_fill = Some(Rect {
+                        right: track.left + width,
+                        ..track
+                    });
+                }
+            }
+        } else if let Some(u) = &row.usage {
             next += 6.;
             let lines = u.lines.len().max(1);
             for (index, item) in u.lines.iter().enumerate() {
@@ -1430,6 +1474,7 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
         more,
         name,
         plan,
+        paid_key,
         outside_note,
         subscription,
         chip,
@@ -1462,6 +1507,58 @@ fn find_row<'a>(view: &'a v2::View, id: &str) -> Option<&'a v2::AccountRow> {
         .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
         .find(|r| r.raw.id == id)
 }
+fn paid_text(ko: &'static str, en: &'static str) -> &'static str {
+    if crate::i18n::language() == crate::i18n::UiLanguage::En {
+        en
+    } else {
+        ko
+    }
+}
+
+fn paid_parts(row: &v2::AccountRow, paid: &v2::PaidRow, p: &Presentation) -> Vec<Part> {
+    let item = |action, label: &str, available| {
+        Part::Item(
+            label.into(),
+            None,
+            None,
+            true,
+            Target::Menu {
+                id: Some(row.raw.id.clone()),
+                action,
+            },
+            available && !p.pending_ids.contains(&row.raw.id),
+        )
+    };
+    let mut parts = vec![
+        Part::Gap(8.),
+        Part::Info(row.name.clone(), true, 18.),
+        Part::Info(
+            paid_text("Claude · 유료 API 키", "Claude · Paid API key").into(),
+            false,
+            16.,
+        ),
+        Part::Gap(6.),
+        Part::HintInfo(paid.detail.clone(), Some(paid.tooltip.clone()), 16.),
+        Part::Gap(8.),
+        Part::Separator,
+    ];
+    // Stopping locally is independent of the running core. Turning a key on
+    // always goes through settings and its separate paid-usage confirmation.
+    if paid.enabled {
+        parts.push(item(
+            MenuAction::PaidDisable,
+            paid_text("지금 끄기", "Turn off now"),
+            true,
+        ));
+    }
+    parts.push(item(
+        MenuAction::PaidSettings,
+        paid_text("API 키 설정…", "API key settings…"),
+        p.core_ok,
+    ));
+    parts
+}
+
 fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
     let mut parts = vec![
         Part::Gap(8.),
@@ -1685,10 +1782,11 @@ fn menu_parts(view: &v2::View, p: &Presentation) -> Option<(f32, Vec<Part>)> {
             (328., parts)
         }
         Overlay::RowMenu(id) => {
-            let mut parts = row_parts(
-                find_row(view, id)?,
-                p.core_ok && !p.pending_ids.contains(id),
-            );
+            let row = find_row(view, id)?;
+            if let Some(paid) = &row.paid {
+                return Some((264., paid_parts(row, paid, p)));
+            }
+            let mut parts = row_parts(row, p.core_ok && !p.pending_ids.contains(id));
             for part in &mut parts {
                 if let Part::Item(_, _, _, _, Target::Menu { action, .. }, enabled) = part
                     && (p.reset_busy
@@ -1716,6 +1814,11 @@ fn menu_parts(view: &v2::View, p: &Presentation) -> Option<(f32, Vec<Part>)> {
         Overlay::Settings => (
             240.,
             vec![
+                item(
+                    crate::i18n::static_text("모든 설정…"),
+                    MenuAction::OpenSettings,
+                    p.core_ok,
+                ),
                 item(
                     crate::i18n::static_text("대시보드 열기"),
                     MenuAction::OpenDashboard,
@@ -1775,6 +1878,11 @@ fn menu_parts(view: &v2::View, p: &Presentation) -> Option<(f32, Vec<Part>)> {
                 item(
                     crate::i18n::static_text("다른 앱에서 계정 가져오기"),
                     MenuAction::Takeover,
+                    p.core_ok,
+                ),
+                item(
+                    paid_text("Claude API 키 추가", "Add Claude API key"),
+                    MenuAction::AddPaid,
                     p.core_ok,
                 ),
             ],
@@ -2212,7 +2320,15 @@ mod r6_layout_tests {
             600.,
         );
         let popup = scene.popup.as_ref().unwrap();
-        assert_eq!(popup.items.len(), 3);
+        assert_eq!(popup.items.len(), 4);
+        assert_eq!(popup.items[3].text, "Claude API 키 추가");
+        assert_eq!(
+            popup.items[3].target,
+            Target::Menu {
+                id: None,
+                action: MenuAction::AddPaid
+            }
+        );
         let item = &popup.items[2];
         assert_eq!(item.text, "다른 앱에서 계정 가져오기");
         for x in [item.rect.left + 1., item.rect.right - 1.] {
@@ -2350,6 +2466,7 @@ fn shift_row(row: &mut RowBox, dy: f32) {
     }
     for rect in [
         &mut row.plan,
+        &mut row.paid_key,
         &mut row.outside_note,
         &mut row.chip,
         &mut row.usage,
@@ -2438,6 +2555,117 @@ mod tests {
     }
     fn ready_view() -> v2::View {
         view(vec![account("a")], 1)
+    }
+
+    #[test]
+    fn paid_key_stays_visible_beside_claude_and_has_only_paid_actions() {
+        use crate::i18n::{UiLanguage, with_language};
+        use qb_core::paid::{PaidCaps, PaidKeyView};
+        for language in [UiLanguage::Ko, UiLanguage::En] {
+            with_language(language, || {
+                for enabled in [false, true] {
+                    let key = PaidKeyView {
+                        id: "ck-123abc".into(),
+                        label: "common".repeat(12),
+                        enabled,
+                        organization: Some("synthetic".into()),
+                        quarantined: false,
+                        caps: Some(PaidCaps {
+                            daily: 20_000_000,
+                            total: None,
+                            rolling_5h: None,
+                            rolling_7d: None,
+                            per_request: None,
+                            per_session: None,
+                            expires_at: None,
+                        }),
+                        total_spent: 5_000_000,
+                        daily_spent: 5_000_000,
+                        rolling_5h_spent: 0,
+                        rolling_7d_spent: 0,
+                        in_flight: false,
+                    };
+                    let mut subscription = account("sub");
+                    subscription["provider"] = json!("claude");
+                    let wire = json!({"accounts":[subscription]}).to_string();
+                    let v = v2::project_with_paid(&wire, UNIX_EPOCH, &[key]).unwrap();
+                    let section = v.sections.iter().find(|s| s.provider == "claude").unwrap();
+                    assert!(section.rows.iter().any(|row| row.raw.id == "sub"));
+                    let model = section.rows.iter().find(|row| row.paid.is_some()).unwrap();
+                    let id = &model.raw.id;
+                    // A key can arrive while the flyout is already open and order is frozen.
+                    let mut presentation = Presentation {
+                        frozen: capture_order(&v2::project(&wire, UNIX_EPOCH).unwrap()),
+                        ..Presentation::default()
+                    };
+                    let scene = Scene::build(&v, presentation.clone(), 1000.);
+                    let row = scene.row(id).unwrap();
+                    assert!(
+                        !row.disabled_slot
+                            && row.button.is_none()
+                            && row.reset_credit_action.is_none()
+                    );
+                    assert!(row.usage_lines.is_empty() && row.reset_credits.is_none());
+                    assert_eq!(h(row.rect), 74.);
+                    let key_mark = row.paid_key.unwrap();
+                    assert!(
+                        row.name.right < key_mark.left && key_mark.right < row.plan.unwrap().left
+                    );
+                    assert!(row.plan.unwrap().right <= row.chip.unwrap().left);
+                    assert!(row.usage.unwrap().bottom < row.bar.unwrap().top);
+                    assert_eq!(row.bar_fill.unwrap().right - row.bar.unwrap().left, 246.);
+                    assert!(inside(row.bar.unwrap(), row.rect));
+                    presentation.overlay = Overlay::RowMenu(id.clone());
+                    presentation.reset_busy = true;
+                    let scene = Scene::build(&v, presentation.clone(), 1000.);
+                    let menu = scene.popup.as_ref().unwrap();
+                    assert_eq!(menu.items.len(), if enabled { 2 } else { 1 });
+                    let settings = menu.items.last().unwrap();
+                    assert_eq!(
+                        settings.target,
+                        Target::Menu {
+                            id: Some(id.clone()),
+                            action: MenuAction::PaidSettings
+                        }
+                    );
+                    assert_eq!(
+                        settings.text,
+                        if language == UiLanguage::En {
+                            "API key settings…"
+                        } else {
+                            "API 키 설정…"
+                        }
+                    );
+                    assert!(
+                        menu.info.iter().any(|line| line.tooltip.as_ref()
+                            == Some(&model.paid.as_ref().unwrap().tooltip))
+                    );
+                    assert!(
+                        menu.items
+                            .iter()
+                            .all(|item| item.enabled && inside(item.rect, menu.clip))
+                    );
+                    if enabled {
+                        presentation.core_ok = false;
+                        presentation.overlay = Overlay::None;
+                        let offline = Scene::build(&v, presentation.clone(), 1000.);
+                        let (x, y) = center(offline.row(id).unwrap().hover);
+                        assert_eq!(offline.hit_test(x, y), Some(&Target::Row(id.clone())));
+                        presentation.overlay = Overlay::RowMenu(id.clone());
+                        let offline = Scene::build(&v, presentation, 1000.);
+                        let stop = &offline.popup.as_ref().unwrap().items[0];
+                        let (x, y) = center(stop.rect);
+                        assert_eq!(
+                            offline.hit_test(x, y),
+                            Some(&Target::Menu {
+                                id: Some(id.clone()),
+                                action: MenuAction::PaidDisable
+                            })
+                        );
+                    }
+                }
+            });
+        }
     }
     #[test]
     fn credit_ticks_keep_white_visible_and_merge_close_deadlines() {
@@ -3300,8 +3528,8 @@ mod tests {
     fn footer_popups_widths_item_sizes_and_anchors() {
         let v = ready_view();
         for (overlay, width, count, height) in [
-            (Overlay::Settings, 240., 4, 32.),
-            (Overlay::Add, 300., 3, 32.),
+            (Overlay::Settings, 240., 5, 32.),
+            (Overlay::Add, 300., 4, 32.),
         ] {
             let scene = Scene::build(
                 &v,

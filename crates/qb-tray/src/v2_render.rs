@@ -941,6 +941,83 @@ impl Renderer {
         }
         Ok(())
     }
+    /// A small outline key in the plan gap. The text label remains visible
+    /// independently of the mark and works with or without the icon fonts.
+    fn paid_key_mark(&self, target: &ID2D1RenderTarget, area: Rect, alpha: f32) -> Result<()> {
+        let (x, y) = (area.left, area.top);
+        let ink = self.palette.secondary;
+        self.stroke(target, r(x + 1., y + 1., 6., 6.), ink, 1.4, 3., alpha)?;
+        for (from, to) in [
+            ([6., 6.], [12.5, 12.5]),
+            ([9., 9.], [11., 7.]),
+            ([12., 12.], [13.5, 10.5]),
+        ] {
+            self.dashboard_line(
+                target,
+                [x + from[0], y + from[1]],
+                [x + to[0], y + to[1]],
+                ink,
+                1.5,
+                alpha,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn paid_usage(
+        &self,
+        target: &ID2D1RenderTarget,
+        paid: &v2::PaidRow,
+        b: &g::RowBox,
+        alpha: f32,
+    ) -> Result<()> {
+        let p = self.palette;
+        let Some(mut line) = b.usage else {
+            return Ok(());
+        };
+        if let Some(fraction) = paid.remaining_fraction.filter(|value| value.is_finite()) {
+            // Explicitly name the remaining quantity: the dollar pair to its
+            // left expresses spending, in the opposite direction to the bar.
+            let left = paid_remaining(fraction);
+            let width = self.width(&left, 12, false)?.ceil();
+            if width + 8. + self.width(&paid.detail, 12, true)? <= line.right - line.left {
+                let mut s = style(12., false, 16.);
+                s.align = Align::Trailing;
+                self.text(
+                    target,
+                    r(line.right - width, line.top, width, 16.),
+                    &left,
+                    s,
+                    p.secondary,
+                    alpha,
+                )?;
+                line.right -= width + 8.;
+            }
+        }
+        self.text(
+            target,
+            line,
+            &paid.detail,
+            style(12., true, 16.),
+            p.text,
+            alpha,
+        )?;
+        if let Some(track) = b.bar {
+            self.fill(target, track, p.track, alpha, 2.)?;
+            if let Some(fill) = b.bar_fill {
+                let ink = if !paid.enabled {
+                    p.bars[3]
+                } else if paid.remaining_fraction.is_some_and(|left| left <= 0.1) {
+                    p.bars[2]
+                } else {
+                    p.bars[1]
+                };
+                self.fill(target, fill, ink, alpha, 2.)?;
+            }
+        }
+        Ok(())
+    }
+
     fn row(
         &self,
         target: &ID2D1RenderTarget,
@@ -972,6 +1049,9 @@ impl Renderer {
                 p.secondary,
                 alpha,
             )?;
+        }
+        if let Some(key) = b.paid_key {
+            self.paid_key_mark(target, key, alpha)?;
         }
         if let Some(reason) = &b.compact_reason {
             self.text(
@@ -1011,6 +1091,9 @@ impl Renderer {
             )?;
         }
         self.icon(target, b.more, "\u{e712}", 16., p.secondary, alpha)?;
+        if let Some(paid) = &row.paid {
+            return self.paid_usage(target, paid, b, alpha);
+        }
         if let (Some(usage), Some(rect)) = (&row.usage, b.usage) {
             if usage.lines.is_empty() {
                 self.text(
@@ -1741,6 +1824,18 @@ impl Renderer {
     }
 }
 
+fn paid_remaining(fraction: f64) -> String {
+    let percentage = fraction.clamp(0., 1.) * 100.;
+    let amount = if percentage > 0. && percentage < 0.1 {
+        "<0.1".into()
+    } else if percentage > 99.9 && percentage < 100. {
+        ">99.9".into()
+    } else {
+        format!("{percentage:.1}").trim_end_matches(".0").to_owned()
+    };
+    crate::i18n::format("{0}% 남음", &[amount])
+}
+
 fn menu_glyph(action: &g::MenuAction) -> &'static str {
     match action {
         g::MenuAction::RefreshResetCredits | g::MenuAction::UseResetCredit => "\u{e72c}",
@@ -1749,14 +1844,15 @@ fn menu_glyph(action: &g::MenuAction) -> &'static str {
         g::MenuAction::RefreshToken => "\u{e895}",
         g::MenuAction::Pause => "\u{e769}",
         g::MenuAction::Resume => "\u{e768}",
-        g::MenuAction::Disable => "\u{e7e8}",
+        g::MenuAction::Disable | g::MenuAction::PaidDisable => "\u{e7e8}",
         g::MenuAction::Enable => "\u{e8fb}",
         g::MenuAction::Delete => "\u{e74d}",
+        g::MenuAction::OpenSettings | g::MenuAction::PaidSettings => "\u{e713}",
         g::MenuAction::OpenDashboard => "\u{e9d9}",
         g::MenuAction::OpenResetAutomation => "\u{e787}",
         g::MenuAction::OpenConfig => "\u{e8a5}",
         g::MenuAction::OpenLogs => "\u{e838}",
-        g::MenuAction::AddClaude | g::MenuAction::AddCodex => "\u{e710}",
+        g::MenuAction::AddClaude | g::MenuAction::AddCodex | g::MenuAction::AddPaid => "\u{e710}",
         _ => "",
     }
 }
@@ -1764,6 +1860,20 @@ fn menu_glyph(action: &g::MenuAction) -> &'static str {
 #[cfg(test)]
 mod r6_render_tests {
     use super::*;
+
+    #[test]
+    fn daily_remaining_label_never_rounds_a_partial_budget_to_empty_or_full() {
+        use crate::i18n::{UiLanguage, with_language};
+        with_language(UiLanguage::Ko, || {
+            assert_eq!(paid_remaining(0.), "0% 남음");
+            assert_eq!(paid_remaining(0.997), "99.7% 남음");
+            assert_eq!(paid_remaining(1.), "100% 남음");
+        });
+        with_language(UiLanguage::En, || {
+            assert_eq!(paid_remaining(0.0001), "<0.1% remaining");
+            assert_eq!(paid_remaining(0.9999), ">99.9% remaining");
+        });
+    }
 
     #[test]
     fn r6_long_paths_measure_the_same_full_body_that_scrolls() -> Result<()> {

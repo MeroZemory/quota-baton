@@ -1,0 +1,197 @@
+/* Keep the native flyout's roles, including the two-tone baton and the paid-use warning. */
+:root {
+  color-scheme: light;
+  --surface:#fff; --side:#f7f7f7; --ink:#1a1a1a; --muted:#5f6368;
+  --border:#d1d1d1; --line:#e5e6e8; --hover:#ededee;
+  --accent:#005fb8; --on-accent:white; --selected:#e8f1fb; --grip:#2368d2;
+  --warn:#8a560a; --warn-bg:#fbf0dc; --bad:#b42318; --bad-bg:#fcebe9;
+  --focus:#005fb8; --control:#fbfbfb; --switch:#62666d;
+  font: 100%/1.5 "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface:#202020; --side:#1b1b1b; --ink:#f3f3f3; --muted:#b3b3b3;
+  --border:#535353; --line:#383838; --hover:#333; --control:#2d2d2d;
+  --accent:#60cdff; --on-accent:#000; --selected:#1d3346; --grip:#5b9cff;
+  --warn:#e8b864; --warn-bg:#3d2f14; --bad:#f59c91; --bad-bg:#432020;
+  --focus:#60cdff; --switch:#b3b3b3;
+}
+* { box-sizing:border-box }
+[hidden], :empty:is(#notice,#error) { display:none !important }
+body { margin:0; background:var(--surface); color:var(--ink); word-break:keep-all; overflow-wrap:anywhere; container-type:inline-size }
+button,input,select { font:inherit; color:inherit; max-width:100%; min-width:0; accent-color:var(--accent) }
+button,input:not([type=checkbox]),select {
+  border:1px solid var(--border); border-radius:5px; background:var(--control);
+  padding:.4rem .75rem; min-height:2.375rem;
+}
+button,select { cursor:pointer }
+button {
+  display:inline-flex; align-items:center; justify-content:center; gap:.5rem;
+  font-weight:500; font-size:.9375rem; line-height:1.35;
+}
+button:not(:disabled):hover { background:var(--hover) }
+button:not(:disabled):active { opacity:.8 }
+button:disabled, input:disabled { opacity:.55; cursor:default }
+button.quiet,nav button { border-color:transparent; background:transparent }
+button.primary { background:var(--accent); color:var(--on-accent); border-color:transparent; padding-inline:1.1rem }
+button.primary:not(:disabled):hover { background:var(--accent); filter:brightness(1.1) }
+button.stop { color:var(--bad); border-color:var(--bad) }
+button.stop:hover:not(:disabled) { background:var(--bad-bg) }
+button svg { flex:none; width:1.16rem; height:1.16rem }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
+  outline:2px solid var(--focus); outline-offset:3px;
+}
+h1:focus, #error:focus { outline:none }
+input:not([type=checkbox]),select { background:var(--surface); border-bottom-color:var(--muted); width:100% }
+input:not([type=checkbox]):focus { border-bottom-color:var(--accent) }
+input[aria-invalid="true"] { border-color:var(--bad) }
+input::placeholder { color:var(--muted) }
+h1,h2,h3,p { margin:0 }
+h1 { font-size:1.625rem; letter-spacing:-.025em; font-weight:600; line-height:1.28 }
+h2 { font-size:1.125rem; font-weight:600; line-height:1.4 }
+h3 { font-size:1rem; font-weight:600; line-height:1.4 }
+strong { font-weight:600 }
+p,small { color:var(--muted); font-size:.9rem }
+small { display:block; margin-top:.25rem }
+.shell {
+  display:grid; grid-template-columns:14.25rem minmax(0,1fr); margin:auto;
+  max-width:73rem; min-height:100dvh;
+}
+aside {
+  background:var(--side); padding:1.7rem 1rem; border-right:1px solid var(--line);
+  position:sticky; top:0; align-self:start; height:100dvh; overflow:auto;
+}
+.brand { display:flex; align-items:center; gap:.4rem; margin:0 .5rem 2.4rem; font-size:1.125rem; font-weight:600 }
+nav { display:grid; gap:.25rem }
+nav button { position:relative; justify-content:flex-start; text-align:start; min-height:2.75rem; gap:.8rem }
+nav button[aria-current=page] { background:var(--selected); color:var(--accent); font-weight:600 }
+nav button[aria-current=page]::before {
+  content:""; position:absolute; left:0; width:3px; height:1.375rem; background:currentColor; border-radius:3px;
+}
+nav button:nth-of-type(5) { margin-top:1.25rem }
+main { min-width:0; padding:0 clamp(1.5rem,4vw,3.75rem) 1.5rem }
+header,.heading,.row,.buttons,.identity,.inline,.metrics,.action-bar,.account-actions {
+  display:flex; align-items:center; gap:.75rem;
+}
+header { min-height:6.25rem; padding-block:1.25rem; border-bottom:1px solid var(--line) }
+header h1 { flex:1 }
+#refresh { color:var(--muted) }
+.heading,.row,.action-bar { justify-content:space-between }
+.heading,.buttons,.action-bar,.account-actions { flex-wrap:wrap }
+.heading { margin:1.75rem 0 .85rem }
+.heading > div { flex:1 1 14rem }
+.heading p { margin-top:.25rem }
+.buttons { justify-content:flex-end; gap:.55rem }
+.inline { gap:.5rem }
+.inline > input { flex:1 }
+.inline > button { flex:none }
+#notice,#error,.caution,.info {
+  border-radius:5px; padding:.8rem 1rem; margin-top:1rem; font-size:.9375rem;
+}
+#notice,.info { background:var(--selected); color:var(--accent) }
+#error { background:var(--bad-bg); color:var(--bad) }
+.caution { color:var(--warn); background:var(--warn-bg) }
+#content > p { margin:1.15rem 0 }
+#content > form { margin-top:1.4rem }
+form { min-width:0 }
+.row { border-bottom:1px solid var(--line); padding:1rem 0 }
+.row > div:first-child,.identity > div,.inline > div { min-width:0 }
+.row > :last-child:is(select,.units) { width:min(45%,15rem); flex-shrink:0 }
+.row > button,.row > .toggle { flex-shrink:0; max-width:45% }
+.identity { flex-wrap:wrap; gap:.4rem .65rem }
+.identity h2 { font-size:1.2rem }
+.identity small { margin-top:0 }
+.chip {
+  display:inline-block; background:var(--side); color:var(--muted); border:1px solid var(--line);
+  padding:.12rem .5rem; border-radius:1rem; font-size:.8125rem; font-weight:600;
+}
+.chip.warn { background:var(--warn-bg); color:var(--warn); border-color:transparent }
+.chip.bad { background:var(--bad-bg); color:var(--bad); border-color:transparent }
+.chip.on { color:var(--ink); background:var(--surface); border-color:var(--muted) }
+.item { padding:1.15rem 0; border-bottom:1px solid var(--line) }
+.item > .heading { margin:0 }
+.item > .heading > div { flex-basis:12rem }
+.item > .heading p { font-size:.875rem; margin-top:.4rem }
+.item .metrics { flex-wrap:wrap; gap:.5rem 1.5rem; margin-top:1rem }
+.metrics span { font-size:.875rem; color:var(--muted) }
+.metrics b { display:block; font-weight:600; font-size:1.15rem; color:var(--ink) }
+.item form { margin-top:1.25rem }
+.form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1.15rem 1.5rem; margin:1rem 0 }
+.field { display:grid; align-content:start; gap:.4rem; min-width:0 }
+.field > label,.field > span:first-child { font-size:.9375rem; font-weight:600 }
+.field small { margin:0 }
+.required { color:var(--muted); font-weight:400; font-size:.875rem }
+.units { position:relative }
+.units > span { position:absolute; inset-inline-end:.8rem; top:50%; transform:translateY(-50%); color:var(--muted); pointer-events:none }
+.units > input { padding-inline-end:2.2rem; text-align:end }
+.usd > span { inset-inline-start:.8rem; inset-inline-end:auto }
+.usd > input { padding-inline:1.8rem .8rem; text-align:start }
+.form-grid + .row { border-top:1px solid var(--line) }
+.toggle { display:inline-flex; align-items:center; gap:.65rem; cursor:pointer; font-size:.9375rem }
+.toggle input {
+  appearance:none; width:2.65rem; height:1.5rem; padding:.19rem; cursor:pointer;
+  border:1px solid var(--switch); border-radius:1rem; margin:0; flex-shrink:0;
+}
+.toggle input::before {
+  content:""; display:block; border-radius:50%; width:1rem; height:1rem; background:var(--switch);
+}
+.toggle input:checked { background:var(--accent); border-color:var(--accent) }
+.toggle input:checked::before { margin-inline-start:auto; background:var(--on-accent) }
+details { margin-top:.7rem; border-bottom:1px solid var(--line); padding-bottom:.7rem }
+summary { cursor:pointer; color:var(--accent); font-weight:500; padding:.5rem 0 }
+details[open] summary { margin-bottom:.3rem }
+.action-bar {
+  position:sticky; bottom:0; background:var(--surface); padding:1rem 0;
+  border-top:1px solid var(--line); margin-top:1.5rem; z-index:1;
+}
+.action-bar > p { flex:1 1 10rem }
+.account-actions { margin-top:1rem }
+.account-actions button { font-size:.9rem }
+dialog {
+  width:min(31rem,calc(100% - 2rem)); max-height:calc(100dvh - 2rem); padding:1.5rem;
+  background:var(--surface); color:var(--ink); border:1px solid var(--border); border-radius:10px;
+  box-shadow:0 12px 34px #0003; overflow:auto;
+}
+dialog::backdrop { background:#0e151e60 }
+dialog h2 { font-size:1.3rem }
+dialog p { font-size:.95rem; color:var(--ink); margin-top:.9rem }
+dialog .buttons { margin-top:1.5rem }
+.acknowledge { display:flex; align-items:center; gap:.65rem; min-height:2.75rem; margin-top:.75rem; cursor:pointer }
+.acknowledge input { width:1.2rem; height:1.2rem; margin:0; cursor:pointer }
+dl { display:grid; grid-template-columns:1fr 1fr; gap:.4rem; font-size:.9375rem }
+dt { color:var(--muted) }
+dd { margin:0; text-align:end; font-weight:600 }
+@media (min-width:73rem) {
+  body { background:var(--side) }
+  main { background:var(--surface); border-right:1px solid var(--line) }
+}
+/* Container units respond to the user's text scale independently of screen width. */
+@container (max-width:52rem) {
+  .shell { display:block }
+  aside { position:static; height:auto; padding:.7rem 1rem; border:0; border-bottom:1px solid var(--line) }
+  .brand { margin:0 .25rem .65rem; font-size:1rem }
+  nav { grid-template-columns:repeat(auto-fit,minmax(9rem,1fr)) }
+  nav button { min-height:2.3rem; padding:.4rem .5rem; gap:.5rem }
+  nav button:nth-of-type(5) { margin-top:0 }
+  header { min-height:4.75rem; padding-block:1rem }
+  h1 { font-size:1.4rem }
+}
+@container (max-width:36rem) {
+  main { padding-inline:1rem }
+  .form-grid { grid-template-columns:minmax(0,1fr); gap:1rem }
+  header,.row,.heading,.inline { flex-wrap:wrap }
+  header:has(#back:not([hidden])) h1 { flex-basis:100%; order:1 }
+  .row > :last-child:is(select,.units) { width:100% }
+  .row > button,.row > .toggle { max-width:100% }
+  .row > div:first-child { flex:1 1 10rem }
+  .action-bar { position:static }
+  .buttons { justify-content:flex-start }
+  .inline > input { flex-basis:10rem }
+  #refresh { padding-inline:.25rem; margin-inline-start:auto }
+}
+@media (forced-colors:active) {
+  .toggle input { appearance:auto; width:1.5rem }
+  .toggle input::before { display:none }
+  nav button[aria-current=page] { border:2px solid Highlight }
+}

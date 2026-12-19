@@ -757,6 +757,15 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "The next request resent context without cache",
     ),
     ("대기", "Waiting"),
+    (
+        "API 키 사용을 중지하지 못했습니다. 설정에서 다시 확인하세요.",
+        "Could not stop paid use. Check the key in settings.",
+    ),
+    ("모든 설정…", "All settings…"),
+    (
+        "설정을 열지 못했습니다. 트레이에서 다시 시도해 주세요.",
+        "Couldn’t open settings. Try again from the tray.",
+    ),
     ("대시보드 열기", "Open dashboard"),
     (
         "대화 내용은 보지도 기록하지도 않습니다. 세션 번호는 ledger의 session 값과 같습니다.",

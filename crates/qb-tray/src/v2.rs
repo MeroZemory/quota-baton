@@ -350,8 +350,13 @@ pub struct Section {
     pub expansion_hint: Option<String>,
     pub empty_message: Option<String>,
 }
+#[path = "v2/paid.rs"]
+mod paid;
+pub use paid::PaidRow;
+
 #[derive(Debug, Clone)]
 pub struct AccountRow {
+    pub paid: Option<PaidRow>,
     pub(crate) projected_at: DateTime<Utc>,
     /// Compact bottom-group copy; raw facts and menu capabilities are retained.
     pub excluded_reason: Option<&'static str>,
@@ -471,6 +476,14 @@ pub struct MenuInfo {
 }
 
 pub fn project(json: &str, now: SystemTime) -> serde_json::Result<View> {
+    project_with_paid(json, now, &[])
+}
+
+pub fn project_with_paid(
+    json: &str,
+    now: SystemTime,
+    keys: &[qb_core::paid::PaidKeyView],
+) -> serde_json::Result<View> {
     let raw: State = serde_json::from_str(json)?;
     let now = DateTime::<Utc>::from(now);
     let mut sections = Vec::new();
@@ -528,6 +541,11 @@ pub fn project(json: &str, now: SystemTime) -> serde_json::Result<View> {
                 .then_with(|| a.raw.id.cmp(&b.raw.id))
         });
         // Summaries and actions above see every native account before display partitioning.
+        // Paid fallback is visible alongside subscriptions but never inflates
+        // the OAuth quota, eligibility or active-session counts.
+        if provider == "claude" {
+            rows.extend(keys.iter().map(|key| paid::row(key, keys, now)));
+        }
         let (excluded, rows): (Vec<_>, Vec<_>) = rows
             .into_iter()
             .partition(|row| row.excluded_reason.is_some());
@@ -537,7 +555,7 @@ pub fn project(json: &str, now: SystemTime) -> serde_json::Result<View> {
         sections.push(Section {
             provider: provider.into(),
             label: provider_label(provider).into(),
-            empty_message: accounts.is_empty().then(|| {
+            empty_message: (accounts.is_empty() && rows.is_empty()).then(|| {
                 crate::i18n::format(
                     "{0} 계정이 없습니다",
                     &[(provider_label(provider)).to_string()],
@@ -574,7 +592,7 @@ pub fn project(json: &str, now: SystemTime) -> serde_json::Result<View> {
             empty_message: None,
         });
     }
-    let empty = raw.accounts.is_empty();
+    let empty = raw.accounts.is_empty() && keys.is_empty();
     let blocked = summaries.iter().any(|s| {
         s.verdict == Verdict::Unavailable
             && raw
@@ -624,7 +642,7 @@ pub fn project(json: &str, now: SystemTime) -> serde_json::Result<View> {
         summaries: if empty { vec![] } else { summaries },
         sections: if empty { vec![] } else { sections },
         empty,
-        note: blocked.then(|| {
+        note: (blocked && !keys.iter().any(|k| k.enabled && !k.quarantined)).then(|| {
             crate::i18n::static_text("사용 불가인 동안 새 요청은 오류로 끝납니다.").into()
         }),
         tray_tooltip: truncate_utf16(&tooltip, 127),
@@ -1313,6 +1331,7 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
         forecast_tooltip.push_str(&placement_capacity_label(tokens, english));
     }
     AccountRow {
+        paid: None,
         projected_at: now,
         excluded_reason: exclusion_reason(a),
         action_notice: None,
@@ -1403,6 +1422,9 @@ fn compact_row(mut row: AccountRow) -> AccountRow {
 }
 
 pub(crate) fn detailed_row(row: &AccountRow, now: DateTime<Utc>) -> AccountRow {
+    if row.paid.is_some() {
+        return row.clone();
+    }
     project_row(&row.raw, row.name.clone(), now)
 }
 

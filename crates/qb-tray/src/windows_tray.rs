@@ -106,6 +106,7 @@ const SHUTDOWN_FAILED: u32 = WM_APP + 7;
 const LOGIN_ANIMATION_TIMER: usize = 5;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
 const WINDOW_CLASS: PCWSTR = w!("QuotaBatonTrayFlyout");
+static PAID_KEYS: Mutex<Vec<qb_core::paid::PaidKeyView>> = Mutex::new(Vec::new());
 static MODEL: OnceLock<Mutex<(Vec<qb_tray::Row>, String, bool)>> = OnceLock::new();
 static VIEW_STATE: OnceLock<Mutex<view_ownership::ViewOwnership>> = OnceLock::new();
 #[path = "dashboard_io.rs"]
@@ -119,6 +120,10 @@ mod view_ownership;
 #[path = "windows_takeover.rs"]
 mod windows_takeover;
 const DASHBOARD_HANDOFF: u32 = WM_APP + 0x4c2;
+const PAID_STOP_FAILED: u32 = WM_APP + 0x4c7;
+const SETTINGS_CHANGED: u32 = WM_APP + 0x4c4;
+const SETTINGS_RESET: u32 = WM_APP + 0x4c5;
+const SETTINGS_FAILED: u32 = WM_APP + 0x4c6;
 const LOGIN_CLOSE_DRAIN: u32 = WM_APP + 0x4c3;
 static DOUBLE_CLICK_RELEASE: Mutex<Option<Instant>> = Mutex::new(None);
 #[link(name = "user32")]
@@ -599,7 +604,9 @@ fn projected() -> v2::View {
         .unwrap_or_else(|e| e.into_inner())
         .reset_credits
         .project_inventory(input);
-    v2::project(&input, SystemTime::now()).expect("published state was parsed before publication")
+    let keys = PAID_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    v2::project_with_paid(&input, SystemTime::now(), &keys)
+        .expect("published state was parsed before publication")
 }
 
 fn overlay(state: Option<&str>) -> Overlay {
@@ -2864,6 +2871,133 @@ fn request_quit(hwnd: HWND) {
     }
 }
 
+fn update_paid_snapshot() {
+    if FIXTURE_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(home) = qb_core::home() else { return };
+    let keys = if !home.join("api-keys/state.json").exists() {
+        Vec::new()
+    } else {
+        match qb_core::paid::PaidVault::new(&home).list() {
+            Ok(keys) => keys,
+            Err(_) => {
+                // Keep emergency stop reachable when the vault cannot be read.
+                for key in PAID_KEYS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter_mut()
+                {
+                    key.quarantined = true;
+                }
+                return;
+            }
+        }
+    };
+    *PAID_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+}
+fn disable_paid(hwnd: HWND, id: String) {
+    let handle = hwnd.0 as isize;
+    let Some(worker) = WORKER.get() else { return };
+    if !worker.submit_cancel(async move {
+        let success = tokio::task::spawn_blocking(move || {
+            let result = qb_core::home().is_ok_and(|home| {
+                qb_core::paid::PaidVault::new(&home)
+                    .disable(Some(&id))
+                    .is_ok()
+            });
+            update_paid_snapshot();
+            result
+        })
+        .await
+        .unwrap_or(false);
+        worker.refresh();
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(handle as *mut c_void)),
+                if success {
+                    STATE_CHANGED
+                } else {
+                    PAID_STOP_FAILED
+                },
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }) {
+        admission_error();
+    } else {
+        set_view(None);
+    }
+}
+fn settings_failed(hwnd: HWND) {
+    set_view(Some(
+        "error:설정을 열지 못했습니다. 트레이에서 다시 시도해 주세요.".into(),
+    ));
+    redraw_now(hwnd);
+}
+
+fn open_settings(hwnd: HWND, target: Option<String>) {
+    if FIXTURE_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(worker) = WORKER.get() else { return };
+    let handle = hwnd.0 as isize;
+    let post = move |message, value| unsafe {
+        let _ = PostMessageW(
+            Some(HWND(handle as *mut c_void)),
+            message,
+            WPARAM(value),
+            LPARAM(0),
+        );
+    };
+    // Keep the listener on the tray runtime, outside the bounded job queue.
+    // Closing the tray drops the runtime and all outstanding page sessions.
+    if !worker.submit(async move {
+        tokio::spawn(async move {
+            let Ok(client) = super::client::AdminClient::from_home() else {
+                post(SETTINGS_FAILED, 0);
+                return;
+            };
+            let result = super::client::settings_server::serve(
+                client,
+                move || post(SETTINGS_RESET, 0),
+                move || {
+                    if let Ok(home) = qb_core::home()
+                        && let Ok(config) = qb_core::config::Config::load(&home)
+                    {
+                        qb_tray::i18n::set_language(config.ui.language);
+                        post(
+                            SETTINGS_CHANGED,
+                            usize::from(config.ui.language == qb_tray::i18n::UiLanguage::En),
+                        );
+                    }
+                    worker.refresh();
+                },
+                move |mut url| {
+                    if let Some(target) = target {
+                        url.push('.');
+                        url.push_str(&target);
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        if open_browser(&url).is_err() {
+                            post(SETTINGS_FAILED, 0);
+                        }
+                    });
+                },
+            )
+            .await;
+            if result.is_err() {
+                post(SETTINGS_FAILED, 0);
+            }
+        });
+    }) {
+        settings_failed(hwnd);
+    } else {
+        set_view(None);
+    }
+}
+
 fn open_reset_automation(hwnd: HWND) {
     if !FIXTURE_MODE.load(Ordering::Relaxed) {
         set_view(None);
@@ -2972,6 +3106,23 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
             v2::ActionKind::OpenLogs => open_folder("logs"),
         },
         HitTarget::Menu { id, action } => match action {
+            MenuAction::OpenSettings => open_settings(hwnd, None),
+            MenuAction::AddPaid => open_settings(hwnd, Some("add-key".into())),
+            MenuAction::PaidSettings | MenuAction::PaidDisable => {
+                if let Some(id) = id.and_then(|id| id.strip_prefix("paid-").map(str::to_owned))
+                    && PAID_KEYS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|k| k.id == id)
+                {
+                    if action == MenuAction::PaidSettings {
+                        open_settings(hwnd, Some(id));
+                    } else {
+                        disable_paid(hwnd, id);
+                    }
+                }
+            }
             MenuAction::OpenDashboard => open_dashboard(hwnd),
             MenuAction::OpenResetAutomation => open_reset_automation(hwnd),
             MenuAction::OpenConfig => open_config(),
@@ -3347,8 +3498,20 @@ fn tooltip_content(
             (boxrow.outside_note, row.outside_note.clone()),
             (boxrow.forecast, Some(row.forecast_tooltip.clone())),
             (Some(boxrow.name), row.name_tooltip.clone()),
-            (boxrow.usage, row.usage.as_ref().map(|u| u.tooltip.clone())),
-            (boxrow.bar, row.usage.as_ref().map(|u| u.tooltip.clone())),
+            (
+                boxrow.usage,
+                row.paid
+                    .as_ref()
+                    .map(|p| p.tooltip.clone())
+                    .or_else(|| row.usage.as_ref().map(|u| u.tooltip.clone())),
+            ),
+            (
+                boxrow.bar,
+                row.paid
+                    .as_ref()
+                    .map(|p| p.tooltip.clone())
+                    .or_else(|| row.usage.as_ref().map(|u| u.tooltip.clone())),
+            ),
         ] {
             if let (Some(rect), Some(text)) = (rect, text)
                 && contains(rect, x, y)
@@ -3371,6 +3534,9 @@ fn focus_tooltip(
         return None;
     };
     let row = row_view(view, id)?;
+    if let Some(paid) = &row.paid {
+        return Some((paid.tooltip.clone(), scene.row(id)?.rect));
+    }
     if let Some(text) = excluded_tooltip(row) {
         return Some((text, scene.row(id)?.rect));
     }
@@ -3454,7 +3620,13 @@ fn focus_target(hwnd: HWND, target: HitTarget) {
         i.tooltip = frame.as_ref().and_then(|f| {
             if let HitTarget::Row(id) = &target {
                 Some((
-                    row_view(&f.view, id)?.usage.as_ref()?.tooltip.clone(),
+                    {
+                        let row = row_view(&f.view, id)?;
+                        row.paid
+                            .as_ref()
+                            .map(|p| p.tooltip.clone())
+                            .or_else(|| row.usage.as_ref().map(|u| u.tooltip.clone()))?
+                    },
                     f.scene.row(id)?.hover,
                 ))
             } else {
@@ -4562,6 +4734,32 @@ unsafe extern "system" fn window_proc(
             flush_notices(hwnd);
             LRESULT(0)
         }
+        SETTINGS_CHANGED => {
+            use qb_tray::i18n::{self, UiLanguage};
+            i18n::set_language(if wparam.0 == 1 {
+                UiLanguage::En
+            } else {
+                UiLanguage::Ko
+            });
+            invalidate_model();
+            refresh_theme(hwnd, true);
+            LRESULT(0)
+        }
+        SETTINGS_RESET => {
+            open_reset_automation(hwnd);
+            LRESULT(0)
+        }
+        PAID_STOP_FAILED => {
+            set_view(Some(
+                "error:API 키 사용을 중지하지 못했습니다. 설정에서 다시 확인하세요.".into(),
+            ));
+            redraw_now(hwnd);
+            LRESULT(0)
+        }
+        SETTINGS_FAILED => {
+            settings_failed(hwnd);
+            LRESULT(0)
+        }
         STATE_CHANGED => {
             sync_login_animation(hwnd, IsWindowVisible(hwnd).as_bool());
             resize_flyout(hwnd);
@@ -5422,6 +5620,13 @@ mod tests {
             },
             900.,
         );
+        assert!(offline.targets.iter().any(|h| matches!(
+            h.target,
+            HitTarget::Menu {
+                action: MenuAction::OpenSettings,
+                ..
+            }
+        ) && !h.enabled));
         let config = offline
             .targets
             .iter()
