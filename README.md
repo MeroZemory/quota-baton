@@ -3,24 +3,26 @@
 > [!WARNING]
 > **Using quota-baton with Claude Code risks account suspension.** quota-baton stores and refreshes Claude OAuth tokens locally and relays requests with them. This conflicts with [Anthropic’s credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use). Its [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) allow suspension without notice. To avoid the relay, use `claude` directly with no gateway.
 
-**Keep reviewing code when one account hits its limit.** quota-baton is a local proxy for Codex CLI and Claude Code. If another of your accounts can run the same model with the same provider, quota-baton can route your next request there without making you sign in again.
+**Keep a long coding session going when one account runs out of quota.** quota-baton is a local proxy for Codex CLI and Claude Code. It can send your next request to another of your accounts with the same provider and model. You can keep the conversation open without signing in again.
 
-- **Protect long conversations.** New sessions can use spare capacity while active sessions usually stay on their current account. [Limits on switching](#how-routing-works) reduce how often another account has to reprocess your prompt.
-- **See what will run out first.** The Windows dashboard shows each session’s account, five-hour and weekly limits, and when each account is likely to hit a limit.
-- **Save quota for later.** [Set a reserve](#leave-quota-for-other-work) on either limit per account. By default, both **Allow paid credits** for Codex and **Automatic reset credit use** are off.
+[Install on Windows](#quick-start-windows) · [Set up Linux](docs/linux.md) · [Read the quota bars](#read-the-quota-bars) · [Control spending](#optional-claude-api-fallback-on-windows) · [한국어 사용법](docs/user-guide.md)
 
-[Install on Windows](#quick-start-windows) · [Linux setup](docs/linux.md) · [Quota bars](#read-the-quota-bars) · [Paid credits](#paid-credits-in-codex) · [Reset credits](#reset-credits) · [한국어 사용법](docs/user-guide.md)
+In this example, `dana` has **36% left this week** and **0% left in its five-hour window**. The Codex session `test-harness` continues on `team`. Open **Overview** to see which account is handling each conversation.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-overview-dark.png">
   <img alt="Overview shows the Codex session test-harness on team after dana reached its five-hour limit. Other conversations are grouped by account." src="docs/assets/ui-overview-light.png">
 </picture>
 
-*Sample data. The Codex account `dana` has 36% left for the week but no five-hour quota. The session `test-harness` has moved to `team`.*
+*Sample accounts and conversations.*
+
+- **Keep your cache when possible.** New sessions can use spare capacity first. [Switch limits](#how-repeated-switches-are-limited) keep load balancing from repeatedly sending long conversations to a new account.
+- **Keep quota in reserve.** [Set a floor](#leave-quota-for-other-work) for each account or [track a personal deadline](#set-a-personal-codex-deadline) alongside the scheduled reset.
+- **Choose when to spend.** [Claude API fallback](#optional-claude-api-fallback-on-windows), [Codex paid credits](#paid-credits-in-codex) and [automatic reset credit use](#reset-credits) are separate and off by default. The Codex buffer cannot guarantee zero spending.
 
 ## Quick start (Windows)
 
-Install Codex CLI or Claude Code on Windows 11 x64 first. Review your provider’s terms and [install.ps1](install.ps1), then run the installer in PowerShell with English prompts.
+On Windows 11 x64, install the CLI you want to use first. For a new Codex setup, use the npm installer for Codex CLI. Review your provider’s terms and [install.ps1](install.ps1), then run the installer in PowerShell with English prompts.
 
 ```powershell
 $installer = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/MeroZemory/quota-baton/main/install.ps1'
@@ -37,11 +39,18 @@ quota-baton status
 codex-qb
 ```
 
-You can use Codex alone. For Claude Code, run `quota-baton accounts login claude` to add an account, then use `claude-qb` to launch your installed CLI. Like a direct subscription login, `claude-qb` asks for a one-hour prompt cache for the main conversation and keeps the five-minute default for subagents, unless you chose a lifetime yourself in an environment variable, a settings file or a managed policy. Turn it off with `quota-baton wire --claude-main-cache-ttl default --apply`; details are in the [user guide](docs/user-guide.md#claude-qb-주-대화의-1시간-캐시).
+Send a prompt, then double-click the tray icon. In **Overview**, select **Group by account**. If your session appears under the account you just added, the connection works. Repeat the login step to add a second account for switching.
 
-Send a prompt, then double-click the tray icon. In **Overview**, select **Group by account** to find the session and the account serving it.
+**Want the tray in English?** Open **설정 → 모든 설정… → 화면**, select **English** under **표시 언어** and click **저장**. You can also change notifications, the theme and placement for new sessions in **All settings** without restarting. The installer’s `-Lang en` flag only changes its own prompts.
 
-The tray defaults to Korean. For English, set `language = "en"` under `[ui]` in `%LOCALAPPDATA%\quota-baton\config.toml` and restart the tray. `-Lang en` applies only to the installer.
+<details>
+<summary>Use Claude Code with a subscription</summary>
+
+Read the [credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) before connecting. In the tray, add a Claude account and choose **Copy URL** or **Open browser**. You can also run `quota-baton accounts login claude` from a terminal. Start the CLI with `claude-qb`. You can leave paid API access off.
+
+On a fresh install, `claude-qb` requests a one-hour prompt cache for the main conversation unless you’ve set a cache lifetime yourself. It leaves subagent settings alone. To use the client default, run `quota-baton wire --cache-only --claude-main-cache-ttl default --apply`. See the [cache settings guide in Korean](docs/user-guide.md#claude-qb-주-대화의-1시간-캐시).
+
+</details>
 
 <details>
 <summary>Update, uninstall or install manually</summary>
@@ -104,6 +113,7 @@ Switching accounts mid-conversation can use up the very quota you hoped to save.
 Click the Windows tray icon to check the five-hour and weekly limits. The filled portion of each bar shows the quota **remaining**.
 
 - The **white marker** shows the remaining quota at a steady usage rate through the reset time. Two hours into a five-hour window, the line is at 60%. If you have 75% left, you’re using quota more slowly than that rate.
+- The **teal triangle** tracks a [personal weekly goal](#set-a-personal-codex-deadline) for Codex. Hover over it to see the pace you need from now until your deadline.
 - If a reset credit expires before the next scheduled reset, the **pink marker** shows the pace that would use up your quota by then. Hover over it to see when the credit expires. The marker does not schedule or spend a credit.
 
 <picture>
@@ -142,11 +152,47 @@ These three Claude accounts had different five-hour reset schedules.
 
 </details>
 
+### Set a personal Codex deadline
+
+Suppose you have 90% left at 3 pm and want to finish by 9 am tomorrow. That’s 5 percentage points per hour, with 45% left at midnight. The white line still tracks the provider’s reset. The triangle tracks your deadline. If the bar extends past the triangle, you’re using quota more slowly than planned.
+
+<img src="docs/assets/weekly-goal.png" width="360" alt="The weekly bar shows 86% left against a target of 88.5%. The tooltip estimates 4.9 percentage points per hour to meet the deadline.">
+
+<details>
+<summary>Set a one-time goal in codex-weekly-goals.json</summary>
+
+Create this UTF-8 file in `%LOCALAPPDATA%\quota-baton` or your custom `QB_HOME`. Use `quota-baton accounts list --detail` to find the account ID. Replace the example ID, starting percentage and timestamps. Match `reset_at` to the current weekly reset and set an earlier `deadline`. Include the time zone.
+
+```json
+{
+  "cx-000001": {
+    "start": "2026-12-19T15:00:00+09:00",
+    "deadline": "2026-12-20T09:00:00+09:00",
+    "remaining_pct": 90,
+    "reset_at": "2026-12-26T14:00:00+09:00"
+  }
+}
+```
+
+Restart the tray to load the file. The marker disappears at the deadline or when the weekly window changes. The goal respects any weekly reserve. It only changes the display. It won’t change routing, move a reset or spend credits.
+
+</details>
+
 ### Leave quota for other work
 
-Under `[accounts."<account-id>"]` in `config.toml`, set `reserve_5h = 20` to keep 20% of the five-hour allowance or `reserve_7d = 10` to keep 10% of the weekly allowance. Both default to zero.
+In the tray, open **Settings → All settings… → Subscriptions** and choose **Manage** next to the account. Save a five-hour or weekly reserve. The next routing decision uses the new values. A reserve of 0% turns that limit off.
+
+For file-based configuration, under `[accounts."<account-id>"]` in `config.toml`, set `reserve_5h = 20` to keep 20% of the five-hour allowance or `reserve_7d = 10` to keep 10% of the weekly allowance. Both default to zero.
 
 If you set a reserve, the proxy checks that limit before routing requests. When the remaining quota reaches the reserve or there’s no recent reading, the proxy stops sending requests to that account. In-flight requests, delayed usage reports and usage outside quota-baton can still reduce the balance below the reserve.
+
+## Optional Claude API fallback on Windows
+
+If you want Claude Code to keep working after subscriptions run out, choose **Add Claude API key** in the tray. The key appears under Claude with its own status and estimated daily spend. It starts off. Enter a daily limit in USD and confirm paid use to enable it. This permission covers existing and new conversations. A long conversation can be expensive to send again. Each new request tries subscriptions first.
+
+The daily and lifetime limits apply across keys for the same Anthropic organization on this PC. The lowest configured limit wins, including limits on disabled keys. QB reserves the estimated maximum cost before sending a request. It may decline a request even when some budget remains. Choose the key in the tray to stop new paid requests immediately.
+
+**Check funding in the [Claude Console](https://platform.claude.com/spending/billing).** QB cannot tell which balance paid for a request. [Subscriber API credits](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers) exclude Claude Code. Purchased funds or automatic reload may be used. A blocked key in the tray means QB has stopped sending paid requests. The key may still work in other apps. QB estimates can differ from your invoice. Requests sent directly by other apps are outside QB’s spending limits and estimates. See the [Windows guide](docs/user-guide.md#claude-api-키) for limits and recovery.
 
 ## Paid credits in Codex
 
@@ -215,7 +261,7 @@ For a shortcut such as `codex-ab`, set `short = "ab"` under the Codex account in
 
 ## Local data and access
 
-The core forwards CLI request bodies unchanged to the provider. It uses subscription accounts only. The client and admin endpoints use separate credentials and listen on `127.0.0.1` at ports `10200` and `10201`, respectively.
+The core sends requests to the same provider. On Windows, Claude Code can also use a paid Anthropic API key if you explicitly enable fallback. The client and admin endpoints use separate credentials and listen on `127.0.0.1` at ports `10200` and `10201`, respectively.
 
 Windows protects saved OAuth tokens with DPAPI for the current user. Programs running as that user may still access them. `QB_HOME` overrides the data directory.
 
