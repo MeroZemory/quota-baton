@@ -14,11 +14,6 @@ pub fn embed(binary: &str) {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    assert_eq!(
-        env::var("CARGO_CFG_TARGET_ENV").as_deref(),
-        Ok("msvc"),
-        "Windows executable icons currently require the MSVC target (.res linking)"
-    );
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     fs::write(out.join("quota-baton.ico"), ico()).expect("write executable ICO");
     let mut resources = String::from("LANGUAGE 0, 0\n1 ICON \"quota-baton.ico\"\n");
@@ -29,6 +24,29 @@ pub fn embed(binary: &str) {
     }
     fs::write(out.join("quota-baton.rc"), resources).expect("write executable RC");
 
+    // MinGW links a COFF resource object rather than an MSVC .res file.
+    if env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-gnu") {
+        let compiler = env::var_os("RC").unwrap_or_else(|| "x86_64-w64-mingw32-windres".into());
+        let status = Command::new(compiler)
+            .current_dir(&out)
+            .args(["-O", "coff", "quota-baton.rc", "quota-baton.o"])
+            .status()
+            .expect("run windres");
+        assert!(
+            status.success(),
+            "windres failed to compile Windows resources"
+        );
+        println!(
+            "cargo:rustc-link-arg-bin={binary}={}",
+            out.join("quota-baton.o").display()
+        );
+        return;
+    }
+    assert_eq!(
+        env::var("CARGO_CFG_TARGET_ENV").as_deref(),
+        Ok("msvc"),
+        "unsupported Windows resource toolchain"
+    );
     let explicit = env::var_os("RC");
     let compilers = explicit
         .as_ref()
