@@ -28,6 +28,7 @@ use windows::core::PCWSTR;
 
 #[path = "dedicated.rs"]
 mod dedicated;
+pub(crate) use dedicated::cache_only;
 pub(crate) use dedicated::launch_cache_ttl;
 
 const JOURNAL_ENTROPY: &[u8] = b"quota-baton/v1/wiring-journal";
@@ -54,6 +55,7 @@ pub struct CutoverPaths {
     pub codex_config: PathBuf,
     pub codex_qb_home: PathBuf,
     pub npm_dir: PathBuf,
+    local_app_data: Option<PathBuf>,
     pub claude_settings: PathBuf,
     pub claude_command: Option<PathBuf>,
     pub client_key: PathBuf,
@@ -67,6 +69,11 @@ pub struct CutoverPaths {
 }
 
 impl CutoverPaths {
+    fn official_codex(&self) -> Option<PathBuf> {
+        self.local_app_data
+            .as_ref()
+            .map(|p| p.join("Programs/OpenAI/Codex/bin/codex.exe"))
+    }
     fn npm_dir_for(user: &Path, appdata: Option<PathBuf>) -> PathBuf {
         appdata
             .unwrap_or_else(|| user.join("AppData").join("Roaming"))
@@ -95,6 +102,7 @@ impl CutoverPaths {
             session_homes_warning,
             codex_config: codex_root.join("config.toml"),
             codex_qb_home: user.join(".codex-acct").join("qb"),
+            local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
             npm_dir: Self::npm_dir_for(&user, std::env::var_os("APPDATA").map(PathBuf::from)),
             codex_realtime_items: realtime_cpa_items(&codex_root.join("config.toml")),
             claude_command: resolve_claude_command(
@@ -1182,6 +1190,8 @@ fn changed_file_list(paths: &CutoverPaths, journal: &Journal) -> Vec<String> {
     changed
 }
 
+/// A reader is preventing replacement of the wiring journal.
+pub(crate) const JOURNAL_LEASED: &str = "다른 프로그램이 설치 기록(wiring.json)을 사용 중입니다. 사용 중인 프로그램을 닫고 다시 시도하세요.";
 pub(crate) const CPA_DEPENDENCY_REFUSAL: &str = "CPA가 연결 계정의 토큰을 갱신하고 있어 CPA 작업을 끌 수 없습니다. 먼저 계정을 직접 로그인으로 전환하세요.";
 
 fn active_linked_count(home: &Path) -> Result<usize> {
@@ -2701,6 +2711,7 @@ mod tests {
                 session_homes_file: None,
                 session_homes_warning: None,
                 codex_qb_home: qb_home.parent().unwrap().join(".codex-acct/qb"),
+                local_app_data: None,
                 npm_dir: qb_home.parent().unwrap().join("npm"),
                 codex_config: codex,
                 codex_realtime_items: Vec::new(),
@@ -3922,6 +3933,7 @@ pub(crate) mod cpa_dependency_tests {
                 session_homes_file: None,
                 session_homes_warning: None,
                 codex_qb_home: qb_home.parent().unwrap().join(".codex-acct/qb"),
+                local_app_data: None,
                 npm_dir: qb_home.parent().unwrap().join("npm"),
                 codex_config: codex,
                 codex_realtime_items: Vec::new(),

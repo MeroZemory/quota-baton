@@ -262,6 +262,30 @@ fn launcher() -> Result<Vec<u8>> {
     launcher_with_helper(&std::env::current_exe()?)
 }
 
+fn managed_launcher(paths: &CutoverPaths, command: Option<&Path>) -> Result<Vec<u8>> {
+    let Some(command) = command else {
+        return launcher();
+    };
+    anyhow::ensure!(safe_command_path(command), "Codex 실행 경로를 확인하세요");
+    if paths.official_codex().as_deref() == Some(command) {
+        let helper = std::env::current_exe()?;
+        anyhow::ensure!(
+            safe_command_path(&helper),
+            "quota-baton 실행 파일 경로를 확인해 주세요"
+        );
+        return Ok(crate::launcher_script::codex_standalone_launcher_bytes(
+            &helper,
+        ));
+    }
+    let template = String::from_utf8(launcher()?)?;
+    Ok(template
+        .replace(
+            r"%APPDATA%\npm\codex.cmd",
+            command.to_str().context("Codex 실행 경로를 확인하세요")?,
+        )
+        .into_bytes())
+}
+
 fn launcher_with_helper(helper: &Path) -> Result<Vec<u8>> {
     if !safe_command_path(helper) {
         bail!("quota-baton 실행 파일 경로를 확인해 주세요");
@@ -490,6 +514,47 @@ fn claude_launcher_with_helper(command: &Path, helper: &Path) -> Result<Vec<u8>>
     .into_bytes())
 }
 const CLAUDE_UPDATED: &str = "Claude가 업데이트되었습니다 · 실행 경로는 그대로입니다";
+const STANDALONE_LAUNCHER: &str =
+    "Codex 실행기: 공식 단독 설치 형태를 그대로 두고 설치 기록에 실행 경로를 남깁니다";
+
+/// A schema-3 journal still expects the npm-shim launcher, but codex-qb.cmd
+/// may hold exactly that launcher converted to the official standalone shape. Accept it only when the same owned
+/// file now equals `codex_standalone_launcher_bytes(helper)` for the helper
+/// whose npm-shim launcher is the journaled hash, and the official command
+/// exists. Returns that command and the accepted bytes.
+fn standalone_launcher(
+    paths: &CutoverPaths,
+    m: &Manifest,
+    e: &Entry,
+) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    if m.schema != 3
+        || m.mode != CodexMode::Dedicated
+        || m.codex_command.is_some()
+        || e.kind != Kind::File
+        || e.upgrade.is_some()
+        || e.path != m.npm.join("codex-qb.cmd")
+        || !matches_entry(e, true)?
+    {
+        return Ok(None);
+    }
+    let Some(official) = paths.official_codex() else {
+        return Ok(None);
+    };
+    if !safe_command_path(&official) || !fs::metadata(&official).is_ok_and(|f| f.is_file()) {
+        return Ok(None);
+    }
+    let bytes = fs::read(&e.path)?;
+    let Some(helper) = crate::launcher_script::standalone_helper(&bytes) else {
+        return Ok(None);
+    };
+    if !safe_command_path(&helper)
+        || hash_bytes(&crate::launcher_script::codex_launcher_bytes(&helper)) != e.hash
+        || crate::launcher_script::codex_standalone_launcher_bytes(&helper) != bytes
+    {
+        return Ok(None);
+    }
+    Ok(Some((official, bytes)))
+}
 
 fn command_record(path: &Path) -> Result<CommandRecord> {
     if !safe_command_path(path) || !path.is_file() || reparse(path)? {
@@ -512,6 +577,8 @@ fn refreshed_command(record: &CommandRecord) -> Result<Option<CommandRecord>> {
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_command: Option<PathBuf>,
     schema: u8,
     mode: CodexMode,
     #[serde(default = "legacy_claude_mode")]
@@ -554,7 +621,34 @@ struct Manifest {
 
 // Public build: wiring journals are schema 3 only.
 fn save_manifest(paths: &CutoverPaths, m: &Manifest) -> Result<()> {
-    atomic_json(&paths.journal(), m)
+    let saved = atomic_json(&paths.journal(), m);
+    saved.map_err(|error| {
+        if journal_leased(&paths.journal()) {
+            anyhow::anyhow!(JOURNAL_LEASED)
+        } else {
+            error
+        }
+    })
+}
+
+/// True when another handle on the journal does not share deletion, so the
+/// atomic replace cannot succeed. A read-only lease is one such handle.
+fn journal_leased(journal: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    OpenOptions::new()
+        .access_mode(DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .open(journal)
+        .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
+/// Refuse an apply that must rewrite the journal before it changes anything.
+fn ensure_journal_unleased(paths: &CutoverPaths) -> Result<()> {
+    anyhow::ensure!(!journal_leased(&paths.journal()), JOURNAL_LEASED);
+    Ok(())
 }
 fn load_manifest(paths: &CutoverPaths) -> Result<Manifest> {
     load_manifest_at(&paths.journal())
@@ -757,6 +851,14 @@ fn validate_manifest(paths: &CutoverPaths, m: &Manifest) -> Result<()> {
         || (m.mode == CodexMode::Default && m.claude_mode == ClaudeMode::Default)
     {
         bail!("wiring journal의 경로/모드가 현재 홈과 일치하지 않습니다");
+    }
+    if let Some(program) = &m.codex_command {
+        anyhow::ensure!(
+            m.mode == CodexMode::Dedicated
+                && safe_command_path(program)
+                && paths.official_codex().as_ref() == Some(program),
+            "Codex 실행 경로를 확인하세요"
+        );
     }
     image_home::validate_metadata(m)?;
     account_alias::validate_records(m.mode, &m.npm, &m.account_aliases, &m.entries)?;
@@ -1023,6 +1125,13 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Runs once just before the standalone launcher recheck (tests only).
+    static BEFORE_STANDALONE_RECORD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
 fn interrupt(path: &Path, stage: &str) -> Result<()> {
     INTERRUPT.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -1065,7 +1174,7 @@ fn prepare_scratch(paths: &CutoverPaths, m: &mut Manifest, i: usize) -> Result<(
         }
         m.entries[i].pending = Some(fresh_scratch(&m.entries[i])?);
         m.entries[i].pending_identity = None;
-        atomic_json(&paths.journal(), m)?;
+        save_manifest(paths, m)?;
         let tmp = pending_path(&m.entries[i]);
         let result = if m.entries[i].kind == Kind::File {
             OpenOptions::new()
@@ -1085,7 +1194,7 @@ fn prepare_scratch(paths: &CutoverPaths, m: &mut Manifest, i: usize) -> Result<(
         #[cfg(test)]
         interrupt(&m.entries[i].path, "after-create")?;
         m.entries[i].pending_identity = Some(identity(&tmp)?);
-        atomic_json(&paths.journal(), m)?;
+        save_manifest(paths, m)?;
         return Ok(());
     }
 }
@@ -1500,7 +1609,7 @@ fn install_entry_range(
         }
         m.entries[i].identity = Some(identity(&m.entries[i].path)?);
         m.entries[i].done = true;
-        atomic_json(&paths.journal(), m)?;
+        save_manifest(paths, m)?;
         if m.entries[i].kind == Kind::File
             && m.entries[i].pending.is_some()
             && exists(&pending_path(&m.entries[i]))?
@@ -1515,6 +1624,7 @@ fn install_entry_range(
 }
 
 fn install(paths: &CutoverPaths, m: &mut Manifest) -> Result<()> {
+    ensure_journal_unleased(paths)?;
     if m.alias_install_pending {
         return finish_alias_install(paths, m);
     }
@@ -1529,7 +1639,7 @@ fn install(paths: &CutoverPaths, m: &mut Manifest) -> Result<()> {
             // preservation wrapper would prepend another BOM.
             atomic_bytes(&m.claude, &unprotect(&m.claude_payload)?)?;
             m.claude_identity = Some(identity(&m.claude)?);
-            atomic_json(&paths.journal(), m)?;
+            save_manifest(paths, m)?;
         } else if current != m.claude_after {
             bail!("Claude 설정이 변경되어 적용을 중단했습니다");
         }
@@ -1543,13 +1653,14 @@ fn install(paths: &CutoverPaths, m: &mut Manifest) -> Result<()> {
         disable_cpa_tasks(&m.tasks)?;
     }
     m.install_completed = Some(true);
-    atomic_json(&paths.journal(), m)?;
+    save_manifest(paths, m)?;
     Ok(())
 }
 
 // Publish aliases after Qi and title upgrades, without replaying optional actions.
 fn finish_alias_install(paths: &CutoverPaths, m: &mut Manifest) -> Result<()> {
     validate_manifest(paths, m)?;
+    ensure_journal_unleased(paths)?;
     account_alias::preflight_saved(m, false)?;
     for e in m
         .entries
@@ -1583,12 +1694,13 @@ fn finish_alias_install(paths: &CutoverPaths, m: &mut Manifest) -> Result<()> {
     install_entries(paths, m, 0)?;
     m.alias_install_pending = false;
     m.install_completed = Some(true);
-    atomic_json(&paths.journal(), m)?;
+    save_manifest(paths, m)?;
     Ok(())
 }
 
 fn finish_image_install(paths: &CutoverPaths, m: &mut Manifest, start: usize) -> Result<()> {
     validate_manifest(paths, m)?;
+    ensure_journal_unleased(paths)?;
     for e in m
         .entries
         .iter()
@@ -1616,7 +1728,7 @@ fn finish_image_install(paths: &CutoverPaths, m: &mut Manifest, start: usize) ->
     install_entries(paths, m, start)?;
     m.image_install_pending = false;
     m.install_completed = Some(true);
-    atomic_json(&paths.journal(), m)?;
+    save_manifest(paths, m)?;
     Ok(())
 }
 
@@ -1715,6 +1827,7 @@ fn upgrade_directories(m: &Manifest) -> Result<()> {
 
 fn resume_upgrade(paths: &CutoverPaths, m: &mut Manifest, i: usize) -> Result<()> {
     validate_manifest(paths, m)?;
+    ensure_journal_unleased(paths)?;
     upgrade_directories(m)?;
     if !upgrade_state(&m.entries[i])? {
         #[cfg(test)]
@@ -1774,7 +1887,7 @@ fn resume_upgrade(paths: &CutoverPaths, m: &mut Manifest, i: usize) -> Result<()
     e.identity = e.pending_identity.take();
     e.pending = None;
     // e.original is deliberately untouched: it is the unwire backup anchor.
-    atomic_json(&paths.journal(), m)?;
+    save_manifest(paths, m)?;
     Ok(())
 }
 
@@ -1843,6 +1956,9 @@ fn upgrade_completed(
                     .push(format!("게시 임시 파일을 정리합니다: {}", tmp.display()));
             }
         }
+        // Set when codex-qb.cmd is the journaled launcher converted to the
+        // official standalone shape; recorded only after every preflight passes.
+        let mut standalone: Option<(PathBuf, Vec<u8>)> = None;
         // Preflight all candidates before mutation. No default source/key reads.
         for e in &m.entries {
             if !upgrade_path(m, &e.path)? {
@@ -1856,6 +1972,7 @@ fn upgrade_completed(
                         .as_ref()
                         .is_some_and(|h| e.path == h.join("config.toml")))
                 && e.identity.is_some();
+            let mut probe = None;
             if e.upgrade.is_some() {
                 upgrade_state(e)?;
             } else {
@@ -1866,15 +1983,22 @@ fn upgrade_completed(
                 if merge_config {
                     observed.identity = Some(identity(&e.path)?);
                 }
-                if !matches_entry(&observed, force || merge_config)? {
+                if !force && !merge_config {
+                    probe = standalone_launcher(paths, m, e)?;
+                }
+                if !matches_entry(&observed, force || merge_config || probe.is_some())? {
                     bail!(
                         "전용 파일이 변경되었습니다. 같은 파일의 내용 변경만 --force로 허용할 수 있습니다"
                     );
                 }
             }
             let before = fs::read(&e.path)?;
+            if let Some((official, accepted)) = &probe {
+                anyhow::ensure!(&before == accepted, "업그레이드 교체 대상이 변경되었습니다");
+                standalone = Some((official.clone(), accepted.clone()));
+            }
             if e.upgrade.is_none() {
-                if !force && !merge_config && hash_bytes(&before) != e.hash {
+                if !force && !merge_config && probe.is_none() && hash_bytes(&before) != e.hash {
                     bail!("업그레이드 교체 대상이 변경되었습니다");
                 }
                 observed.hash = hash_bytes(&before);
@@ -1914,7 +2038,8 @@ fn upgrade_completed(
             } else if e.path.file_name().is_some_and(|n| n == "settings.json") {
                 dedicated_claude_title_bytes(&before)?
             } else if e.path == m.npm.join("codex-qb.cmd") {
-                launcher()?
+                let command = probe.as_ref().map(|(official, _)| official.as_path());
+                managed_launcher(paths, command.or(m.codex_command.as_deref()))?
             } else if let Some(bytes) =
                 account_alias::upgrade_bytes(&m.npm, &m.account_aliases, &e.path)?
             {
@@ -1968,13 +2093,69 @@ fn upgrade_completed(
                 }
             }
         }
+        // Even cleanup of a proven publication link, or resuming an already
+        // staged replacement, can mutate files before the first journal save.
+        // A decision-only refresh with no such work still needs no journal write.
+        if apply
+            && (standalone.is_some()
+                || command_update.is_some()
+                || !publication_scratch.is_empty()
+                || image_addition.is_some()
+                || !aliases.is_empty()
+                || plans.iter().any(|(observed, before, after)| {
+                    let saved = m.entries.iter().find(|e| e.path == observed.path).unwrap();
+                    before != after
+                        || saved.upgrade.is_some()
+                        || observed.image_base != saved.image_base
+                }))
+        {
+            stage = "upgrade-journal-preflight";
+            ensure_journal_unleased(paths)?;
+        }
+        if let Some((official, accepted)) = standalone {
+            report.summary.push(STANDALONE_LAUNCHER.into());
+            if apply {
+                // The launcher is unchanged; the journal now names the command
+                // it runs and its observed bytes, so later upgrades regenerate
+                // the same standalone shape instead of the npm shim.
+                let launcher = m.npm.join("codex-qb.cmd");
+                #[cfg(test)]
+                BEFORE_STANDALONE_RECORD.with(|hook| hook.borrow_mut().take().map(|f| f()));
+                // Recheck the same owned file and the accepted bytes right
+                // before the journal adopts them; any change since the
+                // preflight refuses without saving.
+                stage = "upgrade-file-preflight";
+                let mut held = m
+                    .entries
+                    .iter()
+                    .find(|e| e.path == launcher)
+                    .context("Codex 실행기 기록이 없습니다")?
+                    .clone();
+                held.hash = hash_bytes(&accepted);
+                anyhow::ensure!(
+                    matches_entry(&held, false)? && fs::read(&launcher)? == accepted,
+                    "업그레이드 교체 대상이 변경되었습니다"
+                );
+                stage = "upgrade-standalone-record";
+                m.codex_command = Some(official);
+                let e = m
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.path == launcher)
+                    .context("Codex 실행기 기록이 없습니다")?;
+                e.hash = hash_bytes(&accepted);
+                e.payload = Some(protect(&accepted)?);
+                validate_manifest(paths, m)?;
+                save_manifest(paths, m)?;
+            }
+        }
         if let Some(command) = command_update {
             report.summary.push(CLAUDE_UPDATED.into());
             if apply {
                 // Persist only after every upgrade preflight succeeds, even when
                 // all owned launcher/settings bytes are already current.
                 m.command = Some(command);
-                atomic_json(&paths.journal(), m)?;
+                save_manifest(paths, m)?;
             }
         }
         stage = "upgrade-publication";
@@ -2018,7 +2199,7 @@ fn upgrade_completed(
                     });
                     e.pending = None;
                     e.pending_identity = None;
-                    atomic_json(&paths.journal(), m)?;
+                    save_manifest(paths, m)?;
                 }
                 resume_upgrade(paths, m, i)?;
             } else if apply && observed.image_base != m.entries[i].image_base {
@@ -2027,7 +2208,7 @@ fn upgrade_completed(
                     bail!("Qi 기준 config 관찰 대상이 변경되었습니다");
                 }
                 m.entries[i].image_base = observed.image_base;
-                atomic_json(&paths.journal(), m)?;
+                save_manifest(paths, m)?;
             }
         }
         if let Some((home, entries)) = image_addition {
@@ -2044,7 +2225,7 @@ fn upgrade_completed(
                 m.install_completed = Some(false);
                 m.entries.extend(entries);
                 validate_manifest(paths, m)?;
-                atomic_json(&paths.journal(), m)?;
+                save_manifest(paths, m)?;
                 finish_image_install(paths, m, start)?;
             }
         }
@@ -2059,7 +2240,7 @@ fn upgrade_completed(
             m.alias_install_pending = true;
             m.install_completed = Some(false);
             validate_manifest(paths, m)?;
-            atomic_json(&paths.journal(), m)?;
+            save_manifest(paths, m)?;
             finish_alias_install(paths, m)?;
         }
         report.warnings.extend(scratch_warnings(m));
@@ -2242,7 +2423,7 @@ fn validate_resume_inputs(paths: &CutoverPaths, options: &WireOptions, m: &Manif
 }
 
 /// R5: an explicit `--claude-main-cache-ttl` on an existing dedicated journal
-/// changes only the saved decision. It is saved first, in one atomic journal
+/// changes only the saved decision. It is saved first, in one atomic side-file
 /// write, so a later refused file refresh leaves the new decision in place.
 /// Refresh and `--force` without the option never change it.
 pub(super) fn wire(
@@ -2281,6 +2462,25 @@ pub(super) fn wire(
     }
 }
 
+/// Do not enter the wire/upgrade planner when an existing user wants only
+/// the Claude cache preference. In particular, leave Codex files untouched.
+pub(crate) fn cache_only(
+    paths: &CutoverPaths,
+    apply: bool,
+    wanted: MainCacheTtl,
+) -> Result<Vec<String>> {
+    let old = load_manifest(paths)?;
+    if old.retained || old.claude_mode != ClaudeMode::Dedicated {
+        bail!(CACHE_TTL_DEDICATED_ONLY);
+    }
+    validate_manifest(paths, &old)?;
+    let mut lines = decision_lines(paths, apply, Some(wanted))?;
+    if apply && let Some(line) = current_folder_line(paths, None) {
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
 /// R5 decision lines of `wire`: the saved decision (saved here when it changes
 /// and `apply`), and in a preview the current-folder judgment.
 fn decision_lines(
@@ -2291,33 +2491,31 @@ fn decision_lines(
     let mut lines = Vec::new();
     let after = if paths.journal().exists() {
         match load_manifest(paths) {
-            Ok(mut old) if !old.retained && old.claude_mode == ClaudeMode::Dedicated => {
-                let before = old.claude_main_cache_ttl;
+            Ok(old) if !old.retained && old.claude_mode == ClaudeMode::Dedicated => {
+                let before = saved_decision(&paths.journal(), &old);
+                let before_label = before.map_or_else(|why| why, decision_label);
                 match wanted {
-                    Some(wanted) if before != Some(wanted) => {
+                    Some(wanted) if before != Ok(Some(wanted)) => {
                         validate_manifest(paths, &old)?;
                         if apply {
-                            old.claude_main_cache_ttl = Some(wanted);
+                            // Keep the journal intact even when readers hold it open.
                             #[cfg(test)]
                             interrupt(&paths.journal(), "decision-before-save")?;
-                            save_manifest(paths, &old)?;
+                            save_decision(&paths.journal(), wanted)?;
                             #[cfg(test)]
                             interrupt(&paths.journal(), "decision-after-save")?;
                         }
                         lines.push(format!(
                             "주 대화 캐시 수명 결정: {} → {}{}",
-                            decision_label(before),
+                            before_label,
                             decision_label(Some(wanted)),
                             if apply { " (저장함)" } else { "" }
                         ));
                         Some(Some(wanted))
                     }
                     _ => {
-                        lines.push(format!(
-                            "주 대화 캐시 수명 결정: {} (그대로)",
-                            decision_label(before)
-                        ));
-                        Some(before)
+                        lines.push(format!("주 대화 캐시 수명 결정: {before_label} (그대로)"));
+                        before.ok()
                     }
                 }
             }
@@ -2377,11 +2575,62 @@ fn current_folder_line(
 }
 
 /// Install-state gates of the saved decision, shared by the launcher, the
-/// `wire` preview and `doctor`. Reads only the wiring journal.
+/// `wire` preview and `doctor`. Read the cache preference only after validating the install state.
 fn journal_wiring(journal: &Path) -> Wiring {
     journal_manifest(journal).map_or_else(Wiring::Unavailable, |m| {
-        Wiring::Decided(m.claude_main_cache_ttl)
+        saved_decision(journal, &m).map_or_else(Wiring::Unavailable, Wiring::Decided)
     })
+}
+
+/// R5 decision file next to the wiring journal. `wire --claude-main-cache-ttl`
+/// on an existing install writes only this file, even under a journal lease.
+const DECISION_FILE: &str = "claude-main-cache-ttl.json";
+const DECISION_UNREADABLE: &str = "주 대화 캐시 수명 결정 기록을 읽지 못함";
+
+#[derive(Serialize, Deserialize)]
+struct DecisionFile {
+    schema: u8,
+    claude_main_cache_ttl: MainCacheTtl,
+}
+
+fn decision_path(journal: &Path) -> PathBuf {
+    journal.with_file_name(DECISION_FILE)
+}
+
+/// The saved decision: the side file when present, else the journal field
+/// (installs and journals from before the side file).
+fn saved_decision(
+    journal: &Path,
+    m: &Manifest,
+) -> std::result::Result<Option<MainCacheTtl>, &'static str> {
+    match fs::read(decision_path(journal)) {
+        Ok(bytes) => serde_json::from_slice::<DecisionFile>(&bytes)
+            .ok()
+            .filter(|d| d.schema == 1)
+            .map(|d| Some(d.claude_main_cache_ttl))
+            .ok_or(DECISION_UNREADABLE),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(m.claude_main_cache_ttl),
+        Err(_) => Err(DECISION_UNREADABLE),
+    }
+}
+
+fn save_decision(journal: &Path, decision: MainCacheTtl) -> Result<()> {
+    atomic_json(
+        &decision_path(journal),
+        &DecisionFile {
+            schema: 1,
+            claude_main_cache_ttl: decision,
+        },
+    )
+}
+
+fn remove_decision(journal: &Path) -> Result<()> {
+    let path = decision_path(journal);
+    ancestors_safe(&path)?;
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 fn journal_manifest(journal: &Path) -> std::result::Result<Manifest, &'static str> {
@@ -2445,7 +2694,8 @@ pub(crate) fn launch_cache_ttl(qb_home: &Path, settings: Option<&Path>) -> Wirin
     if settings.is_none_or(|path| comparable_path(path) != recorded) {
         return Wiring::Unavailable("--settings 경로가 기록과 다름");
     }
-    Wiring::Decided(m.claude_main_cache_ttl)
+    let journal = qb_home.join("journal").join("wiring.json");
+    saved_decision(&journal, &m).map_or_else(Wiring::Unavailable, Wiring::Decided)
 }
 
 fn wire_files(
@@ -2574,13 +2824,14 @@ fn wire_files(
             }
             if apply {
                 validate_resume_inputs(paths, &options, &old)?;
+                ensure_journal_unleased(paths)?;
                 // An explicit opt-out also applies to optional actions saved
                 // before an interrupted install. Keep all other recovery state.
                 if !options.autostart
                     && old.install_completed != Some(true)
                     && old.autostart.take().is_some()
                 {
-                    atomic_json(&paths.journal(), &old)?;
+                    save_manifest(paths, &old)?;
                 }
                 // Keep the old observation through all existing install checks
                 // and recovery writes. Failed/interrupted resumes must still
@@ -2588,7 +2839,7 @@ fn wire_files(
                 install(paths, &mut old)?;
                 if let Some(command) = command_update {
                     old.command = Some(command);
-                    atomic_json(&paths.journal(), &old)?;
+                    save_manifest(paths, &old)?;
                 }
                 if !aliases.is_empty()
                     || (old.mode == CodexMode::Dedicated && old.image_home.is_none())
@@ -2926,6 +3177,7 @@ fn wire_files(
     }
     let mut manifest = Manifest {
         schema: 3,
+        codex_command: None,
         mode,
         claude_mode,
         command,
@@ -2990,7 +3242,11 @@ fn wire_files(
     if !apply {
         return Ok(report);
     }
-    atomic_json(&paths.journal(), &manifest)?;
+    ensure_journal_unleased(paths)?;
+    // A side file left by an interrupted unwire must not override the fresh
+    // decision. Only clear it after validating the whole installation plan.
+    remove_decision(&paths.journal())?;
+    save_manifest(paths, &manifest)?;
     install(paths, &mut manifest)?;
     report.warnings.extend(scratch_warnings(&manifest));
     Ok(report)
@@ -3117,6 +3373,9 @@ fn json_member_spans(text: &str) -> Option<Vec<(String, usize, usize, usize)>> {
 }
 
 pub(super) fn unwire(paths: &CutoverPaths, apply: bool, force: bool) -> Result<Report> {
+    if apply {
+        ensure_journal_unleased(paths)?;
+    }
     let mut m: Manifest = serde_json::from_slice(&fs::read(paths.journal())?)
         .map_err(|_| anyhow::anyhow!("dedicated journal 형식이 올바르지 않습니다"))?;
     validate_manifest(paths, &m)?;
@@ -3177,7 +3436,7 @@ pub(super) fn unwire(paths: &CutoverPaths, apply: bool, force: bool) -> Result<R
                         }
                     }
                     m.entries[i].removed = true;
-                    atomic_json(&paths.journal(), &m)?;
+                    save_manifest(paths, &m)?;
                     continue;
                 }
                 if !matches_entry(e, force)? {
@@ -3205,12 +3464,12 @@ pub(super) fn unwire(paths: &CutoverPaths, apply: bool, force: bool) -> Result<R
                     }
                 }
                 m.entries[i] = reverse;
-                atomic_json(&paths.journal(), &m)?;
+                save_manifest(paths, &m)?;
             }
             install_existing(paths, &mut m, i)?;
             m.entries[i].identity = Some(identity(&m.entries[i].path)?);
             m.entries[i].removed = true;
-            atomic_json(&paths.journal(), &m)?;
+            save_manifest(paths, &m)?;
             continue;
         }
         if let Some(tmp) = e.pending.as_ref().filter(|_| !e.removed)
@@ -3246,7 +3505,7 @@ pub(super) fn unwire(paths: &CutoverPaths, apply: bool, force: bool) -> Result<R
         }
         if !exists(&e.path)? {
             m.entries[i].removed = true;
-            atomic_json(&paths.journal(), &m)?;
+            save_manifest(paths, &m)?;
             continue;
         }
         let unfinished_junction = e.kind == Kind::Junction
@@ -3275,7 +3534,7 @@ pub(super) fn unwire(paths: &CutoverPaths, apply: bool, force: bool) -> Result<R
             Kind::File | Kind::Hardlink => fs::remove_file(&e.path)?,
         }
         m.entries[i].removed = true;
-        atomic_json(&paths.journal(), &m)?;
+        save_manifest(paths, &m)?;
     }
     if !m.claude_restored {
         let current = hash_file(&m.claude)?;
@@ -3296,7 +3555,7 @@ pub(super) fn unwire(paths: &CutoverPaths, apply: bool, force: bool) -> Result<R
         } else {
             refused.push(m.claude.display().to_string());
         }
-        atomic_json(&paths.journal(), &m)?;
+        save_manifest(paths, &m)?;
     }
     if !m.optional_restored {
         if let Some(a) = &m.autostart {
@@ -3311,7 +3570,7 @@ pub(super) fn unwire(paths: &CutoverPaths, apply: bool, force: bool) -> Result<R
         }
         restore_cpa_tasks(&m.tasks)?;
         m.optional_restored = true;
-        atomic_json(&paths.journal(), &m)?;
+        save_manifest(paths, &m)?;
     }
     if !refused.is_empty() {
         bail!(
@@ -3321,8 +3580,10 @@ pub(super) fn unwire(paths: &CutoverPaths, apply: bool, force: bool) -> Result<R
     }
     if m.entries.iter().any(|e| !e.removed) {
         m.retained = true;
-        atomic_json(&paths.journal(), &m)?;
+        save_manifest(paths, &m)?;
     } else {
+        // Decision first: a leftover side file must never outlive its journal.
+        remove_decision(&paths.journal())?;
         fs::remove_file(paths.journal())?;
     }
     Ok(report)
@@ -4954,6 +5215,7 @@ trusted_hash = "synthetic-hook-hash"
             codex_auth: source.join("auth.json"),
             codex_config: source.join("config.toml"),
             codex_qb_home: dir.path().join(".codex-acct/qb"),
+            local_app_data: Some(dir.path().join("AppData/Local")),
             npm_dir: npm.clone(),
             codex_session_auth: Vec::new(),
             codex_session_homes: Vec::new(),
@@ -6952,6 +7214,246 @@ trusted_hash = "synthetic-hook-hash"
         assert_eq!(snapshot(&p), sources);
     }
 
+    /// Schema-3 npm install whose codex-qb.cmd was then converted in place
+    /// (same file id) to `standalone` bytes.
+    fn standalone_fixture(official: bool) -> (tempfile::TempDir, CutoverPaths, PathBuf) {
+        let (dir, p) = fixture();
+        r32_run(&p, true, false).unwrap();
+        let m = manifest(&p);
+        assert_eq!(m.schema, 3);
+        assert!(m.codex_command.is_none());
+        let path = p.npm_dir.join("codex-qb.cmd");
+        assert_eq!(fs::read(&path).unwrap(), launcher().unwrap());
+        if official {
+            let exe = p.official_codex().unwrap();
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, b"synthetic path fixture, never executed").unwrap();
+        }
+        (dir, p, path)
+    }
+
+    fn convert_in_place(path: &Path, bytes: &[u8]) {
+        let id = identity(path).unwrap();
+        fs::write(path, bytes).unwrap();
+        assert_eq!(identity(path).unwrap(), id, "hand edit keeps the file id");
+    }
+
+    fn standalone_bytes() -> Vec<u8> {
+        crate::launcher_script::codex_standalone_launcher_bytes(&std::env::current_exe().unwrap())
+    }
+
+    #[test]
+    fn standalone_launcher_upgrade_keeps_bytes_and_records_the_official_command() {
+        let (_dir, p, path) = standalone_fixture(true);
+        let bytes = standalone_bytes();
+        convert_in_place(&path, &bytes);
+        let id = identity(&path).unwrap();
+        let journal = fs::read(p.journal()).unwrap();
+        let owned = r32_owned(&p);
+
+        // Preview: accepted, no launcher diff, nothing written.
+        let dry = r32_run(&p, false, false).unwrap();
+        assert!(
+            !dry.changed.contains(&path.display().to_string()),
+            "{dry:?}"
+        );
+        assert!(output(&dry).contains(STANDALONE_LAUNCHER));
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+        assert_eq!(r32_owned(&p), owned);
+        // A cache lifetime change previews cleanly as well.
+        let ttl = WireOptions {
+            claude_main_cache_ttl: Some(MainCacheTtl::OneHour),
+            ..WireOptions::default()
+        };
+        wire_with_task_query(&p, false, ttl, &|_| panic!("upgrade queried tasks")).unwrap();
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+
+        // Apply: launcher untouched, journal names the command and the bytes.
+        let applied = r32_run(&p, true, false).unwrap();
+        assert!(!applied.changed.contains(&path.display().to_string()));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(identity(&path).unwrap(), id);
+        let m = manifest(&p);
+        assert_eq!(m.schema, 3);
+        assert_eq!(m.codex_command, p.official_codex());
+        let e = m.entries.iter().find(|e| e.path == path).unwrap();
+        assert_eq!(e.hash, hash_bytes(&bytes));
+        assert_eq!(unprotect(e.payload.as_deref().unwrap()).unwrap(), bytes);
+        assert_eq!(e.identity, Some(id));
+        assert!(e.upgrade.is_none());
+        validate_manifest(&p, &m).unwrap();
+        assert_eq!(
+            managed_launcher(&p, m.codex_command.as_deref()).unwrap(),
+            bytes
+        );
+
+        // Idempotent: the next upgrade regenerates the same standalone bytes.
+        let journal = fs::read(p.journal()).unwrap();
+        let again = r32_run(&p, true, false).unwrap();
+        assert!(again.changed.is_empty(), "{again:?}");
+        assert!(!output(&again).contains(STANDALONE_LAUNCHER));
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // The accepted launcher is still an owned object: unwire removes it.
+        super::unwire(&p, true, false).unwrap();
+        assert!(!path.exists());
+        assert!(!p.journal().exists());
+    }
+
+    #[test]
+    fn standalone_launcher_any_other_difference_keeps_the_refusal() {
+        let other_helper = crate::launcher_script::codex_standalone_launcher_bytes(Path::new(
+            r"C:\synthetic\other\quota-baton.exe",
+        ));
+        let mut extra = standalone_bytes();
+        extra.push(b' ');
+        let mut cases = vec![
+            ("one extra byte", extra),
+            ("helper not journaled", other_helper),
+        ];
+        let mut edited = String::from_utf8(standalone_bytes()).unwrap();
+        edited = edited.replace("set \"CODEX_MANAGED_BY_BUN=\"\r\n", "");
+        cases.push(("one clear removed", edited.into_bytes()));
+        for (case, bytes) in cases {
+            let (_dir, p, path) = standalone_fixture(true);
+            convert_in_place(&path, &bytes);
+            let journal = fs::read(p.journal()).unwrap();
+            for apply in [false, true] {
+                let error = format!("{:#}", r32_run(&p, apply, false).unwrap_err());
+                assert!(error.contains("upgrade-file-preflight"), "{case}: {error}");
+            }
+            assert_eq!(fs::read(p.journal()).unwrap(), journal, "{case}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{case}");
+        }
+        // Same bytes in a replacement file (new id) are not the owned launcher.
+        let (_dir, p, path) = standalone_fixture(true);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, standalone_bytes()).unwrap();
+        let journal = fs::read(p.journal()).unwrap();
+        for apply in [false, true] {
+            let error = format!("{:#}", r32_run(&p, apply, false).unwrap_err());
+            assert!(error.contains("upgrade-file-preflight"), "new id: {error}");
+        }
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+    }
+
+    #[test]
+    fn standalone_launcher_change_before_the_journal_save_refuses_without_saving() {
+        type Change = fn(&Path);
+        let cases: [(&str, Change); 2] = [
+            ("byte appended in place", |path| {
+                let mut bytes = fs::read(path).unwrap();
+                bytes.push(b' ');
+                convert_in_place(path, &bytes);
+            }),
+            ("same bytes, new file id", |path| {
+                let bytes = fs::read(path).unwrap();
+                fs::remove_file(path).unwrap();
+                fs::write(path, bytes).unwrap();
+            }),
+        ];
+        for (case, change) in cases {
+            let (_dir, p, path) = standalone_fixture(true);
+            convert_in_place(&path, &standalone_bytes());
+            let journal = fs::read(p.journal()).unwrap();
+            let target = path.clone();
+            BEFORE_STANDALONE_RECORD
+                .with(|hook| *hook.borrow_mut() = Some(Box::new(move || change(&target))));
+            let error = format!("{:#}", r32_run(&p, true, false).unwrap_err());
+            assert!(error.contains("upgrade-file-preflight"), "{case}: {error}");
+            assert_eq!(fs::read(p.journal()).unwrap(), journal, "{case}");
+            assert!(manifest(&p).codex_command.is_none(), "{case}");
+            BEFORE_STANDALONE_RECORD.with(|hook| assert!(hook.borrow().is_none()));
+        }
+    }
+
+    #[test]
+    fn standalone_launcher_with_an_older_helper_is_recorded_then_rewritten_in_one_apply() {
+        let (_dir, p, path) = standalone_fixture(true);
+        // The journaled npm launcher names a helper other than this exe.
+        let old_helper = p
+            .npm_dir
+            .parent()
+            .unwrap()
+            .join("Old Programs/quota-baton/quota-baton.exe");
+        assert!(safe_command_path(&old_helper));
+        let npm = crate::launcher_script::codex_launcher_bytes(&old_helper);
+        convert_in_place(&path, &npm);
+        let mut m = manifest(&p);
+        let entry = m.entries.iter_mut().find(|e| e.path == path).unwrap();
+        entry.hash = hash_bytes(&npm);
+        entry.payload = Some(protect(&npm).unwrap());
+        atomic_json(&p.journal(), &m).unwrap();
+        let converted = crate::launcher_script::codex_standalone_launcher_bytes(&old_helper);
+        convert_in_place(&path, &converted);
+        let journal = fs::read(p.journal()).unwrap();
+
+        let dry = r32_run(&p, false, false).unwrap();
+        assert_eq!(dry.changed, vec![path.display().to_string()]);
+        assert!(output(&dry).contains(STANDALONE_LAUNCHER));
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+        assert_eq!(fs::read(&path).unwrap(), converted);
+
+        let applied = r32_run(&p, true, false).unwrap();
+        assert_eq!(applied.changed, vec![path.display().to_string()]);
+        let current = standalone_bytes();
+        assert_ne!(current, converted);
+        assert_eq!(fs::read(&path).unwrap(), current);
+        let m = manifest(&p);
+        assert_eq!(m.schema, 3);
+        assert_eq!(m.codex_command, p.official_codex());
+        let e = m.entries.iter().find(|e| e.path == path).unwrap();
+        assert_eq!(e.hash, hash_bytes(&current));
+        assert_eq!(unprotect(e.payload.as_deref().unwrap()).unwrap(), current);
+        assert_eq!(e.identity, Some(identity(&path).unwrap()));
+        assert!(e.upgrade.is_none() && e.pending.is_none());
+        validate_manifest(&p, &m).unwrap();
+
+        let journal = fs::read(p.journal()).unwrap();
+        assert!(r32_run(&p, true, false).unwrap().changed.is_empty());
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+    }
+
+    #[test]
+    fn standalone_launcher_needs_the_official_command() {
+        let (_dir, p, path) = standalone_fixture(false);
+        convert_in_place(&path, &standalone_bytes());
+        let journal = fs::read(p.journal()).unwrap();
+        for apply in [false, true] {
+            let error = format!("{:#}", r32_run(&p, apply, false).unwrap_err());
+            assert!(error.contains("upgrade-file-preflight"), "{error}");
+        }
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+        assert_eq!(fs::read(&path).unwrap(), standalone_bytes());
+    }
+
+    #[test]
+    fn standalone_launcher_leaves_npm_installs_unchanged() {
+        for official in [false, true] {
+            let (_dir, p, path) = standalone_fixture(official);
+            let journal = fs::read(p.journal()).unwrap();
+            let report = r32_run(&p, true, false).unwrap();
+            assert!(report.changed.is_empty(), "{report:?}");
+            assert!(!output(&report).contains(STANDALONE_LAUNCHER));
+            assert_eq!(fs::read(p.journal()).unwrap(), journal);
+            assert_eq!(fs::read(&path).unwrap(), launcher().unwrap());
+            assert!(manifest(&p).codex_command.is_none());
+        }
+        // The npm-shim templates are byte-for-byte what they were.
+        let (_dir, p) = fixture();
+        let npm = managed_launcher(&p, Some(&p.npm_dir.join("codex.cmd"))).unwrap();
+        let npm = String::from_utf8(npm).unwrap();
+        assert!(!npm.contains("CODEX_MANAGED_") && !npm.contains(":update"));
+        assert_eq!(managed_launcher(&p, None).unwrap(), launcher().unwrap());
+        // A schema-3 journal may name only the official command.
+        let (_dir, p, _) = standalone_fixture(true);
+        let mut m = manifest(&p);
+        m.codex_command = Some(p.npm_dir.join("codex.cmd"));
+        assert!(validate_manifest(&p, &m).is_err());
+        m.codex_command = p.official_codex();
+        validate_manifest(&p, &m).unwrap();
+    }
+
     #[test]
     fn r32_upgrade_old_r3_preserves_current_extras_and_is_idempotent() {
         let (_dir, p) = fixture();
@@ -7798,8 +8300,9 @@ trusted_hash = "synthetic-hook-hash"
         };
         wire_with_task_query(p, apply, options, &|_| panic!("unrequested task backend"))
     }
+    /// The saved decision as every reader sees it (side file first).
     fn decision(p: &CutoverPaths) -> Option<MainCacheTtl> {
-        load_manifest(p).unwrap().claude_main_cache_ttl
+        saved_decision(&p.journal(), &load_manifest(p).unwrap()).unwrap()
     }
     fn user_of(p: &CutoverPaths) -> PathBuf {
         claude_home(p).unwrap().parent().unwrap().to_path_buf()
@@ -7853,6 +8356,289 @@ trusted_hash = "synthetic-hook-hash"
         assert_eq!(decision(&p), Some(MainCacheTtl::Default));
     }
 
+    /// Simulate a legacy reader that shares read access only.
+    fn legacy_lease(p: &CutoverPaths) -> fs::File {
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(p.journal())
+            .unwrap()
+    }
+
+    fn ttl_only(p: &CutoverPaths, apply: bool, ttl: MainCacheTtl) -> Result<Report> {
+        let options = WireOptions {
+            claude_main_cache_ttl: Some(ttl),
+            ..WireOptions::default()
+        };
+        wire_with_task_query(p, apply, options, &|_| {
+            panic!("decision change queried tasks")
+        })
+    }
+
+    /// Complete Codex+Claude dedicated install with a schema-3 journal.
+    fn leased_install() -> (tempfile::TempDir, CutoverPaths) {
+        let (dir, p) = fixture();
+        r32_run(&p, true, false).unwrap();
+        assert_eq!(load_manifest(&p).unwrap().schema, 3);
+        (dir, p)
+    }
+
+    #[test]
+    fn r5_cache_only_preserves_other_files_and_obeys_preview() {
+        let (_dir, p) = leased_install();
+        let _lease = legacy_lease(&p);
+        let journal = fs::read(p.journal()).unwrap();
+        let before = claude_files(&p);
+        cache_only(&p, false, MainCacheTtl::Default).unwrap();
+        assert!(!decision_path(&p.journal()).exists());
+        cache_only(&p, true, MainCacheTtl::Default).unwrap();
+        assert_eq!(decision(&p), Some(MainCacheTtl::Default));
+        assert_eq!(claude_files(&p), before);
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+    }
+
+    #[test]
+    fn r5_side_file_changes_the_decision_while_the_journal_is_leased() {
+        let (_dir, p) = leased_install();
+        let side = decision_path(&p.journal());
+        assert!(!side.exists());
+        let settings = dedicated_settings(&p);
+        let journal = fs::read(p.journal()).unwrap();
+        let lease = legacy_lease(&p);
+        // The lease blocks every journal rewrite, while allowing reads.
+        let error = save_manifest(&p, &load_manifest(&p).unwrap()).unwrap_err();
+        assert_eq!(error.to_string(), JOURNAL_LEASED);
+
+        for (ttl, label) in [
+            (MainCacheTtl::Default, "1h → default (저장함)"),
+            (MainCacheTtl::OneHour, "default → 1h (저장함)"),
+        ] {
+            let report = ttl_only(&p, true, ttl).unwrap();
+            assert!(output(&report).contains(label), "{report:?}");
+            assert_eq!(fs::read(p.journal()).unwrap(), journal);
+            let saved: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+            assert_eq!(saved["schema"], 1);
+            assert_eq!(
+                saved["claude_main_cache_ttl"],
+                serde_json::to_value(ttl).unwrap()
+            );
+            // Launcher and doctor read the same view (doctor_line calls it).
+            assert_eq!(
+                launch_cache_ttl(&p.qb_home, Some(&settings)),
+                Wiring::Decided(Some(ttl))
+            );
+            assert_eq!(journal_wiring(&p.journal()), Wiring::Decided(Some(ttl)));
+        }
+        let preview = ttl_only(&p, false, MainCacheTtl::OneHour).unwrap();
+        let text = output(&preview);
+        assert!(
+            text.contains("주 대화 캐시 수명 결정: 1h (그대로)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("현재 폴더에서 claude-qb를 실행하면:"),
+            "{text}"
+        );
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+
+        // An unreadable side file never falls back to the journal value.
+        let good = fs::read(&side).unwrap();
+        fs::write(&side, b"{").unwrap();
+        assert_eq!(
+            launch_cache_ttl(&p.qb_home, Some(&settings)),
+            Wiring::Unavailable(DECISION_UNREADABLE)
+        );
+        fs::write(&side, good).unwrap();
+
+        drop(lease);
+        super::unwire(&p, true, false).unwrap();
+        assert!(!side.exists() && !p.journal().exists());
+    }
+
+    #[test]
+    fn r5_side_file_wins_and_a_stale_one_never_reaches_a_new_install() {
+        let (_dir, p) = leased_install();
+        let side = decision_path(&p.journal());
+        // Journal field 1h (fresh install), side file default: the side file wins.
+        save_decision(&p.journal(), MainCacheTtl::Default).unwrap();
+        assert_eq!(decision(&p), Some(MainCacheTtl::Default));
+        // A side file left behind (interrupted unwire) is removed by the next
+        // install, whose journal records its own decision.
+        let journal = fs::read(p.journal()).unwrap();
+        let held = p.journal().with_extension("held");
+        fs::rename(p.journal(), &held).unwrap();
+        assert!(side.exists());
+        let preview = ttl_only(&p, false, MainCacheTtl::OneHour);
+        drop(preview);
+        assert!(side.exists(), "a preview removes nothing");
+        fs::rename(&held, p.journal()).unwrap();
+        assert_eq!(fs::read(p.journal()).unwrap(), journal);
+        super::unwire(&p, true, false).unwrap();
+        assert!(!side.exists());
+        save_decision(&p.journal(), MainCacheTtl::Default).unwrap();
+        r32_run(&p, true, false).unwrap();
+        assert!(!side.exists());
+        assert_eq!(decision(&p), Some(MainCacheTtl::OneHour));
+    }
+
+    #[test]
+    fn r5_fresh_and_retained_wire_preserve_side_file_until_validated_plan() {
+        for retained in [false, true] {
+            let (_dir, p) = fixture();
+            if retained {
+                r32_run(&p, true, false).unwrap();
+                let sessions = p.codex_qb_home.join("sessions");
+                fs::create_dir_all(&sessions).unwrap();
+                fs::write(sessions.join("keep.jsonl"), "synthetic session").unwrap();
+                super::unwire(&p, true, false).unwrap();
+                assert!(manifest(&p).retained);
+            }
+            save_decision(&p.journal(), MainCacheTtl::Default).unwrap();
+            let side = decision_path(&p.journal());
+            let bytes = fs::read(&side).unwrap();
+            let journal = fs::read(p.journal()).ok();
+
+            // An early preflight failure must leave even a stale side file alone.
+            fs::remove_file(&p.client_key).unwrap();
+            assert!(r32_run(&p, true, false).is_err());
+            assert_eq!(fs::read(&side).unwrap(), bytes);
+            assert_eq!(fs::read(p.journal()).ok(), journal);
+            fs::write(&p.client_key, KEY).unwrap();
+
+            r32_run(&p, true, false).unwrap();
+            assert!(!side.exists());
+            assert_eq!(decision(&p), Some(MainCacheTtl::OneHour));
+        }
+    }
+
+    #[test]
+    fn r5_fresh_and_retained_wire_refuse_redirected_decision_ancestor() {
+        for retained in [false, true] {
+            let (dir, p) = fixture();
+            if retained {
+                r32_run(&p, true, false).unwrap();
+                let sessions = p.codex_qb_home.join("sessions");
+                fs::create_dir_all(&sessions).unwrap();
+                fs::write(sessions.join("keep.jsonl"), "synthetic session").unwrap();
+                super::unwire(&p, true, false).unwrap();
+                assert!(manifest(&p).retained);
+            }
+            let journal = p.journal();
+            let parent = journal.parent().unwrap();
+            let foreign = dir.path().join("foreign-journal");
+            if retained {
+                fs::rename(parent, &foreign).unwrap();
+            } else {
+                fs::create_dir(&foreign).unwrap();
+            }
+            let unrelated = foreign.join(DECISION_FILE);
+            fs::write(&unrelated, "unrelated user data").unwrap();
+            fs::create_dir(parent).unwrap();
+            junction(parent, &foreign).unwrap();
+
+            let result = r32_run(&p, true, false);
+            let actual = fs::read(&unrelated);
+            fs::remove_dir(parent).unwrap();
+            assert!(result.is_err());
+            assert_eq!(actual.unwrap(), b"unrelated user data");
+        }
+    }
+
+    #[test]
+    fn r5_leased_upgrade_preserves_publication_and_pending_replacement() {
+        for staged in [false, true] {
+            let (_dir, p) = fixture();
+            r32_old_install(&p);
+            let scratch = if staged {
+                let path = p.codex_qb_home.join("config.toml");
+                INTERRUPT.with(|slot| {
+                    *slot.borrow_mut() = Some((path.clone(), "upgrade-after-identity"))
+                });
+                assert!(r32_run(&p, true, false).is_err());
+                let m = manifest(&p);
+                let e = m.entries.iter().find(|e| e.path == path).unwrap();
+                assert!(e.upgrade.is_some() && e.pending_identity.is_some());
+                pending_path(e)
+            } else {
+                let mut m = manifest(&p);
+                let e = m
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.path == p.npm_dir.join("codex-qb.cmd"))
+                    .unwrap();
+                let scratch = pending_path(e);
+                fs::hard_link(&e.path, &scratch).unwrap();
+                e.pending_identity = Some(identity(&scratch).unwrap());
+                atomic_json(&p.journal(), &m).unwrap();
+                scratch
+            };
+            let before = resume_snapshot(&p);
+            let bytes = fs::read(&scratch).unwrap();
+            let lease = legacy_lease(&p);
+            let error = r32_run(&p, true, false).unwrap_err();
+            assert!(
+                error.chain().any(|c| c.to_string() == JOURNAL_LEASED),
+                "{error:#}"
+            );
+            assert_eq!(resume_snapshot(&p), before);
+            assert_eq!(fs::read(&scratch).unwrap(), bytes);
+            drop(lease);
+            r32_run(&p, true, false).unwrap();
+            assert!(!scratch.exists());
+        }
+    }
+
+    #[test]
+    fn r5_journal_rewrites_under_the_lease_refuse_with_the_fixed_message_and_change_nothing() {
+        let (_dir, p) = leased_install();
+        // A wire upgrade that must rewrite the journal: an older owned launcher.
+        let path = p.npm_dir.join("codex-qb.cmd");
+        let old_bytes = r81_old_r32_codex_launcher();
+        fs::write(&path, &old_bytes).unwrap();
+        let mut m = manifest(&p);
+        let entry = m.entries.iter_mut().find(|e| e.path == path).unwrap();
+        entry.hash = hash_bytes(&old_bytes);
+        entry.payload = Some(protect(&old_bytes).unwrap());
+        entry.identity = Some(identity(&path).unwrap());
+        atomic_json(&p.journal(), &m).unwrap();
+        save_decision(&p.journal(), MainCacheTtl::Default).unwrap();
+        let side = fs::read(decision_path(&p.journal())).unwrap();
+        let journal = fs::read(p.journal()).unwrap();
+        let owned = r32_owned(&p);
+        let lease = legacy_lease(&p);
+
+        let refusals = [
+            ("wire upgrade", r32_run(&p, true, false).map(|_| ())),
+            ("unwire", super::unwire(&p, true, false).map(|_| ())),
+        ];
+        for (case, result) in refusals {
+            let error = result.unwrap_err();
+            assert!(
+                error.chain().any(|c| c.to_string() == JOURNAL_LEASED),
+                "{case}: {error:#}"
+            );
+            assert_eq!(
+                crate::platform::friendly_error(&error).as_deref(),
+                Some(JOURNAL_LEASED),
+                "{case}"
+            );
+            assert_eq!(fs::read(p.journal()).unwrap(), journal, "{case}");
+            assert_eq!(r32_owned(&p), owned, "{case}");
+            assert_eq!(
+                fs::read(decision_path(&p.journal())).unwrap(),
+                side,
+                "{case}"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), old_bytes);
+        // Previews never need the journal and still work.
+        assert!(r32_run(&p, false, false).is_ok());
+        drop(lease);
+        assert!(r32_run(&p, true, false).is_ok());
+        assert_ne!(fs::read(&path).unwrap(), old_bytes);
+    }
+
     #[test]
     fn r5_a8_a9_a11_only_the_explicit_option_changes_the_decision() {
         let (_dir, p) = fixture();
@@ -7881,10 +8667,12 @@ trusted_hash = "synthetic-hook-hash"
             launch_cache_ttl(&p.qb_home, Some(&dedicated_settings(&p))),
             Wiring::Decided(Some(MainCacheTtl::Default))
         );
-        // A pre-R5 journal stays undecided until the explicit option.
+        // A pre-R5 journal (no field, no side file) stays undecided until the
+        // explicit option.
         let mut m = load_manifest(&p).unwrap();
         m.claude_main_cache_ttl = None;
         save_manifest(&p, &m).unwrap();
+        remove_decision(&p.journal()).unwrap();
         assert!(
             !fs::read_to_string(p.journal())
                 .unwrap()

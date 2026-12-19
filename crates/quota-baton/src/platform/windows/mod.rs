@@ -1,5 +1,6 @@
 mod admin_transport;
 pub(crate) mod autostart;
+mod script_lock;
 pub(crate) use admin_transport::admin_socket_client;
 #[cfg(test)]
 mod autostart_cli_tests;
@@ -108,6 +109,10 @@ pub enum PlatformCommand {
             help = "claude-qb 주 대화의 캐시 수명 결정을 바꿉니다(Claude 별도 설정 배선 전용)"
         )]
         claude_main_cache_ttl: Option<String>,
+        #[arg(long, requires = "claude_main_cache_ttl",
+            conflicts_with_all = ["force","no_autostart","autostart","codex_mode","claude_mode","disable_cpa_tasks","detach_chatgpt_session_homes"],
+            help = "기존 claude-qb의 캐시 수명만 변경합니다. 실행기와 다른 설정은 유지합니다")]
+        cache_only: bool,
     },
     #[command(about = "클라이언트 설정 연결을 되돌립니다")]
     #[command(display_order = 9)]
@@ -220,7 +225,20 @@ pub(crate) async fn run(command: PlatformCommand) -> anyhow::Result<()> {
             disable_cpa_tasks,
             detach_chatgpt_session_homes,
             claude_main_cache_ttl,
+            cache_only,
         } => {
+            let _lock = apply.then(script_lock::acquire).transpose()?;
+            if cache_only {
+                let wanted = claude_main_cache_ttl
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("캐시 수명을 지정하세요"))?
+                    .parse()?;
+                let paths = cutover::CutoverPaths::from_environment(home.clone())?;
+                for line in cutover::cache_only(&paths, apply, wanted)? {
+                    println_utf8!("{line}");
+                }
+                return Ok(());
+            }
             let mut options = cutover::WireOptions {
                 codex_mode: codex_mode.map(|mode| mode.parse()).transpose()?,
                 claude_mode: claude_mode.map(|mode| mode.parse()).transpose()?,
@@ -273,6 +291,7 @@ pub(crate) async fn run(command: PlatformCommand) -> anyhow::Result<()> {
             }
         }
         PlatformCommand::Unwire { apply, force } => {
+            let _lock = apply.then(script_lock::acquire).transpose()?;
             let paths = cutover::CutoverPaths::from_environment(home)?;
             let report = cutover::unwire(&paths, apply, force)?;
             for line in report.summary {
@@ -378,6 +397,19 @@ pub(crate) fn keep_launch_error_visible() {
     }
 }
 pub(crate) fn friendly_error(error: &anyhow::Error) -> Option<String> {
+    if error
+        .chain()
+        .any(|cause| cause.to_string() == script_lock::BUSY)
+    {
+        return Some(script_lock::BUSY.into());
+    }
+    // Before the wire stage: the stage text would hide the one actionable cause.
+    if error
+        .chain()
+        .any(|cause| cause.to_string() == cutover::JOURNAL_LEASED)
+    {
+        return Some(cutover::JOURNAL_LEASED.into());
+    }
     if let Some(stage) = error.downcast_ref::<cutover::WireStage>() {
         return Some(stage.to_string());
     }
@@ -489,8 +521,8 @@ mod help_order_tests {
     fn platform_root_help_preserves_windows_command_order() {
         let help = crate::Cli::command().render_help().to_string();
         let mut expected = vec![
-            "debug", "doctor", "sessions", "routing", "serve", "status", "accounts", "wire",
-            "unwire",
+            "debug", "doctor", "sessions", "routing", "api-keys", "serve", "status", "accounts",
+            "wire", "unwire",
         ];
         if cfg!(feature = "phase0") {
             expected.push("phase0");
