@@ -263,7 +263,7 @@ Later candidates: a per-plan default table, once Codex `plan` shows plan-depende
 **Review.** Fable independent review, `.sandbox/reviews/D15-review.md`. All six must-fix and seven should-fix items were adopted the same day.
 
 <a id="d16"></a>
-## D16. Subscription OAuth only; API keys out of scope — Accepted (design owner, 2026-10-17)
+## D16. Subscription OAuth only (Claude Code exception in D42) — Accepted (design owner, 2026-10-17)
 
 **Trigger.** The previous proxy mixed four Claude OAuth credentials with four billable Claude API keys in one pool. When the OAuth credentials were rate-limited, session affinity pinned a large session to an API key, which then failed with `Credit balance is too low`. A diagnostic replay of that session cost USD 64.68.
 
@@ -1097,3 +1097,12 @@ Follow-up after the implementation review (`.sandbox/reviews/2026-12-18-reserve-
 - When both reserves block, the longer block decides, so a near 5h reset is no hold while the 7d reserve still blocks.
 - A reserve of 100 is permanent for routing: the account is unusable (row 15 when nothing else is eligible), not a limit answered with a 429 every 30 seconds or at each reset.
 - Clock skew. `observed_at` comes from the local clock and `reset_at` from the provider. With the local clock behind by d seconds, a lagging reading taken in the first d seconds after a reset counts as taken before it and unblocks the account; with the clock ahead by d, the reserve ends d seconds early. Both are bounded by the system clock synchronisation (normally under one second), so no margin was added.
+
+<a id="d42"></a>
+## D42. Optional paid fallback for Claude Code (2026-12-18)
+
+The owner chose one launcher for new and existing conversations. When a subscription can serve the request, claude-qb uses it. After subscription exhaustion, a supported messages request can use a separately registered Anthropic key. This exception to D16 covers automatic use on the next request after consent. It does not move session ownership, replay a failed paid request across keys or override a policy hold.
+
+Registration leaves the key off. Enabling paid use requires a verified organization, explicit consent and a user-entered daily USD limit. No amount is preselected. Show the spending limits before activation. A pending reservation counts against the budget. Keep the reservation and block further use on an uncertain outcome. Disabling stops new paid dispatches and leaves sent requests in the ledger.
+
+QB estimates spend across its requests for the organization. It cannot establish which balance Anthropic charged or account for spending outside this installation. A provider invoice can differ. Refuse unsupported pricing and requests whose estimated maximum does not fit. The user accepts this estimate as a local control, with no claim of a provider-enforced cap.
