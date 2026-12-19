@@ -95,6 +95,23 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ),
     ("변경 중…", "Updating…"),
     ("로그인 시간이 만료되었습니다", "Sign-in expired"),
+    ("브라우저 열기", "Open browser"),
+    (
+        "로그인 주소를 준비하고 있습니다",
+        "Preparing the sign-in URL",
+    ),
+    (
+        "주소를 복사하거나 브라우저를 열어 로그인하세요",
+        "Copy the URL or open the browser to sign in",
+    ),
+    (
+        "주소를 복사했습니다. 브라우저에 붙여 넣어 로그인하세요.",
+        "URL copied. Paste it into a browser to sign in.",
+    ),
+    (
+        "주소를 복사하지 못했습니다. 다시 복사하거나 브라우저를 열어 주세요.",
+        "Could not copy the URL. Copy it again or open the browser.",
+    ),
     ("로그인하지 못했습니다", "Could not sign in"),
     (
         "브라우저에서 로그인을 마치세요",

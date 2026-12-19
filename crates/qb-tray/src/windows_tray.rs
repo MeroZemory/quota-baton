@@ -31,6 +31,7 @@ use qb_tray::{
     v2_session::{ActionFailure, ReturnTo, Session, Ticket},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 #[path = "accessibility.rs"]
 mod accessibility;
@@ -1183,6 +1184,9 @@ fn measured_scene(hwnd: HWND) -> Result<MeasuredScene> {
     #[cfg(feature = "testkit")]
     let perf_geometry = flyout_perf::start();
     let mut scene = geometry::Scene::build(&view, p.clone(), scene_cap(hwnd));
+    if let Some(login_state) = state.as_deref().filter(|s| s.starts_with("login:")) {
+        apply_login_buttons(&mut scene, legacy_login_view(login_state).buttons);
+    }
     let reveal = INPUT.with(|i| {
         let mut i = i.borrow_mut();
         i.reveal
@@ -1442,6 +1446,7 @@ fn paint_window(hwnd: HWND) -> Result<()> {
             INPUT.with(|i| {
                 let mut i = i.borrow_mut();
                 i.focus = modal_focus_after_scene_change(previous_scene, &scene, i.focus.as_ref());
+                i.focus = login_focus_after_change(&scene, i.focus.as_ref());
             });
         });
         let pointer = if INPUT.with(|i| i.borrow().pointer_mode) {
@@ -1489,27 +1494,20 @@ fn paint_window(hwnd: HWND) -> Result<()> {
         let login = state
             .as_deref()
             .filter(|s| s.starts_with("login:"))
-            .map(|s| LoginStatus {
-                message: i18n::text(if s.ends_with(":expired") {
-                    "로그인 시간이 만료되었습니다"
-                } else if s.ends_with(":failed") {
-                    "로그인하지 못했습니다"
+            .map(legacy_login_view)
+            .map(|view| LoginStatus {
+                message: i18n::text(view.message).into_owned(),
+                countdown: if view.buttons.countdown {
+                    *LOGIN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner())
                 } else {
-                    "브라우저에서 로그인을 마치세요"
-                })
-                .into_owned(),
-                countdown: LOGIN_DEADLINE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .map(|deadline| {
-                        let seconds = deadline.saturating_duration_since(Instant::now()).as_secs();
-                        format!("{}:{:02}", seconds / 60, seconds % 60)
-                    }),
-                copy_ready: login_url()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some(),
-                retry: s.ends_with(":expired") || s.ends_with(":failed"),
+                    None
+                }
+                .map(|deadline| {
+                    let seconds = deadline.saturating_duration_since(Instant::now()).as_secs();
+                    format!("{}:{:02}", seconds / 60, seconds % 60)
+                }),
+                copy_ready: view.buttons.copy && !view.retry,
+                retry: view.retry,
             });
         let last_success = *LAST_SUCCESS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(all(debug_assertions, feature = "testkit"))]
@@ -2543,13 +2541,17 @@ fn codex_login_action(hwnd: HWND, action: LoginAction) {
 /// which garbled Korean clipboard text; decoding the bytes explicitly avoids that.
 const CLIPBOARD_READ_UTF8: &str = "$m = New-Object IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($m); $t = [Text.Encoding]::UTF8.GetString($m.ToArray())";
 
+/// Makes a failed `Set-Clipboard` end the script with a nonzero exit code;
+/// without it a non-terminating error still exits 0 and reads as copied.
+const CLIPBOARD_STRICT: &str = "$ErrorActionPreference = 'Stop'";
+
 // Sensitive input is stdin, not shell source/arguments. Never schedule clearing.
 fn copy_to_clipboard(value: &str) -> bool {
     if std::env::var_os("QB_TRAY_TEST_NO_CLIPBOARD").is_some() {
         return true;
     }
     run_powershell_stdin(
-        &format!("{CLIPBOARD_READ_UTF8}; Set-Clipboard -Value $t"),
+        &format!("{CLIPBOARD_STRICT}; {CLIPBOARD_READ_UTF8}; Set-Clipboard -Value $t"),
         value,
     )
 }
@@ -2591,6 +2593,255 @@ fn clipboard_script_reads_korean_stdin_as_utf8() {
     assert_eq!(read, text);
 }
 
+// The copy path hands the sign-in URL over stdin: `&`, `%`, `$` and quotes
+// must arrive byte for byte (the old `$args[0]` command line broke on `&`).
+// Writes to a temp file, never to the real clipboard.
+#[cfg(test)]
+#[test]
+fn clipboard_script_keeps_sign_in_url_exact() {
+    let out = std::env::temp_dir().join(format!("qb-tray-url-{}.txt", std::process::id()));
+    let url = "https://claude.ai/oauth/authorize?code=true&client_id=a%2Fb&state=x$y'z\"&scope=user%3Aprofile";
+    let script = format!(
+        "{CLIPBOARD_STRICT}; {CLIPBOARD_READ_UTF8}; [IO.File]::WriteAllText('{}', $t, [Text.UTF8Encoding]::new($false))",
+        out.display()
+    );
+    assert!(run_powershell_stdin(&script, url));
+    let read = std::fs::read_to_string(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(read, url);
+}
+
+// A failing cmdlet must surface as a failed copy, not as "copied".
+#[cfg(test)]
+#[test]
+fn clipboard_strict_mode_reports_failed_cmdlet() {
+    let failing = "Get-Item -LiteralPath 'Z:\\qb-tray-missing-path'; $null = 1";
+    assert!(
+        run_powershell_stdin(failing, ""),
+        "lenient exit hides the error"
+    );
+    assert!(!run_powershell_stdin(
+        &format!("{CLIPBOARD_STRICT}; {CLIPBOARD_READ_UTF8}; {failing}"),
+        ""
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_login_message_follows_state_url_and_feedback() {
+    use LoginFeedback::*;
+    let ready = LoginUrl::Ready;
+    let cases: [(&str, LoginUrl, Option<LoginFeedback>, &str); 11] = [
+        (
+            "login:claude",
+            LoginUrl::Preparing,
+            Some(Copied),
+            "로그인 주소를 준비하고 있습니다",
+        ),
+        (
+            "login:claude",
+            ready,
+            None,
+            "주소를 복사하거나 브라우저를 열어 로그인하세요",
+        ),
+        (
+            "login:claude",
+            ready,
+            Some(Copied),
+            "주소를 복사했습니다. 브라우저에 붙여 넣어 로그인하세요.",
+        ),
+        (
+            "login:claude",
+            ready,
+            Some(CopyFailed),
+            "주소를 복사하지 못했습니다. 다시 복사하거나 브라우저를 열어 주세요.",
+        ),
+        (
+            "login:claude",
+            ready,
+            Some(Opened),
+            "브라우저에서 로그인을 마치세요",
+        ),
+        (
+            "login:claude",
+            ready,
+            Some(OpenFailed),
+            "브라우저를 열지 못했습니다. 주소를 복사하거나 다시 열어 주세요.",
+        ),
+        (
+            "login:claude",
+            LoginUrl::Expired,
+            Some(Opened),
+            "로그인 시간이 만료되었습니다",
+        ),
+        (
+            "login:claude:expired",
+            ready,
+            Some(Copied),
+            "로그인 시간이 만료되었습니다",
+        ),
+        ("login:claude:failed", ready, None, "로그인하지 못했습니다"),
+        (
+            "login:claude:completed",
+            ready,
+            Some(Copied),
+            "로그인이 완료되었습니다.",
+        ),
+        (
+            "login:claude:cancelled",
+            ready,
+            None,
+            "로그인이 취소되었습니다.",
+        ),
+    ];
+    for (state, url, feedback, expected) in cases {
+        let message = legacy_login_message(state, url, feedback);
+        assert_eq!(message, expected, "{state} {url:?} {feedback:?}");
+        // Every status line has an English translation.
+        let english =
+            i18n::with_language(i18n::UiLanguage::En, || i18n::text(message).into_owned());
+        assert_ne!(english, message, "missing EN for {message}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn login_url_is_ready_only_until_the_deadline() {
+    let now = Instant::now();
+    let later = now + std::time::Duration::from_secs(5);
+    assert_eq!(url_state(false, Some(later), now), LoginUrl::Preparing);
+    assert_eq!(url_state(true, Some(later), now), LoginUrl::Ready);
+    assert_eq!(url_state(true, Some(now), now), LoginUrl::Expired);
+    assert_eq!(url_state(true, None, now), LoginUrl::Ready);
+    assert!(login_retry_state(Some("login:claude:expired")));
+    assert!(login_retry_state(Some("login:claude:failed")));
+    assert!(!login_retry_state(Some("login:claude")));
+    assert!(!login_retry_state(None));
+}
+
+#[cfg(test)]
+#[test]
+fn ended_login_hides_countdown_and_disables_url_actions() {
+    let live = |copy, open, countdown| LoginButtons {
+        copy,
+        open,
+        countdown,
+    };
+    let ready = LoginUrl::Ready;
+    assert_eq!(
+        login_buttons("login:claude", LoginUrl::Preparing),
+        live(false, false, false)
+    );
+    assert_eq!(login_buttons("login:claude", ready), live(true, true, true));
+    assert_eq!(
+        login_buttons("login:claude", LoginUrl::Expired),
+        live(false, false, false)
+    );
+    // The core can report expiry before the local deadline: retry only, no time left shown.
+    assert_eq!(
+        login_buttons("login:claude:expired", ready),
+        live(true, false, false)
+    );
+    assert_eq!(
+        login_buttons("login:claude:failed", ready),
+        live(true, false, false)
+    );
+    assert_eq!(
+        login_buttons("login:claude:completed", ready),
+        live(false, false, false)
+    );
+    assert_eq!(
+        login_buttons("login:claude:cancelled", ready),
+        live(false, false, false)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn focus_leaves_a_sign_in_action_that_became_unavailable() {
+    let mut scene = geometry::Scene::build(
+        &v2::project("{\"accounts\":[]}", SystemTime::UNIX_EPOCH).unwrap(),
+        geometry::Presentation {
+            overlay: Overlay::Login("claude".into()),
+            ..geometry::Presentation::default()
+        },
+        1000.,
+    );
+    let enabled = |scene: &geometry::Scene, target: HitTarget| {
+        scene
+            .targets
+            .iter()
+            .find(|h| h.target == target)
+            .map(|h| h.enabled)
+    };
+    // Expired: Retry stays, Open is off in the scene targets used by paint,
+    // Tab order, clicks and UIA, and focus on Open moves to Retry.
+    apply_login_buttons(
+        &mut scene,
+        login_buttons("login:claude:expired", LoginUrl::Ready),
+    );
+    assert_eq!(enabled(&scene, HitTarget::LoginCopy), Some(true));
+    assert_eq!(enabled(&scene, HitTarget::LoginOpen), Some(false));
+    assert_eq!(enabled(&scene, HitTarget::LoginCancel), Some(true));
+    let login = scene.login.as_ref().unwrap();
+    assert!(
+        !login
+            .buttons
+            .iter()
+            .find(|b| b.target == HitTarget::LoginOpen)
+            .unwrap()
+            .enabled
+    );
+    assert_eq!(
+        login_focus_after_change(&scene, Some(&HitTarget::LoginOpen)),
+        Some(HitTarget::LoginCopy)
+    );
+    assert_eq!(
+        login_focus_after_change(&scene, Some(&HitTarget::LoginCancel)),
+        Some(HitTarget::LoginCancel)
+    );
+    // Completed: only Cancel is left to take focus.
+    apply_login_buttons(
+        &mut scene,
+        login_buttons("login:claude:completed", LoginUrl::Ready),
+    );
+    assert_eq!(enabled(&scene, HitTarget::LoginCopy), Some(false));
+    assert_eq!(
+        login_focus_after_change(&scene, Some(&HitTarget::LoginCopy)),
+        Some(HitTarget::LoginCancel)
+    );
+    assert_eq!(login_focus_after_change(&scene, None), None);
+}
+
+#[cfg(test)]
+#[test]
+fn login_feedback_ignores_stale_generations_and_late_older_clicks() {
+    let copy = StoredFeedback {
+        generation: 7,
+        seq: 1,
+        feedback: LoginFeedback::Copied,
+    };
+    let open = StoredFeedback {
+        generation: 7,
+        seq: 2,
+        feedback: LoginFeedback::OpenFailed,
+    };
+    // Open (clicked second) finishes first; the slower copy must not replace it.
+    assert_eq!(merge_feedback(Some(open), copy), open);
+    assert_eq!(merge_feedback(Some(copy), open), open);
+    // A new login generation always takes over.
+    let next = StoredFeedback {
+        generation: 8,
+        seq: 1,
+        feedback: LoginFeedback::Copied,
+    };
+    assert_eq!(merge_feedback(Some(open), next), next);
+    // Feedback from a cancelled or replaced login is never shown.
+    assert_eq!(feedback_for(8, Some(open)), None);
+    assert_eq!(feedback_for(7, Some(open)), Some(LoginFeedback::OpenFailed));
+    assert_eq!(feedback_for(7, None), None);
+}
+
 // Serialize generation checks with publishing, so cancellation cannot race a
 // late start/status response into restoring a dismissed login dialog.
 fn with_current_login(generation: u64, publish: impl FnOnce()) -> bool {
@@ -2600,6 +2851,285 @@ fn with_current_login(generation: u64, publish: impl FnOnce()) -> bool {
     }
     publish();
     true
+}
+
+/// Result of the last explicit copy or open in the Claude sign-in box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginFeedback {
+    Copied,
+    CopyFailed,
+    Opened,
+    OpenFailed,
+}
+/// Feedback tagged with its login generation and click order, so a late job
+/// never colours a newer login and a slow copy never hides a later open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredFeedback {
+    generation: u64,
+    seq: u64,
+    feedback: LoginFeedback,
+}
+static LOGIN_FEEDBACK: Mutex<Option<StoredFeedback>> = Mutex::new(None);
+// Click order of copy/open requests; taken on the UI thread at click time.
+static LOGIN_ACTION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn current_login_feedback() -> Option<LoginFeedback> {
+    let generation = *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = *LOGIN_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
+    feedback_for(generation, stored)
+}
+fn feedback_for(generation: u64, stored: Option<StoredFeedback>) -> Option<LoginFeedback> {
+    stored.and_then(|s| (s.generation == generation).then_some(s.feedback))
+}
+/// Keeps the result of the latest click: an older click finishing late loses.
+fn merge_feedback(stored: Option<StoredFeedback>, next: StoredFeedback) -> StoredFeedback {
+    match stored {
+        Some(s) if s.generation == next.generation && s.seq > next.seq => s,
+        _ => next,
+    }
+}
+
+/// Availability of the validated sign-in URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginUrl {
+    Preparing,
+    Ready,
+    /// The local deadline passed before the core reported expiry.
+    Expired,
+}
+// Each guard ends at its own statement: no nested login locks here.
+fn login_url_state() -> LoginUrl {
+    let present = login_url()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    let deadline = *LOGIN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
+    url_state(present, deadline, Instant::now())
+}
+fn url_state(present: bool, deadline: Option<Instant>, now: Instant) -> LoginUrl {
+    match (present, deadline) {
+        (false, _) => LoginUrl::Preparing,
+        (true, Some(deadline)) if now >= deadline => LoginUrl::Expired,
+        (true, _) => LoginUrl::Ready,
+    }
+}
+
+/// What the Claude sign-in box shows, computed once and shared by paint and UIA.
+struct LegacyLoginView {
+    message: &'static str,
+    retry: bool,
+    buttons: LoginButtons,
+}
+fn legacy_login_view(state: &str) -> LegacyLoginView {
+    let url = login_url_state();
+    let feedback = current_login_feedback();
+    LegacyLoginView {
+        message: legacy_login_message(state, url, feedback),
+        retry: login_retry_state(Some(state)),
+        buttons: login_buttons(state, url),
+    }
+}
+
+/// Which sign-in box actions are live. Paint, focus, Tab order, clicks and UIA
+/// all read this one answer through the scene's `enabled` flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoginButtons {
+    /// `주소 복사`, or `다시 시도` after expiry or failure.
+    copy: bool,
+    open: bool,
+    /// The remaining-time line; hidden once the login has ended.
+    countdown: bool,
+}
+fn login_buttons(state: &str, url: LoginUrl) -> LoginButtons {
+    let ended = state.ends_with(":completed") || state.ends_with(":cancelled");
+    if login_retry_state(Some(state)) {
+        return LoginButtons {
+            copy: true,
+            open: false,
+            countdown: false,
+        };
+    }
+    let ready = !ended && url == LoginUrl::Ready;
+    LoginButtons {
+        copy: ready,
+        open: ready,
+        countdown: ready,
+    }
+}
+fn apply_login_buttons(scene: &mut geometry::Scene, buttons: LoginButtons) {
+    let enabled = |target: &HitTarget, current: bool| match target {
+        HitTarget::LoginCopy => buttons.copy,
+        HitTarget::LoginOpen => buttons.open,
+        _ => current,
+    };
+    for hit in &mut scene.targets {
+        hit.enabled = enabled(&hit.target, hit.enabled);
+    }
+    if let Some(login) = scene.login.as_mut() {
+        for button in &mut login.buttons {
+            button.enabled = enabled(&button.target, button.enabled);
+        }
+    }
+}
+// Keyboard focus never rests on an action that just became unavailable:
+// it moves to the next live sign-in action (Retry, then Cancel).
+fn login_focus_after_change(
+    scene: &geometry::Scene,
+    current: Option<&HitTarget>,
+) -> Option<HitTarget> {
+    let current = current?;
+    let Some(login) = scene.login.as_ref() else {
+        return Some(current.clone());
+    };
+    let disabled = scene
+        .targets
+        .iter()
+        .any(|hit| &hit.target == current && !hit.enabled);
+    if !disabled {
+        return Some(current.clone());
+    }
+    login
+        .buttons
+        .iter()
+        .find(|b| {
+            scene
+                .targets
+                .iter()
+                .any(|hit| hit.enabled && hit.target == b.target)
+        })
+        .map(|b| b.target.clone())
+}
+
+// The sign-in is still the one the user acted on: same generation, same URL,
+// not expired. Runs `act` under the generation lock, like `with_current_login`.
+fn with_live_legacy_login(generation: u64, url: &str, act: impl FnOnce()) -> bool {
+    let current = LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+    let live = *current == generation
+        && login_url()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(url)
+        && LOGIN_DEADLINE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|deadline| Instant::now() < deadline);
+    if live {
+        act();
+    }
+    live
+}
+
+fn login_retry_state(state: Option<&str>) -> bool {
+    state.is_some_and(|s| s.ends_with(":expired") || s.ends_with(":failed"))
+}
+
+/// Status line of the Claude sign-in box. Terminal states win over feedback,
+/// and feedback shows only while the validated URL is still available.
+fn legacy_login_message(
+    state: &str,
+    url: LoginUrl,
+    feedback: Option<LoginFeedback>,
+) -> &'static str {
+    if state.ends_with(":expired") || url == LoginUrl::Expired {
+        "로그인 시간이 만료되었습니다"
+    } else if state.ends_with(":failed") {
+        "로그인하지 못했습니다"
+    } else if state.ends_with(":completed") {
+        "로그인이 완료되었습니다."
+    } else if state.ends_with(":cancelled") {
+        "로그인이 취소되었습니다."
+    } else if url == LoginUrl::Preparing {
+        "로그인 주소를 준비하고 있습니다"
+    } else {
+        match feedback {
+            Some(LoginFeedback::Copied) => {
+                "주소를 복사했습니다. 브라우저에 붙여 넣어 로그인하세요."
+            }
+            Some(LoginFeedback::CopyFailed) => {
+                "주소를 복사하지 못했습니다. 다시 복사하거나 브라우저를 열어 주세요."
+            }
+            Some(LoginFeedback::Opened) => "브라우저에서 로그인을 마치세요",
+            Some(LoginFeedback::OpenFailed) => {
+                "브라우저를 열지 못했습니다. 주소를 복사하거나 다시 열어 주세요."
+            }
+            None => "주소를 복사하거나 브라우저를 열어 로그인하세요",
+        }
+    }
+}
+
+/// Copies or opens the validated Claude sign-in URL on explicit request only.
+/// Nothing touches the clipboard or browser once the login was cancelled,
+/// replaced or expired, and a late result never reaches a newer login.
+fn legacy_login_url_action(hwnd: HWND, open: bool) {
+    let state = view_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if login_retry_state(state.as_deref()) {
+        return;
+    }
+    let Overlay::Login(provider) = overlay(state.as_deref()) else {
+        return;
+    };
+    let generation = *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(url) = login_url()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    if !qb_tray::client::login::trusted_url(&provider, LoginMethod::Web, &url) {
+        return;
+    }
+    let seq = LOGIN_ACTION_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let handle = hwnd.0 as isize;
+    submit_job(async move {
+        let work_url = url.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            if !with_live_legacy_login(generation, &work_url, || {}) {
+                return None;
+            }
+            Some(if open {
+                open_login_browser(&work_url).is_ok()
+            } else {
+                copy_to_clipboard(&work_url)
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(ok) = ok else { return };
+        let feedback = match (open, ok) {
+            (false, true) => LoginFeedback::Copied,
+            (false, false) => LoginFeedback::CopyFailed,
+            (true, true) => LoginFeedback::Opened,
+            (true, false) => LoginFeedback::OpenFailed,
+        };
+        let recorded = with_live_legacy_login(generation, &url, || {
+            let mut stored = LOGIN_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
+            *stored = Some(merge_feedback(
+                *stored,
+                StoredFeedback {
+                    generation,
+                    seq,
+                    feedback,
+                },
+            ));
+        });
+        if recorded {
+            invalidate_model();
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(handle as *mut c_void)),
+                    STATE_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    });
 }
 
 fn launch_login(hwnd: HWND, provider: String) {
@@ -2641,6 +3171,14 @@ fn launch_legacy_login(hwnd: HWND, provider: String) {
                 .start_login(&provider)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
+            // Only a validated sign-in URL may reach the copy and open buttons.
+            if qb_tray::client::login::validate_start(&provider, LoginMethod::Web, &start).is_err()
+            {
+                if qb_tray::client::login::valid_login_id(&start.login_id) {
+                    let _ = client.cancel_login(&start.login_id).await;
+                }
+                anyhow::bail!("invalid sign-in start");
+            }
             let current = with_current_login(generation, || {
                 *LOGIN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now() + std::time::Duration::from_secs(600));
@@ -2668,10 +3206,7 @@ fn launch_legacy_login(hwnd: HWND, provider: String) {
                 let _ = client.cancel_login(&start.login_id).await;
                 return Ok(());
             }
-            // The browser is a product action; tests set this hook to avoid opening one.
-            if std::env::var_os("QB_TRAY_TEST_NO_BROWSER").is_none() {
-                let _ = open_browser(&start.auth_url);
-            }
+            // No browser opens here: the user picks "주소 복사" or "브라우저 열기".
             for _ in 0..600 {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 if *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner()) != generation {
@@ -2769,6 +3304,7 @@ fn cancel_login() -> bool {
     );
     *login_url().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LOGIN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LOGIN_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if !accepted {
         admission_error();
         return false;
@@ -3091,6 +3627,9 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
     if matches!(target, HitTarget::LoginCopy) && !login_copy_ready(frame.state.as_deref()) {
         return;
     }
+    if matches!(target, HitTarget::LoginOpen) && !login_open_ready(frame.state.as_deref()) {
+        return;
+    }
     match target {
         HitTarget::Row(id) => {
             INPUT.with(|i| i.borrow_mut().focus = Some(HitTarget::Row(id.clone())));
@@ -3202,22 +3741,9 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
                 }
                 return;
             }
-            let url = login_url()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(url) = url {
-                submit_job(async move {
-                    if std::env::var_os("QB_TRAY_TEST_NO_CLIPBOARD").is_none() {
-                        let _ = Command::new("powershell.exe")
-                            .creation_flags(CREATE_NO_WINDOW.0)
-                            .args(["-NoProfile", "-Command", "Set-Clipboard -Value $args[0]"])
-                            .arg(url)
-                            .spawn();
-                    }
-                });
-            }
+            legacy_login_url_action(hwnd, false);
         }
+        HitTarget::LoginOpen => legacy_login_url_action(hwnd, true),
         HitTarget::LoginCancel => {
             if cancel_login() {
                 set_view(None);
@@ -3913,7 +4439,13 @@ fn element_name(frame: &PaintedFrame, target: &HitTarget) -> String {
             .as_ref()
             .and_then(|d| d.buttons.iter().find(|b| &b.target == target))
             .map_or_else(|| i18n::text("취소").into_owned(), |b| b.label.clone()),
-        HitTarget::LoginCopy => i18n::text("주소 복사").into_owned(),
+        HitTarget::LoginCopy => i18n::text(if login_retry_state(frame.state.as_deref()) {
+            "다시 시도"
+        } else {
+            "주소 복사"
+        })
+        .into_owned(),
+        HitTarget::LoginOpen => i18n::text("브라우저 열기").into_owned(),
         _ => String::new(),
     }
 }
@@ -3938,11 +4470,11 @@ fn stable_id(key: String) -> i32 {
     })
 }
 fn login_copy_ready(state: Option<&str>) -> bool {
-    state.is_some_and(|s| s.ends_with(":expired") || s.ends_with(":failed"))
-        || login_url()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+    state.is_some_and(|s| login_buttons(s, login_url_state()).copy)
+}
+// Opening needs the validated URL; after expiry or failure only retry remains.
+fn login_open_ready(state: Option<&str>) -> bool {
+    state.is_some_and(|s| login_buttons(s, login_url_state()).open)
 }
 // Necessary native-domain checks, before the provider's complete nonfocus
 // snapshot comparison. Never resolve an old ticket against a changed action map.
@@ -4175,6 +4707,24 @@ fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
             }
         }
     }
+    if let Some(login) = frame.scene.login.as_ref()
+        && let Some(state) = frame.state.as_deref().filter(|s| s.starts_with("login:"))
+    {
+        elements.push(Element {
+            parent: None,
+            id: stable_id("login:status".into()),
+            name: i18n::text(legacy_login_view(state).message).into_owned(),
+            kind: Kind::Text,
+            bounds: physical(login.status, origin, scale),
+            enabled: true,
+            action: None,
+            focusable: false,
+            focused: false,
+            value: None,
+            selected: None,
+            expanded: None,
+        });
+    }
     let focus = INPUT.with(|i| i.borrow().focus.clone());
     for h in &frame.scene.targets {
         if matches!(h.target, HitTarget::Blocked | HitTarget::DismissOverlay) {
@@ -4186,7 +4736,9 @@ fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
         frame.elements.push((id, h.target.clone()));
         let enabled = h.enabled
             && (!matches!(h.target, HitTarget::LoginCopy)
-                || login_copy_ready(frame.state.as_deref()));
+                || login_copy_ready(frame.state.as_deref()))
+            && (!matches!(h.target, HitTarget::LoginOpen)
+                || login_open_ready(frame.state.as_deref()));
         let checked = frame.scene.popup.as_ref().and_then(|p| {
             p.items
                 .iter()

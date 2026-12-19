@@ -201,6 +201,8 @@ pub enum Target {
     CancelDialog,
     CodexLogin(crate::v2_session::login_flow::Action),
     LoginCopy,
+    /// Opens the validated sign-in URL only when pressed (never at start).
+    LoginOpen,
     LoginCancel,
     /// Modal surface/scrim absorbs clicks, preventing activation underneath.
     Blocked,
@@ -953,17 +955,24 @@ fn login_box(provider: &str, y: f32) -> LoginBox {
         status: r(42., y + 48., 344., y + 88.),
         ring: r(16., y + 50., 32., y + 66.),
         countdown: r(42., y + 92., 344., y + 108.),
-        // Both are geometry targets even while core is disconnected. Native
-        // owns URL readiness (Copy/Retry) and an in-flight login's cancellation.
+        // All are geometry targets even while core is disconnected. Native
+        // owns URL readiness (Copy/Open/Retry) and an in-flight login's
+        // cancellation. Copy and Open sit side by side; Cancel is always there.
         buttons: vec![
             button(
-                r(16., y + 124., 176., y + 156.),
+                r(16., y + 124., 120., y + 156.),
                 crate::i18n::static_text("주소 복사"),
                 Target::LoginCopy,
                 true,
             ),
             button(
-                r(184., y + 124., 344., y + 156.),
+                r(128., y + 124., 240., y + 156.),
+                crate::i18n::static_text("브라우저 열기"),
+                Target::LoginOpen,
+                true,
+            ),
+            button(
+                r(248., y + 124., 344., y + 156.),
                 crate::i18n::static_text("취소"),
                 Target::LoginCancel,
                 true,
@@ -3741,8 +3750,14 @@ mod tests {
             t.target,
             Target::Row(_) | Target::Inline { .. } | Target::Disclosure(_) | Target::AddProvider(_)
         )));
+        // Copy, open and cancel share one row: 104 + 112 + 96 with 8 px gaps.
+        let widths: Vec<f32> = login
+            .buttons
+            .iter()
+            .map(|b| b.visual.right - b.visual.left)
+            .collect();
+        assert_eq!(widths, [104., 112., 96.]);
         for b in &login.buttons {
-            assert_eq!(b.visual.right - b.visual.left, 160.);
             assert_eq!(h(b.hit), 32.);
             assert!(inside(b.visual, login.rect));
             let (x, y) = center(b.visual);
@@ -3768,10 +3783,23 @@ mod tests {
         let login = scene.login.as_ref().unwrap();
         assert!(scene.header.banner.is_some());
         assert!(scene.empty.is_none());
-        let cancel = &login.buttons[1];
-        let (x, y) = center(cancel.visual);
-        assert!(cancel.enabled);
-        assert_eq!(scene.hit_test(x, y), Some(&Target::LoginCancel));
+        let targets: Vec<_> = login.buttons.iter().map(|b| &b.target).collect();
+        assert_eq!(
+            targets,
+            [&Target::LoginCopy, &Target::LoginOpen, &Target::LoginCancel]
+        );
+        for button in &login.buttons {
+            let (x, y) = center(button.visual);
+            assert!(button.enabled);
+            assert_eq!(scene.hit_test(x, y), Some(&button.target));
+        }
+        // One row, no overlap, inside the 16..344 content width.
+        for pair in login.buttons.windows(2) {
+            assert!(pair[0].visual.right + 8. <= pair[1].visual.left);
+            assert_eq!(pair[0].visual.top, pair[1].visual.top);
+        }
+        assert_eq!(login.buttons[0].visual.left, 16.);
+        assert_eq!(login.buttons[2].visual.right, 344.);
         let settings = &scene.footer.buttons[1];
         let (x, y) = center(settings.visual);
         assert_eq!(

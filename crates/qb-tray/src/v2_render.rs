@@ -533,6 +533,7 @@ impl Renderer {
             g::Target::LoginCopy if b.label == crate::i18n::static_text("주소 복사") => {
                 Some("\u{e8c8}")
             }
+            g::Target::LoginOpen => Some("\u{e8a7}"),
             _ => None,
         };
         let total_width = width + if glyph.is_some() { 22. } else { 0. };
@@ -1817,6 +1818,10 @@ impl Renderer {
                 if o.login.is_some_and(|l| l.retry) {
                     button.label = crate::i18n::static_text("다시 시도").into();
                 }
+            }
+            // Open needs the same validated URL; an ended login offers Retry only.
+            if matches!(button.target, g::Target::LoginOpen) {
+                button.enabled = o.login.is_some_and(|l| l.copy_ready && !l.retry);
             }
             self.button(target, &button, false, false, o)?;
         }
