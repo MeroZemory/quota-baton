@@ -477,7 +477,11 @@ try {
     $checksum = [IO.File]::ReadAllText([IO.Path]::GetFullPath($ChecksumPath)).Trim()
     if ($checksum -notmatch '\A([a-fA-F0-9]{64})(?:[ \t]+\*?[^\r\n]+)?\z') { Fail (Korean 'm26') 'Invalid SHA256 sidecar.' }
     $expected = $Matches[1]
-    if ((Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash -ne $expected) { Fail (Korean 'm27') 'SHA256 checksum mismatch.' }
+    # Windows PowerShell 5.1 skips path resolution in Get-FileHash under -WhatIf.
+    $zipStream = [IO.File]::OpenRead([IO.Path]::GetFullPath($ZipPath))
+    try { $actual = (Get-FileHash -InputStream $zipStream -Algorithm SHA256).Hash }
+    finally { $zipStream.Dispose() }
+    if ($actual -ne $expected) { Fail (Korean 'm27') 'SHA256 checksum mismatch.' }
     Say (Korean 'm28') 'SHA256 verified.'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead([IO.Path]::GetFullPath($ZipPath))
