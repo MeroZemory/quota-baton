@@ -9,7 +9,7 @@
 
 Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install)
 
-Double-click the Windows tray icon for **Overview**. In this sample, `dana` hits its five-hour limit and `test-harness` continues on `team`.
+Double-click the Windows tray icon for **Overview**. Here, `dana` hits its five-hour limit. `test-harness` continues on `team`. Click screenshots to enlarge.
 
 <a href="docs/assets/ui-overview-light.png?raw=1">
   <picture>
@@ -18,18 +18,23 @@ Double-click the Windows tray icon for **Overview**. In this sample, `dana` hits
   </picture>
 </a>
 
-Click the tray icon for balances. This **Usage** example uses anonymized records. Click screenshots to enlarge.
+Click once to check remaining quota.
 
 <p align="center">
   <a href="docs/assets/ui-flyout-light.png?raw=1"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-flyout-dark.png">
-    <img width="250" src="docs/assets/ui-flyout-light.png" alt="Windows tray with five-hour and weekly balances, reset times, account menus and Settings.">
-  </picture></a>
-  <a href="docs/assets/ui-usage-light.png?raw=1"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-usage-dark.png">
-    <img width="542" src="docs/assets/ui-usage-light.png" alt="Usage shows 19 hours of recorded quota under aliases with shifted timestamps. Account charts show forecasts to the right of Now.">
+    <img width="380" src="docs/assets/ui-flyout-light.png" alt="Windows tray with five-hour and weekly balances, reset times, account menus and Settings.">
   </picture></a>
 </p>
+
+This **Usage** chart shows 19 hours of anonymized activity.
+
+<a href="docs/assets/ui-usage-light.png?raw=1">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-usage-dark.png">
+    <img src="docs/assets/ui-usage-light.png" alt="Usage shows 19 hours of recorded quota under aliases with shifted timestamps. Account charts show forecasts to the right of Now.">
+  </picture>
+</a>
 
 <details>
 <summary>See why the account switched</summary>
