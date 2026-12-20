@@ -5,24 +5,48 @@
 
 **[한국어 사용자 안내서](docs/user-guide.md)** · [English user guide](docs/user-guide.en.md)
 
-**Keep coding in the same conversation.** quota-baton is a local proxy for Codex CLI and Claude Code. When one account hits a limit, it can automatically switch to another account you own while keeping the same provider and model.
+**Keep coding in the same conversation.** When you hit a limit, this local proxy for Codex CLI and Claude Code can automatically switch accounts without changing providers or models.
 
-Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install) · [Full dashboard](docs/user-guide.en.md#example)
+Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install)
+
+Double-click the Windows tray icon for **Overview**. In this sample, `dana` hits its five-hour limit and `test-harness` continues on `team`.
+
+<a href="docs/assets/ui-overview-light.png?raw=1">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-overview-dark.png">
+    <img src="docs/assets/ui-overview-light.png" alt="Overview groups Claude Code and Codex sessions by account. The Recent panel shows the limit and the switch to team.">
+  </picture>
+</a>
+
+Click the tray icon once for balances. **Usage** shows your pace and upcoming resets. Click screenshots to enlarge.
 
 <p align="center">
-  <picture>
-    <source media="(max-width: 1180px) and (prefers-color-scheme: dark)" srcset="docs/assets/ui-recent-dark.png">
-    <source media="(max-width: 1180px)" srcset="docs/assets/ui-recent-light.png">
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-sessions-dark.png">
-    <img src="docs/assets/ui-sessions-light.png" alt="Windows dashboard with sample accounts. The Codex session test-harness continues on team after dana reaches its five-hour limit.">
-  </picture>
+  <a href="docs/assets/ui-flyout-light.png?raw=1"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-flyout-dark.png">
+    <img width="250" src="docs/assets/ui-flyout-light.png" alt="Windows tray with five-hour and weekly balances, reset times, account menus and Settings.">
+  </picture></a>
+  <a href="docs/assets/ui-usage-light.png?raw=1"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-usage-dark.png">
+    <img width="542" src="docs/assets/ui-usage-light.png" alt="Usage shows historical and projected quota for each account alongside a steady pace.">
+  </picture></a>
 </p>
 
-*Windows dashboard with sample data.* When `dana` hits its five-hour limit, the next request in `test-harness` goes to `team`. Interrupted replies may require a retry.
+<details>
+<summary>See why the account switched</summary>
 
-- Switching accounts can cause prompt cache misses and cost extra tokens. quota-baton [limits repeat switches](docs/user-guide.en.md#how-repeated-switches-are-limited) and spreads new sessions across accounts.
-- [Reserve quota](docs/user-guide.en.md#leave-quota-for-other-work) per account for other work.
-- [Claude API fallback](docs/user-guide.en.md#optional-claude-api-fallback-on-windows) and paid Codex credits are off by default. [Codex can still spend credits](docs/user-guide.en.md#paid-credits-in-codex).
+<a href="docs/assets/ui-events-light.png?raw=1">
+  <picture>
+    <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="docs/assets/ui-recent-dark.png">
+    <source media="(max-width: 767px)" srcset="docs/assets/ui-recent-light.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-events-dark.png">
+    <img src="docs/assets/ui-events-light.png" alt="The activity log shows when dana ran out of quota and which session moved to team.">
+  </picture>
+</a>
+
+</details>
+
+- Switching can cost extra tokens on a cache miss. quota-baton [limits repeat switches](docs/user-guide.en.md#how-repeated-switches-are-limited). Interrupted replies may require a retry.
+- [Reserve quota](docs/user-guide.en.md#leave-quota-for-other-work) per account. [Claude API fallback](docs/user-guide.en.md#optional-claude-api-fallback-on-windows) and paid Codex credits are off by default. [Codex can still spend credits](docs/user-guide.en.md#paid-credits-in-codex).
 
 <details>
 <summary><strong>For AI agents · Setup and verification</strong></summary>
