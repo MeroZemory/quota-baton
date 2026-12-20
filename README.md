@@ -18,7 +18,7 @@ Double-click the Windows tray icon for **Overview**. In this sample, `dana` hits
   </picture>
 </a>
 
-Click the tray icon once for balances. **Usage** shows your pace and upcoming resets. Click screenshots to enlarge.
+Click the tray icon for balances. This **Usage** example uses anonymized records. Click screenshots to enlarge.
 
 <p align="center">
   <a href="docs/assets/ui-flyout-light.png?raw=1"><picture>
@@ -27,7 +27,7 @@ Click the tray icon once for balances. **Usage** shows your pace and upcoming re
   </picture></a>
   <a href="docs/assets/ui-usage-light.png?raw=1"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-usage-dark.png">
-    <img width="542" src="docs/assets/ui-usage-light.png" alt="Usage shows historical and projected quota for each account alongside a steady pace.">
+    <img width="542" src="docs/assets/ui-usage-light.png" alt="Usage shows 19 hours of recorded quota under aliases with shifted timestamps. Account charts show forecasts to the right of Now.">
   </picture></a>
 </p>
 

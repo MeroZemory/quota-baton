@@ -147,6 +147,10 @@ Click the Windows tray icon to check the five-hour and weekly limits. The filled
 <details>
 <summary>Compare forecasts and account timelines in Usage</summary>
 
+This example uses 19 hours of recorded usage from four accounts. We replaced the account names and shifted all timestamps by the same amount. The gaps between readings and the reset intervals are unchanged.
+
+In the top two charts, **Pace** shows how much quota would remain at a steady rate. In each account chart below, the lines to the left of **Now** show past readings. Dotted lines to the right show forecasts for up to five hours.
+
 Forecasts change with your workload. If two accounts each have 50% left, the dashboard counts that as one full account. Plans can have different limits, so this total doesn’t tell you how many tokens you have left.
 
 <picture>
