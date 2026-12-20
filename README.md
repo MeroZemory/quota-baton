@@ -3,11 +3,20 @@
 > [!WARNING]
 > **Routing Claude Code through quota-baton risks account suspension.** The proxy stores Claude OAuth tokens, which conflicts with [Anthropic’s credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use). [Anthropic can suspend access without notice](https://www.anthropic.com/legal/consumer-terms). To avoid this risk, run `claude` directly without a gateway.
 
-**Keep coding in the same conversation.** When one account hits a limit, this local proxy for Codex CLI and Claude Code can route your next request to another account you own with the same provider and model.
+**[한국어 사용자 안내서](docs/user-guide.md)** · [English user guide](docs/user-guide.en.md)
 
-[Install on Windows](docs/user-guide.en.md#quick-start-windows) · [Set up Linux](docs/linux.md#install) · [한국어 사용법](docs/user-guide.md)
+**Keep coding in the same conversation.** quota-baton is a local proxy for Codex CLI and Claude Code. When one account hits a limit, it can automatically switch to another account you own while keeping the same provider and model.
 
-In the [dashboard example](docs/user-guide.en.md#example), `dana` hits its five-hour limit with 36% left this week. The session continues on `team`. Interrupted replies may require a retry.
+Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install) · [Dashboard](docs/user-guide.en.md#example)
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 929px)" srcset="docs/assets/session-switch-compact.svg">
+    <img src="docs/assets/session-switch.svg" alt="The Codex session test-harness stays on gpt-5.4. The next account, team, has 64% of its five-hour quota and 61% of its weekly quota left.">
+  </picture>
+</p>
+
+Here, `dana` hits its five-hour limit with 36% left this week. The next request goes to `team`. Interrupted replies may require a retry.
 
 - Switching accounts can cause prompt cache misses and cost extra tokens. quota-baton [limits repeat switches](docs/user-guide.en.md#how-repeated-switches-are-limited) and spreads new sessions across accounts.
 - [Reserve quota](docs/user-guide.en.md#leave-quota-for-other-work) per account for other work.
@@ -50,4 +59,4 @@ Report whether the service is running and whether a request reached the intended
 
 </details>
 
-[User guide](docs/user-guide.en.md) · [Docs](docs/README.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+[Developer docs](docs/README.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)

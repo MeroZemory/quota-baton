@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="222" viewBox="0 0 800 222" role="img" aria-labelledby="title desc">
+  <title id="title">Codex session test-harness</title>
+  <desc id="desc">The five-hour limit on dana is exhausted with 36% of the weekly quota left. The next request in test-harness goes to team on the same model, gpt-5.4. Team has 64% of its five-hour and 61% of its weekly quota left.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="0.45">
+      <stop stop-color="#18253e"/>
+      <stop offset="1" stop-color="#0e1c30"/>
+    </linearGradient>
+    <linearGradient id="fill">
+      <stop stop-color="#29c4ae"/>
+      <stop offset="1" stop-color="#73efd2"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="222" rx="16" fill="url(#bg)"/>
+  <path d="M0 65H800" stroke="#364760"/>
+  <g fill="#f6f9ff" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif" font-variant="tabular-nums">
+    <path d="M30 26l7 7-7 7m11 0h9" fill="none" stroke="#79f2d5" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="66" y="39" font-size="20" fill="#c4d2e5" font-weight="600">Codex</text>
+    <text x="134" y="39" font-size="20" fill="#96a9c1" font-weight="400">/</text>
+    <text x="156" y="39" font-size="21" fill="#fff" font-weight="700">test-harness</text>
+    <text x="770" y="39" font-size="18" fill="#c4d2e5" font-weight="500" text-anchor="end">gpt-5.4</text>
+    <text x="30" y="106" font-size="25" fill="#fff" font-weight="700">dana</text>
+    <text x="342" y="105" font-size="18" fill="#ffca82" font-weight="600" text-anchor="end">5h limit reached</text>
+    <text x="30" y="145" font-size="18" fill="#c4d2e5" font-weight="600">5h</text>
+    <rect x="74" y="135" width="180" height="8" rx="4" fill="#41526d"/>
+    <text x="342" y="145" font-size="18" fill="#ffca82" font-weight="600" text-anchor="end">0% left</text>
+    <text x="30" y="180" font-size="18" fill="#c4d2e5" font-weight="600">7d</text>
+    <rect x="74" y="170" width="180" height="8" rx="4" fill="#41526d"/>
+    <rect x="74" y="170" width="64.80" height="8" rx="4" fill="#afc5ed"/>
+    <text x="342" y="180" font-size="18" fill="#f6f9ff" font-weight="600" text-anchor="end">36% left</text>
+    <text x="458" y="106" font-size="25" fill="#fff" font-weight="700">team</text>
+    <text x="770" y="105" font-size="18" fill="#79f2d5" font-weight="600" text-anchor="end">Next request</text>
+    <text x="458" y="145" font-size="18" fill="#c4d2e5" font-weight="600">5h</text>
+    <rect x="502" y="135" width="180" height="8" rx="4" fill="#41526d"/>
+    <rect x="502" y="135" width="115.20" height="8" rx="4" fill="url(#fill)"/>
+    <text x="770" y="145" font-size="18" fill="#f6f9ff" font-weight="600" text-anchor="end">64% left</text>
+    <text x="458" y="180" font-size="18" fill="#c4d2e5" font-weight="600">7d</text>
+    <rect x="502" y="170" width="180" height="8" rx="4" fill="#41526d"/>
+    <rect x="502" y="170" width="109.80" height="8" rx="4" fill="url(#fill)"/>
+    <text x="770" y="180" font-size="18" fill="#f6f9ff" font-weight="600" text-anchor="end">61% left</text>
+    <circle cx="400" cy="143" r="28" fill="#153e48" stroke="#2c686d"/>
+    <path d="M387 143h26m-10-10 10 10-10 10" stroke="#79f2d5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>
