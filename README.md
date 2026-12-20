@@ -7,16 +7,18 @@
 
 **Keep coding in the same conversation.** quota-baton is a local proxy for Codex CLI and Claude Code. When one account hits a limit, it can automatically switch to another account you own while keeping the same provider and model.
 
-Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install) · [Dashboard](docs/user-guide.en.md#example)
+Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install) · [Full dashboard](docs/user-guide.en.md#example)
 
 <p align="center">
   <picture>
-    <source media="(max-width: 929px)" srcset="docs/assets/session-switch-compact.svg">
-    <img src="docs/assets/session-switch.svg" alt="The Codex session test-harness stays on gpt-5.4. The next account, team, has 64% of its five-hour quota and 61% of its weekly quota left.">
+    <source media="(max-width: 1180px) and (prefers-color-scheme: dark)" srcset="docs/assets/ui-recent-dark.png">
+    <source media="(max-width: 1180px)" srcset="docs/assets/ui-recent-light.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-sessions-dark.png">
+    <img src="docs/assets/ui-sessions-light.png" alt="Windows dashboard with sample accounts. The Codex session test-harness continues on team after dana reaches its five-hour limit.">
   </picture>
 </p>
 
-Here, `dana` hits its five-hour limit with 36% left this week. The next request goes to `team`. Interrupted replies may require a retry.
+*Windows dashboard with sample data.* When `dana` hits its five-hour limit, the next request in `test-harness` goes to `team`. Interrupted replies may require a retry.
 
 - Switching accounts can cause prompt cache misses and cost extra tokens. quota-baton [limits repeat switches](docs/user-guide.en.md#how-repeated-switches-are-limited) and spreads new sessions across accounts.
 - [Reserve quota](docs/user-guide.en.md#leave-quota-for-other-work) per account for other work.
