@@ -125,6 +125,9 @@ form { min-width:0 }
 .units { position:relative }
 .units > span { position:absolute; inset-inline-end:.8rem; top:50%; transform:translateY(-50%); color:var(--muted); pointer-events:none }
 .units > input { padding-inline-end:2.2rem; text-align:end }
+.units > input[type=number] { appearance:textfield }
+.units > input[type=number]::-webkit-inner-spin-button,
+.units > input[type=number]::-webkit-outer-spin-button { appearance:none; margin:0 }
 .usd > span { inset-inline-start:.8rem; inset-inline-end:auto }
 .usd > input { padding-inline:1.8rem .8rem; text-align:start }
 .form-grid + .row { border-top:1px solid var(--line) }

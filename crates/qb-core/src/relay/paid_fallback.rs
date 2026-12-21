@@ -112,10 +112,11 @@ async fn no_account(
     session: &session::Session,
     c: &mut Completion,
 ) -> Response {
-    let r = state
+    let mut r = state
         .unavailable(c, Provider::Claude, false, session.model.as_deref())
         .await;
     c.outcome(r.status().as_u16(), "no_account");
+    crate::account_runtime::ClaudeRefusal::log(&mut r);
     r
 }
 

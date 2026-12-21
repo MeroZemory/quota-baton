@@ -232,6 +232,7 @@ pub(in crate::bindings) fn snapshot(
     let spread = table.spread_threshold_snapshot();
     let mut config = table.config.clone();
     config.spread_threshold = spread.default;
+    (config.gate_weekly_pct, config.gate_weekly_near_reset_pct) = spread.weekly;
     let selection = SelectionInputs {
         entry,
         provider,

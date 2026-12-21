@@ -921,12 +921,13 @@ async fn no_account_and_debug_pin_routes() {
         .into_iter()
         .find(|account| account.provider == Provider::Claude)
         .unwrap();
-    assert!(message.contains("no usable claude account"), "{message}");
-    assert!(message.contains(&claude.id), "{message}");
     assert!(
-        message.contains("disabled by user [gate=disabled]"),
+        message.contains("no usable claude account")
+            || message.contains("사용할 수 있는 Claude 계정이 없습니다"),
         "{message}"
     );
+    assert!(message.contains(&claude.id), "{message}");
+    assert!(message.contains("[gate=disabled]"), "{message}");
     assert!(!message.contains("accounts login"), "{message}");
     let account = h
         .store

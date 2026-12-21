@@ -17,6 +17,7 @@ struct State {
 struct Inner {
     deadline: Instant,
     state: Mutex<State>,
+    report: Mutex<Option<crate::launch_diagnostics::Report>>,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -33,12 +34,25 @@ impl IssueOperation {
     fn with_clock(deadline: Instant, clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
         Self(Arc::new(Inner {
             deadline,
+            report: Mutex::new(None),
             state: Mutex::new(State {
                 phase: Phase::Pending,
                 caller_gone: false,
             }),
             clock,
         }))
+    }
+
+    pub(crate) fn report(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<crate::launch_diagnostics::Report>> {
+        self.0.report.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn failure(&self, cause: crate::launch_diagnostics::Cause) {
+        self.report()
+            .get_or_insert_with(Default::default)
+            .fail(cause);
     }
 
     pub(crate) fn deadline(&self) -> Instant {

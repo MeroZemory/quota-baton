@@ -205,6 +205,14 @@ Restart the tray to load the file. The marker disappears at the deadline or when
 
 </details>
 
+### Prefer accounts with more weekly quota
+
+In the tray, open **Settings → Conversation routing → Weekly quota used**. The default is 90%. Once projected usage reaches that threshold, Quota Baton prefers other accounts for new conversations. Changes take effect on the next placement. A separate threshold applies near reset.
+
+If the only eligible account has 4% left and no reserve, you can still start or resume a conversation on it. To stop assigning requests at a specific remaining percentage, set an account reserve. Requests already in flight can still use quota.
+
+If a launch or resume fails, check the terminal for each account’s status, available actions and any known reset time in your local time zone. Claude selects an account on the first request.
+
 ### Leave quota for other work
 
 In the tray, open **Settings → All settings… → Subscriptions** and choose **Manage** next to the account. Save a five-hour or weekly reserve. The next routing decision uses the new values. A reserve of 0% turns that limit off.

@@ -1106,3 +1106,11 @@ The owner chose one launcher for new and existing conversations. When a subscrip
 Registration leaves the key off. Enabling paid use requires a verified organization, explicit consent and a user-entered daily USD limit. No amount is preselected. Show the spending limits before activation. A pending reservation counts against the budget. Keep the reservation and block further use on an uncertain outcome. Disabling stops new paid dispatches and leaves sent requests in the ledger.
 
 QB estimates spend across its requests for the organization. It cannot establish which balance Anthropic charged or account for spending outside this installation. A provider invoice can differ. Refuse unsupported pricing and requests whose estimated maximum does not fit. The user accepts this estimate as a local control, with no claim of a provider-enforced cap.
+
+## D43. Keep the last eligible account available on launch and resume (2026-12-21)
+
+The weekly placement threshold ranks destinations. A reserve protects capacity for other work. For example, if the owner has 70% left and a 70% reserve, and the only other eligible account has 4% left and no reserve, both a fresh launch and a resume can use the second account. Raising a global threshold would not repair a resume that skipped selection.
+
+Check the owner's reserve before reusing its model catalog or taking the resume shortcut. Keep its session metadata for model selection. Use ordinary C7 destination selection and final admission, including catalog, consent, strict policy and move protection. A refusal must not trigger automatic retries or release a reserve.
+
+Let users change the ordinary weekly threshold in Conversation routing. Save it with the settings revision and publish the validated pair of ordinary and near-reset values to the next placement. Leave existing sessions alone. Use the actual refusal evidence for the local explanation and log. Never forward a provider error body as a launch diagnostic.

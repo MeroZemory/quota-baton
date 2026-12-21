@@ -221,7 +221,8 @@ enum Action {
     },
     DefaultSpread {
         revision: String,
-        spread_threshold: usize,
+        spread_threshold: Option<usize>,
+        gate_weekly_pct: Option<f64>,
     },
     Spread {
         revision: String,
@@ -320,6 +321,8 @@ struct LiveSettings {
     language: String,
     burst_new_sessions: u32,
     spread_threshold: usize,
+    gate_weekly_pct: Option<f64>,
+    gate_weekly_pct_max: Option<f64>,
     accounts: BTreeMap<String, AccountSettings>,
     runtime: Option<qb_core::settings_live::RuntimeSettings>,
 }
@@ -418,6 +421,7 @@ async fn read_state(session: &Session, vault: &PaidVault) -> Result<Value, &'sta
     let runtime_mismatch = settings.runtime.as_ref().is_none_or(|runtime| {
         runtime.burst_new_sessions != settings.burst_new_sessions
             || runtime.spread_threshold != settings.spread_threshold
+            || runtime.gate_weekly_pct != settings.gate_weekly_pct
             || snapshot.accounts.iter().any(|account| {
                 let expected = settings
                     .accounts
@@ -444,6 +448,7 @@ async fn read_state(session: &Session, vault: &PaidVault) -> Result<Value, &'sta
     Ok(json!({
         "revision":settings.revision,"theme":settings.theme,"language":settings.language,
         "burst_new_sessions":settings.burst_new_sessions,"spread_threshold":settings.spread_threshold,
+        "gate_weekly_pct":settings.gate_weekly_pct,"gate_weekly_pct_max":settings.gate_weekly_pct_max,
         "accounts":accounts,"keys":keys,"paid_revision":paid_revision,
         "runtime":settings.runtime,"runtime_mismatch":runtime_mismatch,
         "expires_at":session.expires_at_unix
@@ -506,10 +511,11 @@ async fn apply(session: &Session, vault: &PaidVault, action: Action) -> Result<(
         Action::DefaultSpread {
             revision,
             spread_threshold,
+            gate_weekly_pct,
         } => {
             patch(
                 client,
-                json!({"revision":revision,"spread_threshold":spread_threshold}),
+                json!({"revision":revision,"spread_threshold":spread_threshold,"gate_weekly_pct":gate_weekly_pct}),
             )
             .await?;
         }

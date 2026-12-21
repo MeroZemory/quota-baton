@@ -62,8 +62,12 @@ def check():
         assert state()["runtime"]["burst_new_sessions"] == 42
         page.click('[data-page="switch"]')
         page.fill("#default-threshold", "7")
+        page.fill("#weekly-placement", "96.5")
         save()
-        assert state()["runtime"]["spread_threshold"] == 7
+        routing = state()
+        assert routing["runtime"]["spread_threshold"] == 7
+        assert routing["gate_weekly_pct"] == routing["runtime"]["gate_weekly_pct"] == 96.5
+        assert routing["gate_weekly_near_reset_pct"] == initial["gate_weekly_near_reset_pct"]
         page.click('[data-page="keys"]')
         page.click('[data-action="new_key"]')
         assert not page.input_value("#daily") and not page.is_checked("#activate")

@@ -12,6 +12,7 @@
 //! No persistent configuration is written. All content-bearing Debug is redacted.
 
 use anyhow::Result;
+use qb_core::launch_diagnostics::{admin_message, korean};
 use qb_proto::admin_launch::LaunchReply;
 use serde::Serialize;
 use std::{ffi::OsString, fmt, fs::File, io::Read, path::Path, time::Duration};
@@ -23,31 +24,56 @@ const MAX_ARGS: usize = 4096;
 const MAX_TEXT_BYTES: usize = 256;
 const DEADLINE: Duration = Duration::from_secs(10);
 
-const GRAMMAR: &str = "실행 옵션을 안전하게 해석할 수 없습니다. QB 옵션은 프롬프트 앞에 두고, 프로필·사용자 라우팅 설정 없이 실행해 주세요.";
-const HOME: &str = "전용 Codex 홈의 모델 설정을 확인하지 못했습니다.";
-const CORE: &str = "실행 계정을 요청하지 못했습니다. quota-baton 코어와 로컬 인증을 확인해 주세요.";
-const REPLY: &str = "코어의 실행 응답이 올바르지 않습니다. 코어 버전을 확인해 주세요.";
+const GRAMMAR: Localized = Localized(
+    "Could not safely interpret the launch options. Put QB options before the prompt and run without profiles or custom routing settings.",
+    "실행 옵션을 안전하게 해석할 수 없습니다. QB 옵션은 프롬프트 앞에 두고, 프로필·사용자 라우팅 설정 없이 실행해 주세요.",
+);
+const HOME: Localized = Localized(
+    "Could not verify the model configuration in the dedicated Codex home. Check the Codex configuration and try again.",
+    "전용 Codex 홈의 모델 설정을 확인하지 못했습니다.",
+);
+const CORE: Localized = Localized(
+    "Could not request a launch account. Check that the quota-baton core is running and local authentication is configured.",
+    "실행 계정을 요청하지 못했습니다. quota-baton 코어와 로컬 인증을 확인해 주세요.",
+);
+const REPLY: Localized = Localized(
+    "The core returned an invalid launch reply. Check the core version.",
+    "코어의 실행 응답이 올바르지 않습니다. 코어 버전을 확인해 주세요.",
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Localized(&'static str, &'static str);
+
+impl Localized {
+    fn text(self, korean: bool) -> &'static str {
+        if korean { self.1 } else { self.0 }
+    }
+
+    fn local(self) -> &'static str {
+        self.text(korean())
+    }
+}
 
 // Never retain or wrap filesystem/parser/HTTP errors: their source chains may
 // contain credentials, response content or token-bearing URLs.
-struct LaunchError(&'static str);
+struct LaunchError(String);
 
 impl fmt::Display for LaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl fmt::Debug for LaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for LaunchError {}
 
-fn refusal(message: &'static str) -> anyhow::Error {
-    LaunchError(message).into()
+fn refusal(message: Localized) -> anyhow::Error {
+    LaunchError(message.local().to_owned()).into()
 }
 
 pub(crate) fn friendly_error(error: &anyhow::Error) -> Option<String> {
@@ -172,7 +198,10 @@ async fn run_issued(
     status
 }
 
-const NATIVE: &str = "Codex 실행을 완료하지 못했습니다. 실행 파일과 전용 홈을 확인해 주세요.";
+const NATIVE: Localized = Localized(
+    "Could not complete the Codex launch. Check the Codex executable and dedicated home.",
+    "Codex 실행을 완료하지 못했습니다. 실행 파일과 전용 홈을 확인해 주세요.",
+);
 
 fn account_short<'a>(config: &'a qb_core::config::Config, actual_account: &str) -> Option<&'a str> {
     config
@@ -574,12 +603,18 @@ pub(crate) struct FetchedCatalog {
 }
 
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
-const CATALOG: &str =
-    "모델 목록을 안전하게 가져오지 못했습니다. 코어를 확인한 뒤 다시 실행해 주세요.";
-const ACCOUNT_GUARD: &str =
-    "실행 계정과 모델 목록의 계정이 달라졌습니다. codex-qb를 다시 실행해 주세요.";
-const SNAPSHOT_PATH: &str =
-    "검증된 모델 목록 파일의 절대 경로를 전달해 주세요. 경로를 손실 없이 변환할 수 없습니다.";
+const CATALOG: Localized = Localized(
+    "Could not safely fetch the model list. Check the quota-baton core and try again.",
+    "모델 목록을 안전하게 가져오지 못했습니다. 코어를 확인한 뒤 다시 실행해 주세요.",
+);
+const ACCOUNT_GUARD: Localized = Localized(
+    "The launch account no longer matches the model list account. Run codex-qb again.",
+    "실행 계정과 모델 목록의 계정이 달라졌습니다. codex-qb를 다시 실행해 주세요.",
+);
+const SNAPSHOT_PATH: Localized = Localized(
+    "Could not represent the verified model list path without loss. Supply an absolute path for the file.",
+    "검증된 모델 목록 파일의 절대 경로를 전달해 주세요. 경로를 손실 없이 변환할 수 없습니다.",
+);
 
 fn local_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -598,7 +633,7 @@ fn local_client() -> Result<reqwest::Client> {
 async fn bounded_body(
     mut response: reqwest::Response,
     max: usize,
-    message: &'static str,
+    message: Localized,
 ) -> Result<Vec<u8>> {
     if response
         .content_length()
@@ -616,29 +651,9 @@ async fn bounded_body(
     Ok(bytes)
 }
 
-fn admin_failure(bytes: &[u8]) -> &'static str {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return CORE;
-    };
-    match value.pointer("/error/code").and_then(|v| v.as_str()) {
-        Some("invalid_launch") => "실행 옵션이 올바르지 않습니다.",
-        Some("launch_unavailable") => {
-            "모델 목록을 확인한 사용 가능 계정이 없습니다. 잠시 후 다시 실행해 주세요."
-        }
-        Some("model_move_consent_required") => {
-            "기존 세션의 계정에서 요청한 모델을 사용할 수 없습니다. 다른 계정으로 옮기려면 --account 또는 --move-for-model을 지정해 주세요."
-        }
-        Some("model_not_supported") => {
-            "이 계정은 요청한 모델을 지원하지 않습니다. 지원하는 모델을 선택해 주세요."
-        }
-        Some("launch_capacity") => {
-            "실행 연결을 더 만들 수 없습니다. 사용하지 않는 실행을 종료한 뒤 다시 시도해 주세요."
-        }
-        Some("launch_store_error") => {
-            "계정 연결을 안전하게 저장하지 못했습니다. 코어 로그를 확인해 주세요."
-        }
-        _ => CORE,
-    }
+fn admin_failure(bytes: &[u8]) -> LaunchError {
+    let message = admin_message(bytes).unwrap_or_else(|| CORE.local().to_owned());
+    LaunchError(message)
 }
 
 /// After admission/import only; never starts core or creates/changes secrets.
@@ -679,7 +694,7 @@ pub(crate) async fn issue_launch(
     let success = response.status().is_success();
     let bytes = bounded_body(response, MAX_REPLY_BYTES, REPLY).await?;
     if !success {
-        return Err(refusal(admin_failure(&bytes)));
+        return Err(admin_failure(&bytes).into());
     }
     let reply: LaunchReply = serde_json::from_slice(&bytes).map_err(|_| refusal(REPLY))?;
     validated_launch(
@@ -856,7 +871,7 @@ mod tests {
             let error = run_codex(Path::new("synthetic-relative-program"), None, &argv(&args))
                 .await
                 .unwrap_err();
-            assert_eq!(error.to_string(), NATIVE);
+            assert_eq!(error.to_string(), NATIVE.local());
             assert_eq!(error.chain().count(), 1);
         }
     }
@@ -870,7 +885,7 @@ mod tests {
         let base = base.canonicalize().unwrap();
         let home = qb_testkit::fixture::tempdir_in(base).unwrap();
         for model in [None, Some("configured".to_owned())] {
-            let expected = if model.is_none() { REPLY } else { NATIVE };
+            let expected = if model.is_none() { REPLY } else { NATIVE }.local();
             let mut response = reply();
             response.model = model;
             let issued = validated_launch(
@@ -1068,7 +1083,7 @@ mod tests {
         .await
         .err()
         .unwrap();
-        assert_eq!(error.to_string(), GRAMMAR);
+        assert_eq!(error.to_string(), GRAMMAR.local());
         assert_eq!(error.chain().count(), 1);
     }
 
@@ -1260,7 +1275,7 @@ mod tests {
         }
         for (expected_ok, status, body) in cases {
             let expected_message = if !status.is_success() {
-                Some(admin_failure(body.as_bytes()))
+                Some(admin_failure(body.as_bytes()).to_string())
             } else {
                 None
             };
@@ -1576,9 +1591,9 @@ mod tests {
                 assert_eq!(
                     error.to_string(),
                     if expected == "guard" {
-                        ACCOUNT_GUARD
+                        ACCOUNT_GUARD.local()
                     } else {
-                        CATALOG
+                        CATALOG.local()
                     }
                 );
                 assert_eq!(error.chain().count(), 1);
@@ -1588,24 +1603,32 @@ mod tests {
 
     #[test]
     fn admin_code_allowlist_ignores_arbitrary_messages_and_unknown_codes() {
-        for (code, fragment) in [
-            ("model_move_consent_required", "--move-for-model"),
-            ("model_not_supported", "지원하지"),
-            ("launch_capacity", "종료"),
-            ("launch_store_error", "저장"),
-            ("launch_unavailable", "사용 가능"),
-            ("invalid_launch", "옵션"),
+        for code in [
+            "model_move_consent_required",
+            "model_not_supported",
+            "launch_capacity",
+            "launch_store_error",
+            "launch_unavailable",
+            "invalid_launch",
         ] {
-            let body = serde_json::json!({"error":{"code":code,"message":"sensitive arbitrary upstream URL/token"}}).to_string();
-            let message = admin_failure(body.as_bytes());
-            assert!(message.contains(fragment));
+            let body = serde_json::json!({
+                "error": {"code": code, "message": "sensitive arbitrary upstream URL/token"}
+            })
+            .to_string();
+            let error = admin_failure(body.as_bytes()).into();
+            let message = friendly_error(&error).unwrap();
+            assert_ne!(message, CORE.local(), "{code}");
             assert!(!message.contains("sensitive"));
+            assert_eq!(error.chain().count(), 1);
         }
         assert_eq!(
-            admin_failure(br#"{"error":{"code":"secret","message":"secret"}}"#),
-            CORE
+            admin_failure(br#"{"error":{"code":"secret","message":"secret"}}"#).to_string(),
+            CORE.local()
         );
-        assert_eq!(admin_failure(b"secret invalid JSON"), CORE);
+        assert_eq!(
+            admin_failure(b"secret invalid JSON").to_string(),
+            CORE.local()
+        );
     }
 
     #[test]
@@ -1785,8 +1808,11 @@ mod claude_urgent {
 
     use std::{ffi::OsString, path::Path, time::Duration};
 
-    const REGISTER: &str =
-        "긴급 실행 정책을 저장하지 못했습니다. 코어를 실행한 뒤 다시 시도해 주세요.";
+    use super::{Localized, refusal};
+    const REGISTER: Localized = Localized(
+        "Could not save the urgent launch policy. Start the quota-baton core and try again.",
+        "긴급 실행 정책을 저장하지 못했습니다. 코어를 실행한 뒤 다시 시도해 주세요.",
+    );
 
     fn fresh_uuid() -> String {
         let mut bytes: [u8; 16] = rand::random();
@@ -1810,9 +1836,9 @@ mod claude_urgent {
         settings: Option<&Path>,
         args: &[OsString],
     ) -> anyhow::Result<i32> {
-        let plan = parse(args, fresh_uuid).map_err(crate::accounts_cli::AccountCliError)?;
+        let plan = parse(args, fresh_uuid).map_err(refusal)?;
         if plan.urgent {
-            let failure = || crate::accounts_cli::AccountCliError(REGISTER);
+            let failure = || refusal(REGISTER);
             let home = qb_core::home().map_err(|_| failure())?;
             let config = qb_core::config::Config::load(&home).map_err(|_| failure())?;
             register(&home, &config, &plan).await?;
@@ -1834,7 +1860,7 @@ mod claude_urgent {
         config: &qb_core::config::Config,
         plan: &Plan,
     ) -> anyhow::Result<()> {
-        let failure = || crate::accounts_cli::AccountCliError(REGISTER);
+        let failure = || refusal(REGISTER);
         let id = plan
             .expected_root
             .as_deref()
@@ -1894,11 +1920,26 @@ mod claude_urgent {
         }
     }
 
-    const GRAMMAR: &str = "긴급 실행에서 확인되지 않은 Claude 옵션입니다. 명시적인 세션 ID와 지원되는 옵션을 사용해 주세요.";
-    const SELECTOR: &str = "긴급 실행은 새 세션 또는 정확한 UUID 재개만 지원합니다. 세션 선택기·계속·분기·원격 재개는 사용할 수 없습니다.";
-    const UUID: &str = "긴급 실행의 세션 ID는 하이픈을 포함한 정확한 UUID여야 합니다.";
-    const DUPLICATE: &str = "긴급 실행 옵션이나 세션 선택 옵션을 중복 지정할 수 없습니다.";
-    const OPERAND: &str = "긴급 실행의 Claude 옵션에 필요한 값이 없습니다.";
+    const GRAMMAR: Localized = Localized(
+        "An unrecognized Claude option prevents urgent launch. Use supported options and specify a session ID when resuming.",
+        "긴급 실행에서 확인되지 않은 Claude 옵션입니다. 명시적인 세션 ID와 지원되는 옵션을 사용해 주세요.",
+    );
+    const SELECTOR: Localized = Localized(
+        "Urgent launch supports new sessions and resumes with an exact session UUID. Session pickers, continue, fork, and remote resume are unavailable.",
+        "긴급 실행은 새 세션 또는 정확한 UUID 재개만 지원합니다. 세션 선택기·계속·분기·원격 재개는 사용할 수 없습니다.",
+    );
+    const UUID: Localized = Localized(
+        "The session ID for urgent launch must be an exact UUID with hyphens.",
+        "긴급 실행의 세션 ID는 하이픈을 포함한 정확한 UUID여야 합니다.",
+    );
+    const DUPLICATE: Localized = Localized(
+        "Specify the urgent launch and session selection options only once.",
+        "긴급 실행 옵션이나 세션 선택 옵션을 중복 지정할 수 없습니다.",
+    );
+    const OPERAND: Localized = Localized(
+        "A Claude option for urgent launch is missing its value.",
+        "긴급 실행의 Claude 옵션에 필요한 값이 없습니다.",
+    );
 
     fn uuid(value: &str) -> Option<String> {
         (value.len() == 36
@@ -1945,10 +1986,7 @@ mod claude_urgent {
     ///
     /// This supports a bounded option vocabulary, not Claude's complete grammar.
     /// No selector or prompt is rewritten; fresh ID injection is the only addition.
-    pub(crate) fn parse(
-        args: &[OsString],
-        fresh_uuid: impl FnOnce() -> String,
-    ) -> Result<Plan, &'static str> {
+    fn parse(args: &[OsString], fresh_uuid: impl FnOnce() -> String) -> Result<Plan, Localized> {
         let mut native_args = Vec::with_capacity(args.len());
         let mut index = 0;
         let mut urgent = false;
@@ -2203,7 +2241,7 @@ mod claude_urgent {
                 if case == 0 {
                     assert!(result.is_ok());
                 } else {
-                    assert_eq!(result.unwrap_err().to_string(), REGISTER);
+                    assert_eq!(result.unwrap_err().to_string(), REGISTER.local());
                 }
             }
             assert_eq!(seen.load(Ordering::SeqCst), 4);
@@ -2214,7 +2252,7 @@ mod claude_urgent {
             values.iter().map(OsString::from).collect()
         }
 
-        fn planned(values: &[&str]) -> Result<Plan, &'static str> {
+        fn planned(values: &[&str]) -> Result<Plan, Localized> {
             parse(&args(values), || FRESH.into())
         }
 

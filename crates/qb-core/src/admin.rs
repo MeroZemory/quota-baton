@@ -235,19 +235,23 @@ async fn issue_operation_entry(
     let _caller = operation.caller_guard();
     request.extensions_mut().insert(operation.clone());
     let result = tokio::time::timeout_at(operation.deadline(), next.run(request)).await;
-    match result {
+    let mut response = match result {
         Ok(response) if operation.can_reply() => response,
         _ => {
-            let error = crate::relay::LaunchError::Unavailable;
-            (
-                error.status(),
-                Json(serde_json::json!({"error": {
-                    "code": error.code(), "message": error.message()
-                }})),
-            )
-                .into_response()
+            let mut report = operation.report().clone().unwrap_or_default();
+            report.fail(crate::launch_diagnostics::Cause::Timeout);
+            launch_error_detail(crate::relay::LaunchError::Unavailable, Some(report))
         }
+    };
+    if !response.status().is_success() {
+        let message = response
+            .extensions_mut()
+            .remove::<LaunchRefusal>()
+            .map(|r| r.0)
+            .unwrap_or_else(|| crate::relay::LaunchError::Invalid.message().to_owned());
+        tracing::warn!(provider="codex",status=response.status().as_u16(),reasons=%message,"Quota Baton refused launch");
     }
+    response
 }
 
 async fn issue_launch(
@@ -257,7 +261,7 @@ async fn issue_launch(
 ) -> Response {
     match state
         .relay
-        .issue_launch_for_operation(request, state.data_port, operation)
+        .issue_launch_for_operation(request, state.data_port, operation.clone())
         .await
     {
         Ok(reply) => {
@@ -271,11 +275,22 @@ async fn issue_launch(
                 .insert("pragma", axum::http::HeaderValue::from_static("no-cache"));
             response
         }
-        Err(error) => launch_error(error),
+        Err(error) => launch_error_detail(error, operation.report().clone()),
     }
 }
 
+#[derive(Clone)]
+struct LaunchRefusal(String);
+
+#[cfg(test)]
 fn launch_error(error: crate::relay::LaunchError) -> Response {
+    launch_error_detail(error, None)
+}
+
+fn launch_error_detail(
+    error: crate::relay::LaunchError,
+    report: Option<crate::launch_diagnostics::Report>,
+) -> Response {
     let mut detail = serde_json::json!({"code": error.code(), "message": error.message()});
     if let crate::relay::LaunchError::ModelLimited {
         retry_after,
@@ -288,7 +303,16 @@ fn launch_error(error: crate::relay::LaunchError) -> Response {
         detail["earliest_account"] = serde_json::json!(earliest_account);
         detail["reset_at"] = serde_json::json!(reset_at);
     }
-    (error.status(), Json(serde_json::json!({"error": detail}))).into_response()
+    if let Some(report) = report {
+        detail["diagnostics"] = serde_json::json!(report);
+    }
+    let body = serde_json::json!({"error":detail});
+    let message =
+        crate::launch_diagnostics::admin_message(&serde_json::to_vec(&body).unwrap_or_default())
+            .unwrap_or_else(|| error.message().to_owned());
+    let mut response = (error.status(), Json(body)).into_response();
+    response.extensions_mut().insert(LaunchRefusal(message));
+    response
 }
 
 #[derive(serde::Deserialize)]

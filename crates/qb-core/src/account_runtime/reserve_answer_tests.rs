@@ -222,7 +222,14 @@ async fn d41_refused_move_off_a_reserve_answers_row_14_at_the_earlier_deadline()
         ] {
             let response = f
                 .runtime
-                .reserve_guard_response(provider, false, None, Some(&source.id), now + guard)
+                .reserve_guard_response(
+                    provider,
+                    false,
+                    None,
+                    Some(&source.id),
+                    now + guard,
+                    &BTreeMap::new(),
+                )
                 .await
                 .expect("reserve-blocked source answers");
             let (status, retry, body) = answer(response).await;
@@ -241,7 +248,14 @@ async fn d41_refused_move_off_a_reserve_answers_row_14_at_the_earlier_deadline()
         );
         assert!(
             f.runtime
-                .reserve_guard_response(provider, false, None, Some(&other.id), now)
+                .reserve_guard_response(
+                    provider,
+                    false,
+                    None,
+                    Some(&other.id),
+                    now,
+                    &BTreeMap::new()
+                )
                 .await
                 .is_none()
         );

@@ -10,6 +10,7 @@ mod selection;
 pub(crate) use selection::RuntimeUnavailableEvidence;
 mod model_catalog;
 mod unavailable_message;
+pub(crate) use unavailable_message::ClaudeRefusal;
 mod wait_admission;
 mod wait_owner;
 mod wait_proof;
@@ -360,7 +361,7 @@ mod release_probe_tests {
                 .unwrap();
             let response = f
                 .runtime
-                .strict_quota_response(&f.id, Provider::Codex, true, Some("m"))
+                .strict_quota_response(&f.id, Provider::Codex, true, Some("m"), &BTreeMap::new())
                 .await;
             assert_eq!(response.is_some(), expected);
             if let Some(response) = response {
@@ -374,7 +375,13 @@ mod release_probe_tests {
         }
         assert!(
             f.runtime
-                .strict_quota_response("missing-synthetic-anchor", Provider::Codex, true, Some("m"))
+                .strict_quota_response(
+                    "missing-synthetic-anchor",
+                    Provider::Codex,
+                    true,
+                    Some("m"),
+                    &BTreeMap::new()
+                )
                 .await
                 .is_none()
         );
@@ -3736,6 +3743,7 @@ impl AccountRuntime {
         model: Option<&str>,
         source: Option<&str>,
         guard_until: DateTime<Utc>,
+        rejections: &BTreeMap<String, &'static str>,
     ) -> Option<Response> {
         let store = self.store.clone();
         let id = source?.to_owned();
@@ -3746,6 +3754,18 @@ impl AccountRuntime {
         let now = Utc::now();
         let (until, block) = self.reserve_until(&account, model, now)?;
         let until = until.min(guard_until).max(now + Duration::seconds(1));
+        if provider == Provider::Claude {
+            let refusal = self
+                .claude_refusal(
+                    model,
+                    rejections,
+                    Some((&account, "reserve", Some(&block), until)),
+                )
+                .await;
+            let mut response = reserve_limit_response(provider, websocket, &refusal.message, until);
+            refusal.attach(&mut response);
+            return Some(response);
+        }
         let message = unavailable_message::reserve_sentence(
             &account.id,
             &block,
@@ -3763,6 +3783,7 @@ impl AccountRuntime {
         provider: Provider,
         websocket: bool,
         model: Option<&str>,
+        rejections: &BTreeMap<String, &'static str>,
     ) -> Option<Response> {
         let store = self.store.clone();
         let id = id.to_owned();
@@ -3799,6 +3820,19 @@ impl AccountRuntime {
         }
         // D41/B': strict never moves; a reserve-blocked anchor answers row 14.
         if let Some((until, block)) = self.reserve_until(&account, model, Utc::now()) {
+            if provider == Provider::Claude {
+                let refusal = self
+                    .claude_refusal(
+                        model,
+                        rejections,
+                        Some((&account, "reserve", Some(&block), until)),
+                    )
+                    .await;
+                let mut response =
+                    reserve_limit_response(provider, websocket, &refusal.message, until);
+                refusal.attach(&mut response);
+                return Some(response);
+            }
             let message = unavailable_message::reserve_sentence(
                 &account.id,
                 &block,
@@ -3838,12 +3872,25 @@ impl AccountRuntime {
             *response.headers_mut() = cache.headers;
             response
         } else {
-            let error = if provider == Provider::Codex {
+            let mut error = if provider == Provider::Codex {
                 json!({"error":{"type":"usage_limit_reached","message":"quota-baton: bound account is cooling","resets_at":until.timestamp(),"resets_in_seconds":seconds}})
             } else {
                 json!({"type":"error","error":{"type":"rate_limit_error","message":"quota-baton: bound account is cooling"}})
             };
-            (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+            let refusal = if provider == Provider::Claude {
+                let refusal = self
+                    .claude_refusal(model, rejections, Some((&account, "quota", None, *until)))
+                    .await;
+                error["error"]["message"] = refusal.message.clone().into();
+                Some(refusal)
+            } else {
+                None
+            };
+            let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+            if let Some(refusal) = refusal {
+                refusal.attach(&mut response);
+            }
+            response
         };
         response.headers_mut().insert(
             "retry-after",
@@ -3916,6 +3963,12 @@ impl AccountRuntime {
             if let Some((until, block)) = self.reserve_until(a, model, now) {
                 cooling.push((*a, until, false, true));
                 reserve_blocks.insert(a.id.clone(), (until, block));
+            } else if provider == Provider::Claude
+                && rejections.get(&a.id) == Some(&"reserve")
+                && let Some(block) = a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)
+                && block.cause == crate::accounts::health::ReserveCause::Full
+            {
+                reserve_blocks.insert(a.id.clone(), (now, block));
             }
         }
         // Display metadata comes from this branch's existing operational holds,
@@ -3927,12 +3980,26 @@ impl AccountRuntime {
                 .and_modify(|value: &mut DateTime<Utc>| *value = (*value).max(*until))
                 .or_insert(*until);
         }
-        let mut message = unavailable_message::format_accounts(
-            provider,
-            model,
-            list_known.then_some(accounts.as_slice()),
-            rejections,
-            &until_by_account,
+        let refusal = (provider == Provider::Claude).then(|| {
+            ClaudeRefusal::new(
+                model,
+                list_known.then_some(accounts.as_slice()),
+                rejections,
+                &until_by_account,
+                &reserve_blocks,
+            )
+        });
+        let mut message = refusal.as_ref().map_or_else(
+            || {
+                unavailable_message::format_accounts(
+                    provider,
+                    model,
+                    list_known.then_some(accounts.as_slice()),
+                    rejections,
+                    &until_by_account,
+                )
+            },
+            |refusal| refusal.message.clone(),
         );
         if !cooling.is_empty() {
             // Genuine native or reconstructed quota limits precede non-quota
@@ -3940,7 +4007,9 @@ impl AccountRuntime {
             // recovery; only a native selected account can replay its body.
             cooling.sort_by_key(|(_, until, replay, priority)| (!*priority, *until, !*replay));
             let (a, until, replay, _) = cooling[0];
-            if let Some((_, block)) = reserve_blocks.get(&a.id) {
+            if provider != Provider::Claude
+                && let Some((_, block)) = reserve_blocks.get(&a.id)
+            {
                 message = unavailable_message::reserve_sentence(&a.id, block, until, &message);
             }
             let seconds = (until - Utc::now()).num_seconds().max(1);
@@ -3953,7 +4022,11 @@ impl AccountRuntime {
                 *r.headers_mut() = cache.headers;
                 r
             } else {
-                synthesized_limit(provider, &message, until, seconds)
+                let mut response = synthesized_limit(provider, &message, until, seconds);
+                if let Some(refusal) = refusal {
+                    refusal.attach(&mut response);
+                }
+                response
             };
             result.headers_mut().insert(
                 "retry-after",
@@ -3961,10 +4034,14 @@ impl AccountRuntime {
             );
             result
         } else {
-            if candidates.iter().any(|a| {
-                a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)
-                    .is_some_and(|block| block.cause != crate::accounts::health::ReserveCause::Full)
-            }) {
+            if provider != Provider::Claude
+                && candidates.iter().any(|a| {
+                    a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)
+                        .is_some_and(|block| {
+                            block.cause != crate::accounts::health::ReserveCause::Full
+                        })
+                })
+            {
                 tracing::warn!(
                     provider = provider.as_str(),
                     "answered no-usable-account while an account is reserve-blocked"
@@ -3974,7 +4051,11 @@ impl AccountRuntime {
             if provider == Provider::Claude {
                 error["type"] = "error".into();
             }
-            (StatusCode::BAD_REQUEST, Json(error)).into_response()
+            let mut response = (StatusCode::BAD_REQUEST, Json(error)).into_response();
+            if let Some(refusal) = refusal {
+                refusal.attach(&mut response);
+            }
+            response
         }
     }
 }

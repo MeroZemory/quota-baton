@@ -333,6 +333,10 @@ The workaround was applied on the previous proxy side and verified there. This s
 - a Codex usage poll or 401 never changes a Claude account, and the reverse
 - the `/state` counts match the scenario
 
+### Local launch diagnostics
+
+For an authenticated Codex launch or resume, keep the existing status, error code and any model recovery fields. Include bounded account diagnostics when selection evidence exists. For Claude, ordinary launches select on the first request. Report the final local account refusal after fallback, never a rejected intermediate candidate on a successful request. Use the PC UI language (Korean when available, English otherwise), local reset times with UTC offsets when known, and an action for each reason. Log the same reasons without account labels, prompts, resume IDs, credentials or provider text. If selection did not finish, report the failed step instead of inventing a quota or catalog cause.
+
 ## C7. Selection policy
 
 These rules originate in D11, with session spreading in D15 and explicit routing and anti-herding in D20 (decisions.md).
@@ -364,6 +368,8 @@ Evidence is weak when any gating window is unobserved, its observation precedes 
 Apply the cap in both branches of step 4, in step 5 and in C7.1, after the room partition and pacing skip. Uncapped accounts come first in C7 order. When every candidate in that set is capped, use the fewest placements since observation, then C7 order. New-session and forced C5 placement never refuse merely because all accounts are capped; a cap cannot prevent a forced move when an eligible account exists. C7.1 instead retains the group and its unexpired mark when every target with room is capped. Placement charges never affect the cold-point gate check and never cool or move a bound eligible session.
 
 After any placement, wait `placement_poll_after_secs` (120) and check that every gating window has a newer observation. If not, issue one read-only GET poll using its own per-account `placement_poll_min_interval_secs` (300) budget, independent of the normal minimum, while respecting poll backoff and C9 exclusions. If this independent budget refuses a placement poll, the regular poll schedule still runs. The ledger records `placement{evidence: fresh|weak, capped, placed_since_obs, charge}` and `poll{reason: placement_evidence}`.
+
+The ordinary weekly threshold is a preference among eligible accounts. On launch and resume, test the prior owner's reserve before reusing it. If it is protected, retain the model metadata and run normal destination selection. A sole eligible destination remains available even above the threshold. The live settings editor accepts percentages from 0 through the configured near-reset threshold and affects subsequent placements only.
 
 **The gate** (new-session placement):
 - every 5-hour window is projected below `gate_5h_pct` (default 90)

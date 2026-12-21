@@ -24,6 +24,7 @@ def run(browser, language, theme, width, out):
         "revision": "mock-v1", "language": language, "theme": theme,
         "paid_revision": "paid-v1", "expires_at": int(time.time()) + 7200,
         "burst_new_sessions": 30, "spread_threshold": 5, "keys": [],
+        "gate_weekly_pct": 90, "gate_weekly_pct_max": 98,
         "accounts": [
             dict(id="cl-fixture", provider="claude", label="studio", reserve_5h=0, reserve_7d=15,
                  drain=False, enabled=True, allow_credits=False, spread_threshold=None),
@@ -114,8 +115,12 @@ def run(browser, language, theme, width, out):
             elif action == "spread":
                 assert body["spread_threshold"] is None
             elif action == "default_spread":
-                assert body["spread_threshold"] == 6
-                state["spread_threshold"] = 6
+                if "spread_threshold" in body:
+                    assert body["spread_threshold"] == 6 and "gate_weekly_pct" not in body
+                    state["spread_threshold"] = 6
+                else:
+                    assert body["gate_weekly_pct"] == 96.5
+                    state["gate_weekly_pct"] = 96.5
             elif action == "notifications":
                 assert body["burst_new_sessions"] == 42
             else:
@@ -346,6 +351,16 @@ def run(browser, language, theme, width, out):
     page.click("#save")
     done()
     assert state["spread_threshold"] == 6 and state["accounts"][1]["spread_threshold"] == 4
+    assert page.input_value("#weekly-placement") == "90"
+    page.fill("#weekly-placement", "99")
+    before_save = len(calls)
+    page.click("#save")
+    assert len(calls) == before_save
+    assert page.get_attribute("#weekly-placement", "aria-invalid") == "true"
+    page.fill("#weekly-placement", "96.5")
+    page.click("#save")
+    done()
+    assert page.input_value("#weekly-placement") == "96.5"
     click("edit_spread", 1)
     page.fill("#threshold", "")
     capture("spread")

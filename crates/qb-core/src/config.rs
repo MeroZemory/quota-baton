@@ -602,6 +602,12 @@ impl Config {
     }
 
     pub(crate) fn parse_text(text: &str) -> anyhow::Result<Self> {
+        Self::parse_with_weekly_gate_limit(text).map(|(config, _)| config)
+    }
+
+    // Settings must validate against the configured near-reset percentage,
+    // before startup raises it to tolerate an out-of-order pair.
+    pub(crate) fn parse_with_weekly_gate_limit(text: &str) -> anyhow::Result<(Self, f64)> {
         // 파싱 오류에 설정 원문이 포함되지 않도록 외부 오류는 고정 문구로 제한한다.
         let mut value: toml::Value =
             toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid config.toml"))?;
@@ -612,7 +618,8 @@ impl Config {
             .clone()
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid config.toml types"))?;
-        if config.routing.gate_weekly_near_reset_pct < config.routing.gate_weekly_pct {
+        let weekly_gate_limit = config.routing.gate_weekly_near_reset_pct;
+        if weekly_gate_limit < config.routing.gate_weekly_pct {
             config.routing.gate_weekly_near_reset_pct = config.routing.gate_weekly_pct;
             config_warning("config_value_clamped", "routing.gate_weekly_near_reset_pct");
         }
@@ -656,7 +663,7 @@ impl Config {
                 warn_unknown(account, &known, "accounts.<id>.");
             }
         }
-        Ok(config)
+        Ok((config, weekly_gate_limit))
     }
 }
 

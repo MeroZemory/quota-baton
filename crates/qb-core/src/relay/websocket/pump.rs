@@ -753,7 +753,10 @@ async fn reconnect_available(
             return Ok(false);
         }
         let tried = std::collections::BTreeSet::from([context.account.clone()]);
-        return Ok(relay.select(Codex, None, model, &tried).await?.is_some());
+        return Ok(relay
+            .select(Codex, None, model, &tried, &mut Default::default())
+            .await?
+            .is_some());
     }
     let Some((failed_account, _)) = &context.credentials else {
         return Ok(false);
@@ -795,7 +798,11 @@ async fn reconnect_available(
         relay.exclude_reconnect(evidence);
         return Ok(true);
     }
-    if relay.select(Codex, key, model, &tried).await?.is_none() {
+    if relay
+        .select(Codex, key, model, &tried, &mut Default::default())
+        .await?
+        .is_none()
+    {
         return Ok(false);
     }
     relay.exclude_reconnect(evidence);

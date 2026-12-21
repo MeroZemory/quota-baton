@@ -115,22 +115,8 @@ impl LaunchError {
         }
     }
     pub fn message(&self) -> &'static str {
-        match self {
-            Self::Invalid => "실행 옵션이 올바르지 않습니다.",
-            Self::Unavailable | Self::ModelLimited { .. } => {
-                "모델 목록을 확인한 사용 가능 계정이 없습니다. 잠시 후 다시 실행해 주세요."
-            }
-            Self::ConsentRequired => {
-                "기존 세션의 계정에서 요청한 모델을 사용할 수 없습니다. 다른 계정으로 옮기려면 --account 또는 --move-for-model을 지정해 주세요."
-            }
-            Self::UnsupportedModel => {
-                "이 세션의 계정은 요청한 모델을 지원하지 않습니다. 모델을 바꾸거나 codex-qb를 --move-for-model로 다시 실행해 주세요."
-            }
-            Self::Capacity => {
-                "실행 연결을 더 만들 수 없습니다. 사용하지 않는 실행을 종료한 뒤 다시 시도해 주세요."
-            }
-            Self::Store => "계정 연결을 안전하게 저장하지 못했습니다. 코어 로그를 확인해 주세요.",
-        }
+        crate::launch_diagnostics::summary(self.code(), crate::launch_diagnostics::korean())
+            .expect("known launch code")
     }
 }
 
@@ -1632,6 +1618,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_refusal_reports_reserve_and_login_without_either_secret() {
+        let f = Fixture::new().await;
+        let second = second_issue_account(&f).await;
+        warm_issue_catalog(&f, &f.id, &["common"]).await;
+        let now = chrono::Utc::now();
+        f.relay
+            .store
+            .update_metadata(&f.id, |a| {
+                a.reserve_7d = 70;
+                a.label = "sensitive-label".into();
+            })
+            .unwrap();
+        f.relay
+            .store
+            .update_metadata(&second, |a| {
+                a.health = crate::accounts::Health::NeedsRelogin {
+                    reason: "sensitive-token".into(),
+                    since: now,
+                }
+            })
+            .unwrap();
+        f.relay.observability.observe_poll(&f.id, json!({
+            "observed_at":now,"source":"poll","windows":[
+                {"name":"secondary","used_pct":30,"observed_at":now,"reset_at":now+chrono::Duration::days(4)}
+            ]
+        }),true).unwrap();
+        let op = crate::issue_operation::IssueOperation::new(
+            tokio::time::Instant::now() + ISSUE_CATALOG_BUDGET,
+        );
+        let result = f
+            .relay
+            .issue_launch_for_operation(issue_request(Some("common")), 10200, op.clone())
+            .await;
+        assert!(matches!(result, Err(LaunchError::Unavailable)));
+        let report = op.report().clone().unwrap();
+        let wire = serde_json::to_vec(
+            &json!({"error":{"code":"launch_unavailable","diagnostics":report}}),
+        )
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&wire).contains("sensitive"));
+        let message = crate::launch_diagnostics::admin_message(&wire).unwrap();
+        for piece in [
+            f.id.as_str(),
+            second.as_str(),
+            "gate=reserve",
+            "gate=needs_relogin",
+            "70%",
+            "7d",
+        ] {
+            assert!(message.contains(piece), "{piece} missing in {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn weekly_preference_save_updates_the_next_selection_snapshot() {
+        let f = Fixture::new().await;
+        let state = f.relay.live_settings(None).unwrap();
+        let patch =
+            serde_json::from_value(json!({"revision":state.revision,"gate_weekly_pct":82.5}))
+                .unwrap();
+        let saved = f.relay.live_settings(Some(&patch)).unwrap();
+        assert_eq!(saved.runtime.unwrap().gate_weekly_pct, Some(82.5));
+        assert_eq!(
+            f.relay.bindings.spread_threshold_snapshot().weekly,
+            (82.5, 98.0)
+        );
+        let stale =
+            serde_json::from_value(json!({"revision":state.revision,"gate_weekly_pct":75.0}))
+                .unwrap();
+        assert!(f.relay.live_settings(Some(&stale)).is_err());
+        assert_eq!(f.relay.live_settings(None).unwrap().gate_weekly_pct, 82.5);
+        assert_eq!(f.relay.bindings.spread_threshold_snapshot().weekly.0, 82.5);
+    }
+
+    #[tokio::test]
+    async fn weekly_preference_never_strands_a_launch_or_reserved_resume() {
+        let f = Fixture::new().await;
+        let second = second_issue_account(&f).await;
+        for id in [&f.id, &second] {
+            warm_issue_catalog(&f, id, &["common"]).await;
+        }
+        let first = f
+            .relay
+            .issue_launch(
+                LaunchRequest {
+                    account_pref: Some(f.id.clone()),
+                    ..issue_request(Some("common"))
+                },
+                10200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.account, f.id);
+        let pin = f
+            .relay
+            .launch_tokens
+            .get_or_pin(issued_handle(&first))
+            .unwrap();
+        let now = chrono::Utc::now();
+        f.relay
+            .bindings
+            .resolve_launch(
+                Some(&pin.metadata().binding_anchor_key),
+                Some("codex:reserved-resume"),
+                now,
+            )
+            .unwrap();
+        drop(pin);
+        for (id, used, floor) in [(&f.id, 30, 70), (&second, 96, 0)] {
+            f.relay
+                .store
+                .update_metadata(id, |a| a.reserve_7d = floor)
+                .unwrap();
+            f.relay.observability.observe_poll(id, json!({
+                "observed_at":now, "source":"poll", "windows":[
+                    {"name":"primary","used_pct":12,"observed_at":now,"reset_at":now+chrono::Duration::hours(4)},
+                    {"name":"secondary","used_pct":used,"observed_at":now,"reset_at":now+chrono::Duration::days(4)}
+                ]
+            }),true).unwrap();
+        }
+        let fresh = f
+            .relay
+            .issue_launch(issue_request(Some("common")), 10200)
+            .await
+            .expect("last account at 96% must accept new launches");
+        assert_eq!(fresh.account, second);
+        let resumed = f
+            .relay
+            .issue_launch(
+                LaunchRequest {
+                    resume_id: Some("reserved-resume".into()),
+                    ..issue_request(None)
+                },
+                10200,
+            )
+            .await
+            .expect("a reserved owner must not strand an implicit resume");
+        assert_eq!(resumed.account, second);
+        assert_eq!(resumed.model.as_deref(), Some("common"));
+    }
+
+    #[tokio::test]
     async fn r13_g_resume_refreshes_cached_destination_menu_without_source_catalog_or_flags() {
         for move_for_model in [false, true] {
             let f = Fixture::new().await;
@@ -2536,8 +2664,10 @@ impl RelayState {
         box_authority: Option<(crate::boxes::BoxRegistry, crate::boxes::BoxAuthority)>,
     ) -> Result<LaunchReply, LaunchError> {
         operation.check().map_err(|_| LaunchError::Unavailable)?;
+        use crate::launch_diagnostics::{Cause, Report};
         validate_issue_request(&request, data_port)?;
         if self.is_draining() {
+            operation.failure(Cause::Draining);
             return Err(LaunchError::Unavailable);
         }
         let resume_key = request.resume_id.as_ref().map(|id| format!("codex:{id}"));
@@ -2585,8 +2715,16 @@ impl RelayState {
                 .filter(|a| a.provider == Provider::Codex)
                 .map(|a| (a.id.as_str(), a.label.as_str())),
         )?;
-        let mut candidates = self
-            .candidates(
+        let prior_model = prior.as_ref().and_then(|p| p.current_model.clone());
+        // Match placement: an implicit resume retains its proved current model.
+        let effective = if prior.is_some() && !request.model_is_explicit {
+            prior_model.or_else(|| request.model.clone())
+        } else {
+            request.model.clone().or(prior_model)
+        };
+        let bound = prior.as_ref().map(|p| p.account.as_str());
+        let (mut candidates, initial, _, _, _, excluded) = self
+            .candidates_with_evidence(
                 Provider::Codex,
                 resume_key.as_deref(),
                 None,
@@ -2594,6 +2732,16 @@ impl RelayState {
             )
             .await
             .map_err(|_| LaunchError::Store)?;
+        let initial_report = Report::observe(
+            &self.accounts,
+            &initial,
+            &excluded,
+            effective.as_deref(),
+            None,
+            bound,
+        );
+        *operation.report() = Some(initial_report);
+        drop(initial);
         // Fetch without any binding/policy/registry lock. Unknown != empty.
         // Stale evidence is allowed only for the already bound account.
         let mut ids: BTreeSet<String> = candidates
@@ -2605,6 +2753,9 @@ impl RelayState {
             candidates.iter().any(|candidate| {
                 candidate.account.id == info.account
                     && candidate.account.eligible(info.current_model.as_deref())
+                    && candidate
+                        .account
+                        .reserve_eligible_at(candidate.quota.as_ref(), chrono::Utc::now())
             })
         });
         if let Some(info) = prior.as_ref().filter(|_| !bound_usable) {
@@ -2656,7 +2807,7 @@ impl RelayState {
         .await?
         .into_iter()
         .collect();
-        let (refreshed, sources, observed, store_evidence, runtime_evidence, _) = self
+        let (refreshed, sources, observed, store_evidence, runtime_evidence, excluded) = self
             .candidates_with_evidence(
                 Provider::Codex,
                 resume_key.as_deref(),
@@ -2665,6 +2816,15 @@ impl RelayState {
             )
             .await
             .map_err(|_| LaunchError::Store)?;
+        let report = Report::observe(
+            &self.accounts,
+            &sources,
+            &excluded,
+            effective.as_deref(),
+            Some(&entitlements),
+            bound,
+        );
+        *operation.report() = Some(report);
         candidates = refreshed;
         // Even a model-less selection must have a known catalog. Keep the bound
         // account for authoritative resume handling, never silently force it away.
@@ -2684,13 +2844,7 @@ impl RelayState {
         let task_operation = operation.clone();
         let runtime = self.accounts.clone();
         let store = self.store.clone();
-        let prior_model = prior.as_ref().and_then(|p| p.current_model.clone());
-        // Match placement: an implicit resume retains its proved current model.
-        let admission_model = if prior.is_some() && !request.model_is_explicit {
-            prior_model.or_else(|| request.model.clone())
-        } else {
-            request.model.clone().or(prior_model)
-        };
+        let admission_model = effective;
         let limited = model_limited_launch(
             &self.accounts,
             &candidates,
@@ -2721,14 +2875,18 @@ impl RelayState {
                             candidate.account.expire_health(chrono::Utc::now());
                         }
                         candidates.retain(|candidate| {
-                            prior
+                            let keep = prior
                                 .as_ref()
                                 .is_some_and(|info| info.account == candidate.account.id)
                                 || eligible(
                                     &candidate.account.id,
                                     false,
                                     admission_model.as_deref(),
-                                )
+                                );
+                            if !keep && let Some(report) = operation.report().as_mut() {
+                                report.reject(&candidate.account.id, "admission");
+                            }
+                            keep
                         });
                         // Bound model/account changes while awaiting catalogs require a retry.
                         // Placement itself still re-resolves canonical identity under its gate.
@@ -2736,6 +2894,7 @@ impl RelayState {
                             .as_deref()
                             .and_then(|key| table.launch_info(key, chrono::Utc::now()).ok());
                         if current != prior {
+                            operation.failure(Cause::Changed);
                             return Err(LaunchError::Unavailable);
                         }
                         operation.check().map_err(|_| LaunchError::Unavailable)?;
@@ -2749,40 +2908,68 @@ impl RelayState {
                             Some(scope) => PendingIssue::new_scoped(registry, &anchor, scope)?,
                             None => PendingIssue::new(registry, &anchor)?,
                         };
-                        let placement = table
-                            .place_launch_for_issue_evidence(
-                                crate::bindings::LaunchRequest {
-                                    anchor_key: &anchor,
-                                    resume_key: resume_key.as_deref(),
-                                    model: request.model.as_deref(),
-                                    model_is_explicit: request.model_is_explicit,
-                                    account_pref: preference.as_deref(),
-                                    allow_move_for_model: request.move_for_model,
-                                },
-                                &candidates,
-                                &sources,
-                                crate::bindings::MoveObservations::same(observed),
-                                store_evidence,
-                                runtime_evidence,
-                                &entitlements,
-                                chrono::Utc::now(),
-                                Some(&operation),
-                                Some(eligible),
-                                |policies, consent| {
-                                    policies
-                                        .authorize_model_move_for_issue(consent, Some(&operation))
-                                },
-                            )
-                            .map_err(|error| {
-                                if matches!(error, crate::bindings::LaunchError::NoEligibleAccount)
-                                {
-                                    limited
-                                        .clone()
-                                        .unwrap_or_else(|| issue_binding_error(error))
-                                } else {
-                                    issue_binding_error(error)
+                        let check = |id: &str, existing: bool, model: Option<&str>| {
+                            let allowed = eligible(id, existing, model);
+                            if !allowed {
+                                operation.failure(Cause::Admission);
+                                if let Some(report) = operation.report().as_mut() {
+                                    report.reject(id, "admission");
                                 }
-                            })?;
+                            }
+                            allowed
+                        };
+                        let (placement, gates) =
+                            crate::bindings::selection_diagnostics::capture(|| {
+                                table.place_launch_for_issue_evidence(
+                                    crate::bindings::LaunchRequest {
+                                        anchor_key: &anchor,
+                                        resume_key: resume_key.as_deref(),
+                                        model: request.model.as_deref(),
+                                        model_is_explicit: request.model_is_explicit,
+                                        account_pref: preference.as_deref(),
+                                        allow_move_for_model: request.move_for_model,
+                                    },
+                                    &candidates,
+                                    &sources,
+                                    crate::bindings::MoveObservations::same(observed),
+                                    store_evidence,
+                                    runtime_evidence,
+                                    &entitlements,
+                                    chrono::Utc::now(),
+                                    Some(&operation),
+                                    Some(&check),
+                                    |policies, consent| {
+                                        policies.authorize_model_move_for_issue(
+                                            consent,
+                                            Some(&operation),
+                                        )
+                                    },
+                                )
+                            });
+                        let placement = placement.map_err(|error| {
+                            use crate::bindings::LaunchError as B;
+                            if let Some(report) = operation.report().as_mut() {
+                                for (id, gate) in gates {
+                                    report.reject(&id, gate);
+                                }
+                                match &error {
+                                    B::Busy => report.fail(Cause::Busy),
+                                    B::MoveGuard => report.fail(Cause::Guard),
+                                    B::PolicyBlocked => report.fail(Cause::Policy),
+                                    B::EntitlementsUnknown => report.fail(Cause::Catalog),
+                                    B::BindingChanged => report.fail(Cause::Changed),
+                                    B::UnknownLaunch => report.fail(Cause::Unknown),
+                                    _ => {}
+                                }
+                            }
+                            if matches!(error, crate::bindings::LaunchError::NoEligibleAccount) {
+                                limited
+                                    .clone()
+                                    .unwrap_or_else(|| issue_binding_error(error))
+                            } else {
+                                issue_binding_error(error)
+                            }
+                        })?;
                         if request.urgent {
                             table
                                 .set_routing_session_urgent(

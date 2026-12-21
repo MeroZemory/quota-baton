@@ -62,6 +62,9 @@ pub struct SettingsSnapshot {
     pub language: Language,
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
+    pub gate_weekly_pct: f64,
+    pub gate_weekly_near_reset_pct: f64,
+    pub gate_weekly_pct_max: f64,
     pub accounts: BTreeMap<String, AccountSettings>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub runtime: Option<RuntimeSettings>,
@@ -73,6 +76,8 @@ pub struct SettingsSnapshot {
 pub struct RuntimeSettings {
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_weekly_pct: Option<f64>,
     pub account_spread_thresholds: BTreeMap<String, usize>,
 }
 
@@ -84,6 +89,7 @@ pub struct SettingsPatch {
     pub language: Option<Language>,
     pub burst_new_sessions: Option<u32>,
     pub spread_threshold: Option<usize>,
+    pub gate_weekly_pct: Option<f64>,
     #[serde(default)]
     pub accounts: BTreeMap<String, AccountSettings>,
 }
@@ -134,9 +140,15 @@ pub(crate) fn read_snapshot(
     account_ids: &[String],
 ) -> Result<(Option<String>, SettingsSnapshot), SettingsError> {
     let original = checked_read(home)?;
-    let config = match original.as_deref() {
-        Some(text) => Config::parse_text(text).map_err(|_| SettingsError::Invalid)?,
-        None => Config::default(),
+    let (config, gate_weekly_pct_max) = match original.as_deref() {
+        Some(text) => {
+            Config::parse_with_weekly_gate_limit(text).map_err(|_| SettingsError::Invalid)?
+        }
+        None => {
+            let config = Config::default();
+            let limit = config.routing.gate_weekly_near_reset_pct;
+            (config, limit)
+        }
     };
     let settings = SettingsSnapshot {
         revision: revision(original.as_deref()),
@@ -151,6 +163,9 @@ pub(crate) fn read_snapshot(
         },
         burst_new_sessions: config.tray.burst_new_sessions,
         spread_threshold: config.routing.spread_threshold,
+        gate_weekly_pct: config.routing.gate_weekly_pct,
+        gate_weekly_near_reset_pct: config.routing.gate_weekly_near_reset_pct,
+        gate_weekly_pct_max,
         accounts: account_ids
             .iter()
             .map(|id| {
@@ -199,6 +214,12 @@ pub(crate) fn prepare_edit(
     {
         return Err(SettingsError::Invalid);
     }
+    if patch
+        .gate_weekly_pct
+        .is_some_and(|pct| !(0.0..=snapshot.gate_weekly_pct_max).contains(&pct))
+    {
+        return Err(SettingsError::Invalid);
+    }
     for (id, account) in &patch.accounts {
         if !snapshot.accounts.contains_key(id)
             || account
@@ -243,6 +264,13 @@ pub(crate) fn prepare_edit(
             Value::from(threshold as i64),
         );
         snapshot.spread_threshold = threshold;
+    }
+    if let Some(pct) = patch.gate_weekly_pct {
+        put(
+            table(doc.as_table_mut(), "routing")?,
+            "gate_weekly_pct",
+            Value::from(pct),
+        );
     }
     for (id, account) in &patch.accounts {
         let exists = doc
@@ -313,6 +341,10 @@ pub(crate) fn prepare_edit(
         || patch
             .spread_threshold
             .is_some_and(|threshold| threshold != candidate.routing.spread_threshold)
+        || patch.gate_weekly_pct.is_some_and(|pct| {
+            pct != candidate.routing.gate_weekly_pct
+                || candidate.routing.gate_weekly_near_reset_pct != snapshot.gate_weekly_pct_max
+        })
         || patch.accounts.iter().any(|(id, account)| {
             candidate
                 .accounts
@@ -323,6 +355,8 @@ pub(crate) fn prepare_edit(
     {
         return Err(SettingsError::Invalid);
     }
+    snapshot.gate_weekly_pct = candidate.routing.gate_weekly_pct;
+    snapshot.gate_weekly_near_reset_pct = candidate.routing.gate_weekly_near_reset_pct;
     snapshot.revision = revision(Some(&updated));
     Ok((updated, snapshot))
 }
@@ -332,12 +366,16 @@ mod tests {
     use super::*;
 
     fn snapshot(original: &str) -> SettingsSnapshot {
+        let (config, gate_weekly_pct_max) = Config::parse_with_weekly_gate_limit(original).unwrap();
         SettingsSnapshot {
             revision: revision(Some(original)),
             theme: Theme::Light,
             language: Language::Ko,
             burst_new_sessions: 30,
-            spread_threshold: 5,
+            spread_threshold: config.routing.spread_threshold,
+            gate_weekly_pct: config.routing.gate_weekly_pct,
+            gate_weekly_near_reset_pct: config.routing.gate_weekly_near_reset_pct,
+            gate_weekly_pct_max,
             accounts: BTreeMap::from([(
                 "synthetic".into(),
                 AccountSettings {
@@ -361,7 +399,7 @@ mod tests {
         let store = crate::accounts::AccountStore::acquire(home.path()).unwrap();
         let initial = store.live_settings(None, |_| {}).unwrap();
         let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
-            "revision": initial.revision, "burst_new_sessions":42
+            "revision": initial.revision, "burst_new_sessions":42, "gate_weekly_pct":96.5
         }))
         .unwrap();
         let mut applied = false;
@@ -372,6 +410,11 @@ mod tests {
                     42
                 );
                 assert_eq!(snapshot.burst_new_sessions, 42);
+                assert_eq!(snapshot.gate_weekly_pct, 96.5);
+                assert_eq!(
+                    Config::load(home.path()).unwrap().routing.gate_weekly_pct,
+                    96.5
+                );
                 applied = true;
             })
             .unwrap();
@@ -419,6 +462,34 @@ mod tests {
             assert_eq!(std::fs::read_to_string(outside).unwrap(), external);
         }
         drop(store);
+    }
+
+    #[test]
+    fn weekly_gate_edits_preserve_near_reset_and_other_settings() {
+        let original = "[routing]\ngate_weekly_pct = 96.0 # regular\ngate_weekly_near_reset_pct = 95.0 # keep\nspread_threshold = 7\n[accounts.synthetic]\nreserve_7d = 25\n";
+        let state = snapshot(original);
+        assert_eq!(state.gate_weekly_pct_max, 95.0);
+        assert_eq!(state.gate_weekly_near_reset_pct, 96.0);
+        let mut patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": state.revision, "gate_weekly_pct": 95.0
+        }))
+        .unwrap();
+        let (edited, result) =
+            prepare_edit(Some(original), state.clone(), &patch, &BTreeMap::new()).unwrap();
+        assert!(edited.contains("gate_weekly_pct = 95.0 # regular"));
+        assert!(edited.contains("gate_weekly_near_reset_pct = 95.0 # keep"));
+        assert!(edited.contains("spread_threshold = 7"));
+        assert!(edited.contains("reserve_7d = 25"));
+        assert_eq!(result.gate_weekly_pct, 95.0);
+        assert_eq!(result.gate_weekly_near_reset_pct, 95.0);
+        assert_eq!(result.spread_threshold, 7);
+        for invalid in [-0.5, 95.5, 101.0, f64::NAN, f64::INFINITY] {
+            patch.gate_weekly_pct = Some(invalid);
+            assert!(matches!(
+                prepare_edit(Some(original), state.clone(), &patch, &BTreeMap::new()),
+                Err(SettingsError::Invalid)
+            ));
+        }
     }
 
     #[test]

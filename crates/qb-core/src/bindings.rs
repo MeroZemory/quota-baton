@@ -570,6 +570,7 @@ impl Data {
 }
 #[derive(Clone)]
 pub(crate) struct SpreadThresholds {
+    pub(crate) weekly: (f64, f64),
     pub(crate) default: usize,
     overrides: BTreeMap<String, usize>,
 }
@@ -1511,6 +1512,7 @@ impl BindingTable {
             path,
             thresholds: Mutex::new(SpreadThresholds {
                 default: config.spread_threshold,
+                weekly: (config.gate_weekly_pct, config.gate_weekly_near_reset_pct),
                 overrides: BTreeMap::new(),
             }),
             config,
@@ -1804,10 +1806,22 @@ impl BindingTable {
         default: Option<usize>,
         overrides: impl IntoIterator<Item = (&'a str, Option<usize>)>,
     ) -> SpreadThresholds {
+        self.set_routing_thresholds(default, None, overrides)
+    }
+
+    pub(crate) fn set_routing_thresholds<'a>(
+        &self,
+        default: Option<usize>,
+        weekly: Option<(f64, f64)>,
+        overrides: impl IntoIterator<Item = (&'a str, Option<usize>)>,
+    ) -> SpreadThresholds {
         let _mutation = self.mutations.lock().unwrap_or_else(|e| e.into_inner());
         let mut thresholds = self.thresholds.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(default) = default {
             thresholds.default = default.max(1);
+        }
+        if let Some(pair) = weekly {
+            thresholds.weekly = pair;
         }
         for (id, threshold) in overrides {
             if let Some(threshold) = threshold {

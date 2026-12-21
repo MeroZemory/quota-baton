@@ -295,8 +295,14 @@ impl RelayState {
         }
         self.store.live_settings(patch, |snapshot| {
             let spread = if let Some(patch) = patch {
-                self.bindings.set_spread_thresholds(
+                self.bindings.set_routing_thresholds(
                     patch.spread_threshold,
+                    patch.gate_weekly_pct.map(|_| {
+                        (
+                            snapshot.gate_weekly_pct,
+                            snapshot.gate_weekly_near_reset_pct,
+                        )
+                    }),
                     patch
                         .accounts
                         .iter()
@@ -313,6 +319,7 @@ impl RelayState {
             snapshot.runtime = Some(RuntimeSettings {
                 burst_new_sessions: burst.threshold(),
                 spread_threshold: spread.default,
+                gate_weekly_pct: Some(spread.weekly.0),
                 account_spread_thresholds: snapshot
                     .accounts
                     .keys()
@@ -741,6 +748,28 @@ impl RelayState {
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
     }
+    async fn unavailable_policy_response(
+        &self,
+        provider: Provider,
+        model: Option<&str>,
+        rejections: &crate::bindings::selection_diagnostics::Rejections,
+        status: StatusCode,
+        error_type: &str,
+    ) -> Response {
+        if provider == Provider::Claude {
+            let refusal = self.accounts.claude_refusal(model, rejections, None).await;
+            let mut response = native_error(status, provider, error_type, &refusal.message);
+            refusal.attach(&mut response);
+            response
+        } else {
+            let message = self
+                .accounts
+                .unavailable_message(provider, model, rejections)
+                .await;
+            native_error(status, provider, error_type, &message)
+        }
+    }
+
     async fn unavailable(
         &self,
         completion: &mut Completion,
@@ -768,20 +797,21 @@ impl RelayState {
                         || chrono::Utc::now() + chrono::Duration::seconds(60),
                         |(_, until)| *until,
                     ),
+                    &completion.selection_rejections,
                 )
                 .await
             {
                 return response;
             }
-            let mut response = native_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                provider,
-                "account_move_guard",
-                &self
-                    .accounts
-                    .unavailable_message(provider, model, &completion.selection_rejections)
-                    .await,
-            );
+            let mut response = self
+                .unavailable_policy_response(
+                    provider,
+                    model,
+                    &completion.selection_rejections,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "account_move_guard",
+                )
+                .await;
             response
                 .headers_mut()
                 .insert("retry-after", HeaderValue::from_static("60"));
@@ -791,15 +821,15 @@ impl RelayState {
             if let Some(response) = completion.strict_quota_response.take() {
                 return response;
             }
-            return native_error(
-                StatusCode::CONFLICT,
-                provider,
-                "routing_policy_blocked",
-                &self
-                    .accounts
-                    .unavailable_message(provider, model, &completion.selection_rejections)
-                    .await,
-            );
+            return self
+                .unavailable_policy_response(
+                    provider,
+                    model,
+                    &completion.selection_rejections,
+                    StatusCode::CONFLICT,
+                    "routing_policy_blocked",
+                )
+                .await;
         }
         if !completion.usage_prepolled {
             completion.usage_prepolled = true;
@@ -1176,8 +1206,9 @@ impl RelayState {
                 let account = &candidate.account;
                 // Preserve the original short-circuit order and credential reads.
                 let retry_excluded = tried.contains(&account.id);
-                let runtime_excluded = !retry_excluded
-                    && (runtime.probing(&account.id) || runtime.blocked_in_memory(&account.id));
+                let probing = !retry_excluded && runtime.probing(&account.id);
+                let runtime_excluded =
+                    probing || (!retry_excluded && runtime.blocked_in_memory(&account.id));
                 if runtime_excluded {
                     runtime_evidence.extend(runtime.selection_unavailable(&account.id));
                 }
@@ -1190,6 +1221,10 @@ impl RelayState {
                 };
                 let gate = if retry_excluded {
                     Some("retry_exclusion")
+                } else if provider == Provider::Claude && probing {
+                    Some("runtime_probe")
+                } else if provider == Provider::Claude && runtime_excluded {
+                    Some("runtime_blocked")
                 } else if runtime_excluded {
                     Some("runtime_unavailable")
                 } else if credential == Some(false) {
@@ -1341,23 +1376,40 @@ impl RelayState {
         key: Option<&str>,
         model: Option<&str>,
         tried: &BTreeSet<String>,
+        selection_rejections: &mut crate::bindings::selection_diagnostics::Rejections,
     ) -> Result<Option<Account>, ()> {
+        if provider == Provider::Claude {
+            selection_rejections.clear();
+        }
         if key.is_none()
             && self.bindings.routing_plan(None).settings.mode == crate::routing::Mode::Strict
         {
             return Ok(None);
         }
-        let candidates = self.candidates(provider, key, model, tried).await?;
+        let (candidates, _, _, _, _, mut rejections) = self
+            .candidates_with_evidence(provider, key, model, tried)
+            .await?;
         let pinned = self.pins.get(provider, key);
-        match self.bindings.preview(
-            provider,
-            key,
-            None,
-            model,
-            &candidates,
-            pinned.as_deref(),
-            0,
-        ) {
+        let preview = || {
+            self.bindings.preview(
+                provider,
+                key,
+                None,
+                model,
+                &candidates,
+                pinned.as_deref(),
+                0,
+            )
+        };
+        let decision = if provider == Provider::Claude {
+            let (decision, rejected) = crate::bindings::selection_diagnostics::capture(preview);
+            rejections.extend(rejected);
+            *selection_rejections = rejections;
+            decision
+        } else {
+            preview()
+        };
+        match decision {
             crate::bindings::PreviewDecision::Selected { account } => Ok(candidates
                 .into_iter()
                 .find(|c| c.account.id == account)
@@ -1801,6 +1853,7 @@ impl RelayState {
                                 provider,
                                 completion.record.transport == "ws",
                                 model,
+                                &completion.selection_rejections,
                             )
                             .await;
                     }
@@ -2862,13 +2915,14 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
             .await;
         }
         Ok(None) => {
-            let response = state
+            let mut response = state
                 .unavailable(&mut completion, provider, false, request_model.as_deref())
                 .await;
             if state.is_draining() {
                 return handover_unsent(state, parts, upload.body, &mut completion).await;
             }
             completion.outcome(response.status().as_u16(), "no_account");
+            crate::account_runtime::ClaudeRefusal::log(&mut response);
             return response;
         }
         Err(()) => {
@@ -3002,13 +3056,22 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                 )
                 .await;
             if tried.len() >= 4 || !matches!(next, Ok(Some(_))) {
-                let response = state
+                if provider == Provider::Claude
+                    && tried.len() >= 4
+                    && let Ok(Some(account)) = &next
+                {
+                    completion
+                        .selection_rejections
+                        .insert(account.id.clone(), "retry_limit");
+                }
+                let mut response = state
                     .unavailable(&mut completion, provider, false, request_model.as_deref())
                     .await;
                 if completion.record.attempts == 0 && state.is_draining() {
                     return handover_unsent(state, parts, body_to_send, &mut completion).await;
                 }
                 completion.outcome(response.status().as_u16(), "accounts_exhausted");
+                crate::account_runtime::ClaudeRefusal::log(&mut response);
                 return response;
             }
             let next = next.unwrap().unwrap();
@@ -3083,13 +3146,24 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
             completion.policy_blocked = !state
                 .bindings
                 .permits_dispatch(session.key.as_deref(), &account.id);
-            let response = state
+            if provider == Provider::Claude {
+                let gate = if completion.policy_blocked {
+                    "routing_policy"
+                } else {
+                    "dispatch_admission"
+                };
+                completion
+                    .selection_rejections
+                    .insert(account.id.clone(), gate);
+            }
+            let mut response = state
                 .unavailable(&mut completion, provider, false, request_model.as_deref())
                 .await;
             if completion.record.attempts == 0 && state.is_draining() {
                 return handover_unsent(state, parts, body_to_send, &mut completion).await;
             }
             completion.outcome(response.status().as_u16(), "dispatch_revoked");
+            crate::account_runtime::ClaudeRefusal::log(&mut response);
             return response;
         }
         let upstream_headers =
@@ -3763,6 +3837,7 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                         session.key.as_deref(),
                         request_model.as_deref(),
                         &tried,
+                        &mut completion.selection_rejections,
                     )
                     .await
                     .is_ok_and(|next| next.is_none())
@@ -3774,10 +3849,11 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                         | outcome::Kind::Revoked
                 )
             {
-                let response = state
+                let mut response = state
                     .unavailable(&mut completion, provider, false, request_model.as_deref())
                     .await;
                 completion.outcome(response.status().as_u16(), "accounts_exhausted");
+                crate::account_runtime::ClaudeRefusal::log(&mut response);
                 return response;
             }
             break (status, response_headers, held);
@@ -3844,17 +3920,19 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                     .retry_body();
             }
             Ok(None) if completion.record.outcome == "move_guard_hold" => {
-                let response = state
+                let mut response = state
                     .unavailable(&mut completion, provider, false, request_model.as_deref())
                     .await;
                 completion.outcome(response.status().as_u16(), "move_guard_hold");
+                crate::account_runtime::ClaudeRefusal::log(&mut response);
                 return response;
             }
             Ok(None) if completion.policy_blocked => {
-                let response = state
+                let mut response = state
                     .unavailable(&mut completion, provider, false, request_model.as_deref())
                     .await;
                 completion.outcome(response.status().as_u16(), "routing_policy_blocked");
+                crate::account_runtime::ClaudeRefusal::log(&mut response);
                 return response;
             }
             Ok(None)
@@ -3888,10 +3966,11 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                 .await;
             }
             Ok(None) => {
-                let response = state
+                let mut response = state
                     .unavailable(&mut completion, provider, false, request_model.as_deref())
                     .await;
                 completion.outcome(response.status().as_u16(), "accounts_exhausted");
+                crate::account_runtime::ClaudeRefusal::log(&mut response);
                 return response;
             }
             Err(()) => {

@@ -657,6 +657,21 @@ function accountEditor(account) {
             account.allow_credits ? t("구독 한도에 도달하면 크레딧을 쓸 수 있습니다.","Allowed when the subscription reaches its limit.") :
                 t("현재 허용하지 않습니다.", "Currently off.")) : ""}`;
 }
+function weeklyPlacementFields() {
+    if (state.gate_weekly_pct == null || state.gate_weekly_pct_max == null) return "";
+    const max = escape(state.gate_weekly_pct_max);
+    const running = state.runtime?.gate_weekly_pct;
+    return `${heading(t("주간 한도와 새 대화 배정", "Weekly quota and new conversations"),
+        t("예상 주간 사용률이 기준 이상이면 새 대화를 다른 계정에 먼저 배정합니다. 배정할 수 있는 다른 계정이 없으면 이 계정에도 배정합니다.",
+          "When projected weekly usage reaches or exceeds this threshold, new conversations go to other accounts first. If no other account can take a conversation, this account can still take it."))}
+        <div class="form-grid">${field("weekly-placement", t("주간 한도에서 사용한 비율", "Weekly quota used"),
+            `<div class="units"><input id="weekly-placement" type="number" inputmode="decimal" step="any" min="0" max="${max}"
+                value="${escape(state.gate_weekly_pct)}" aria-describedby="weekly-placement-hint"><span>%</span></div>`,
+            t(`리셋 직전에 쓰는 기준(${max}%)까지 입력할 수 있습니다.`,
+              `The near-reset threshold (${max}%) is the highest value you can enter.`) +
+                (running != null && running !== state.gate_weekly_pct
+                    ? ` · ${t("현재 적용값", "Running value")} ${escape(running)}%` : ""))}</div>`;
+}
 function switchView() {
     const data = editing === null ? null : state.accounts[editing.index];
     if (data) {
@@ -676,8 +691,9 @@ function switchView() {
             integerInput("default-threshold",state.spread_threshold,1,Number.MAX_SAFE_INTEGER),
             state.runtime_mismatch && state.runtime?.spread_threshold != null ?
                 `${t("현재 적용값","Running value")} · ${escape(state.runtime.spread_threshold)}` : "")}</div>
-        ${footer(t("개별 기준을 둔 계정에는 영향을 주지 않습니다.", "Account overrides stay unchanged."),
-             t("전체 기준 저장","Save global threshold"))}</form>
+        ${weeklyPlacementFields()}
+        ${footer(t("다음 계정 배정부터 적용됩니다.", "Applies from the next placement."),
+             t("전체 기준 저장","Save global thresholds"))}</form>
         ${state.accounts.length ? heading(t("계정별 기준","Account thresholds")) : noAccounts()}
         ${state.accounts.map((a,i)=>row(`<h3>${accountName(a)}</h3>`,
             button("edit_spread",t("기준 변경","Edit threshold"),i),
@@ -784,9 +800,23 @@ content.addEventListener("submit", async event => {
             return send("reserve",{id:state.accounts[editing.index].id, reserve_5h, reserve_7d, revision},saved);
         }
         case "default-spread-form": {
+            const fields = {revision};
             const spread_threshold = integer("default-threshold");
             if (spread_threshold === null) return;
-            return send("default_spread",{spread_threshold, revision},saved);
+            if (spread_threshold !== state.spread_threshold || (state.runtime?.spread_threshold != null &&
+                spread_threshold !== state.runtime.spread_threshold)) fields.spread_threshold = spread_threshold;
+            const weekly = $("weekly-placement");
+            if (weekly) {
+                const pct = weekly.valueAsNumber;
+                const max = state.gate_weekly_pct_max;
+                if (!Number.isFinite(pct) || pct < 0 || pct > max) {
+                    showError(t(`0에서 ${max} 사이의 비율을 입력하세요.`, `Enter a percentage from 0 to ${max}.`), weekly);
+                    return;
+                }
+                if (pct !== state.gate_weekly_pct || (state.runtime?.gate_weekly_pct != null &&
+                    pct !== state.runtime.gate_weekly_pct)) fields.gate_weekly_pct = pct;
+            }
+            return send("default_spread", fields, saved);
         }
         case "spread-form": {
             const isDefault = !$("threshold").value.trim();

@@ -23,6 +23,301 @@ impl AccountRuntime {
             &BTreeMap::new(),
         )
     }
+
+    pub(crate) async fn claude_refusal(
+        &self,
+        model: Option<&str>,
+        rejections: &BTreeMap<String, &'static str>,
+        detail: Option<(&Account, &'static str, Option<&ReserveBlock>, DateTime<Utc>)>,
+    ) -> ClaudeRefusal {
+        let store = self.store.clone();
+        let mut accounts = crate::boxes::spawn_blocking(move || store.list())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let mut rejections = rejections.clone();
+        let mut until = BTreeMap::new();
+        let mut reserves = BTreeMap::new();
+        if let Some((account, gate, reserve, deadline)) = detail {
+            let accounts = accounts.get_or_insert_with(Vec::new);
+            if !accounts.iter().any(|row| row.id == account.id) {
+                accounts.push(account.clone());
+            }
+            rejections.insert(account.id.clone(), gate);
+            until.insert(account.id.clone(), deadline);
+            if let Some(reserve) = reserve {
+                reserves.insert(account.id.clone(), (deadline, reserve.clone()));
+            }
+        }
+        ClaudeRefusal::new(model, accounts.as_deref(), &rejections, &until, &reserves)
+    }
+}
+
+use crate::accounts::health::{ReserveBlock, ReserveCause};
+
+pub(crate) struct ClaudeRefusal {
+    pub(crate) message: String,
+    details: String,
+}
+
+#[derive(Clone)]
+struct ClaudeRefusalLog(String);
+
+impl ClaudeRefusal {
+    pub(super) fn new(
+        model: Option<&str>,
+        accounts: Option<&[Account]>,
+        rejections: &BTreeMap<String, &'static str>,
+        until: &BTreeMap<String, DateTime<Utc>>,
+        reserves: &BTreeMap<String, (DateTime<Utc>, ReserveBlock)>,
+    ) -> Self {
+        let korean = crate::launch_diagnostics::korean();
+        let rows = accounts.map(|accounts| {
+            accounts
+                .iter()
+                .filter(|a| a.provider == Provider::Claude)
+                .collect::<Vec<_>>()
+        });
+        let details = claude_details(korean, rows.as_deref(), rejections, until, reserves);
+        let model = model.filter(|model| crate::catalog::valid_model_id(model));
+        let head = match (korean, model) {
+            (true, Some(model)) => {
+                format!("quota-baton: {model} 요청에 사용할 수 있는 Claude 계정이 없습니다")
+            }
+            (true, None) => "quota-baton: 사용할 수 있는 Claude 계정이 없습니다".into(),
+            (false, Some(model)) => {
+                format!("quota-baton: no usable claude account for {model} now")
+            }
+            (false, None) => "quota-baton: no usable claude account".into(),
+        };
+        let message = format!("{head} — {details}");
+        Self { message, details }
+    }
+
+    pub(crate) fn attach(self, response: &mut Response) {
+        response
+            .extensions_mut()
+            .insert(ClaudeRefusalLog(self.details));
+    }
+
+    pub(crate) fn log(response: &mut Response) {
+        if let Some(ClaudeRefusalLog(details)) =
+            response.extensions_mut().remove::<ClaudeRefusalLog>()
+        {
+            tracing::warn!(provider = "claude", status = response.status().as_u16(), reasons = %details, "Quota Baton refused request");
+        }
+    }
+}
+
+fn claude_details(
+    korean: bool,
+    accounts: Option<&[&Account]>,
+    rejections: &BTreeMap<String, &'static str>,
+    until: &BTreeMap<String, DateTime<Utc>>,
+    reserves: &BTreeMap<String, (DateTime<Utc>, ReserveBlock)>,
+) -> String {
+    use std::fmt::Write;
+    let local = |en, ko| if korean { ko } else { en };
+    let Some(accounts) = accounts else {
+        return local(
+            "Could not read the account list. Check the Quota Baton log and retry. [gate=store_error]",
+            "계정 목록을 읽을 수 없습니다. Quota Baton 로그를 확인한 뒤 다시 시도하세요. [gate=store_error]",
+        ).into();
+    };
+    let mut details = String::new();
+    for a in accounts.iter().take(crate::catalog::MAX_ACCOUNTS) {
+        if !details.is_empty() {
+            details.push_str("; ");
+        }
+        let (gate, label, _) = gate_label(rejections.get(&a.id));
+        let id = safe_id(&a.id);
+        let (en, ko) = claude_gate(gate, label);
+        details.push_str(id);
+        if let Some(plan) = a.plan.as_deref().filter(|plan| {
+            matches!(
+                *plan,
+                "free"
+                    | "plus"
+                    | "pro"
+                    | "prolite"
+                    | "team"
+                    | "business"
+                    | "enterprise"
+                    | "edu"
+                    | "max"
+            )
+        }) {
+            let _ = write!(details, " ({plan})");
+        }
+        let _ = write!(details, " [gate={gate}] {}", local(en, ko));
+        if matches!(gate, "reserve" | "internal")
+            && let Some((deadline, block)) = reserves.get(&a.id)
+        {
+            let _ = write!(details, " {}", claude_reserve(korean, block, *deadline));
+        } else if let Some(deadline) = until.get(&a.id) {
+            let time = local_time(*deadline);
+            let _ = if korean {
+                write!(details, " 확인된 대기 종료 시각은 {time}입니다.")
+            } else {
+                write!(details, " An observed hold ends at {time}.")
+            };
+        }
+    }
+    if accounts.iter().all(|a| gate_label(rejections.get(&a.id)).2) {
+        if !details.is_empty() {
+            details.push_str("; ");
+        }
+        details.push_str(local(
+            "Run quota-baton accounts login claude --no-browser.",
+            "quota-baton accounts login claude --no-browser 명령을 실행하세요.",
+        ));
+    }
+    details
+}
+
+fn claude_gate(gate: &str, fallback: &'static str) -> (&'static str, &'static str) {
+    match gate {
+        "needs_relogin" => (
+            "Sign in to this account again from the Quota Baton tray.",
+            "이 계정에 다시 로그인해야 합니다. Quota Baton 트레이에서 다시 로그인하세요.",
+        ),
+        "credentials" | "selection_credentials" => (
+            "Check this account’s sign-in in the Quota Baton tray and sign in again if needed.",
+            "Quota Baton 트레이에서 이 계정의 로그인 상태를 확인하고 필요하면 다시 로그인하세요.",
+        ),
+        "paused" => (
+            "Paused. Resume this account in the Quota Baton tray.",
+            "일시 중지된 계정입니다. Quota Baton 트레이에서 사용을 재개하세요.",
+        ),
+        "disabled" => (
+            "Disabled. Enable this account in the Quota Baton tray.",
+            "비활성 계정입니다. Quota Baton 트레이에서 계정을 활성화하세요.",
+        ),
+        "drain" => (
+            "Draining. Turn off drain for this account to accept new sessions.",
+            "새 세션 배정이 중지된 계정입니다. 새 세션을 받으려면 이 계정의 드레인 설정을 해제하세요.",
+        ),
+        "reserve" => (
+            "Blocked by the account’s quota reserve.",
+            "계정의 사용량 예비분 설정에 걸렸습니다.",
+        ),
+        "placement_gate" => (
+            "Outside the quota thresholds for session placement. Check Routing settings or wait for quota to reset.",
+            "세션 배정에 적용되는 사용량 기준을 벗어났습니다. 라우팅 설정을 확인하거나 사용량 한도가 초기화될 때까지 기다리세요.",
+        ),
+        "catalog_entitlement" | "catalog_lookup" => (
+            "The account could not serve the requested model. Check the account’s available models.",
+            "이 계정에서 요청한 모델을 사용할 수 없습니다. 계정에서 사용할 수 있는 모델을 확인하세요.",
+        ),
+        "quota" | "quota_health" | "health_quota" => (
+            "Quota limit reached. Retry after the limit resets.",
+            "사용량 한도에 도달했습니다. 한도가 초기화된 뒤 다시 시도하세요.",
+        ),
+        "runtime_eligibility_or_cooling" | "runtime_unavailable" | "runtime_blocked" => (
+            "Temporarily unavailable. Check this account’s status in the Quota Baton tray before retrying.",
+            "계정을 지금 사용할 수 없습니다. Quota Baton 트레이에서 계정 상태를 확인한 뒤 다시 시도하세요.",
+        ),
+        "runtime_probe" => (
+            "Quota Baton is checking this account’s sign-in. Retry shortly.",
+            "Quota Baton이 이 계정의 로그인 상태를 확인 중입니다. 잠시 후 다시 시도하세요.",
+        ),
+        "rate" => (
+            "This account reached a request rate limit. Retry after the hold ends.",
+            "계정의 요청 빈도 제한에 도달했습니다. 대기 시간이 지난 뒤 다시 시도하세요.",
+        ),
+        "strict_anchor" | "pin_evidence" | "routing_policy" => (
+            "Session routing rules restrict this account. Check the session’s Routing settings.",
+            "세션 라우팅 규칙으로 이 계정을 사용할 수 없습니다. 세션의 라우팅 설정을 확인하세요.",
+        ),
+        "move_guard" | "return_guard" | "rebind_guard" => (
+            "A routing guard delayed the account change. Retry shortly.",
+            "라우팅 보호 규칙으로 계정 전환이 지연되었습니다. 잠시 후 다시 시도하세요.",
+        ),
+        "retry_exclusion" | "reconnect_exclusion" => (
+            "This account was excluded from the current retry. Start a new attempt.",
+            "이번 재시도에서 제외된 계정입니다. 요청을 다시 보내세요.",
+        ),
+        "retry_limit" => (
+            "The request reached its retry limit. Start a new attempt.",
+            "요청의 재시도 횟수가 한도에 도달했습니다. 요청을 다시 보내세요.",
+        ),
+        _ => (
+            fallback,
+            "이 계정을 선택하지 못했습니다. Quota Baton 트레이에서 계정 상태를 확인하세요.",
+        ),
+    }
+}
+
+fn local_time(time: DateTime<Utc>) -> String {
+    time.with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S %:z")
+        .to_string()
+}
+
+fn claude_reserve(korean: bool, block: &ReserveBlock, deadline: DateTime<Utc>) -> String {
+    let setting = if block.weekly {
+        "reserve_7d"
+    } else {
+        "reserve_5h"
+    };
+    let reserve = block.reserve;
+    let window = block.window();
+    let when = match (block.cause, block.reset_at) {
+        (ReserveCause::Crossed, Some(reset)) => {
+            let earlier = (deadline < reset).then(|| local_time(deadline));
+            let reset = local_time(reset);
+            match (korean, earlier) {
+                (true, Some(time)) => {
+                    format!(" {time}에 다시 시도할 수 있습니다. 한도 초기화 시각은 {reset}입니다.")
+                }
+                (true, None) => format!(" 한도 초기화 시각은 {reset}입니다."),
+                (false, Some(time)) => format!(" Retry at {time}. The window resets at {reset}."),
+                (false, None) => format!(" The window resets at {reset}."),
+            }
+        }
+        (ReserveCause::Full, _) => String::new(),
+        _ => {
+            let time = local_time(deadline);
+            if korean {
+                format!(" 사용량을 다시 확인할 수 있는 시각은 {time}입니다.")
+            } else {
+                format!(" Retry the usage check after {time}.")
+            }
+        }
+    };
+    let remaining = match (block.cause, block.remaining.filter(|v| v.is_finite())) {
+        (ReserveCause::Missing, _) => {
+            local_reserve_evidence(korean, ", usage reading unavailable", ", 사용량 확인 불가")
+        }
+        (ReserveCause::Stale, _) => local_reserve_evidence(
+            korean,
+            ", usage reading out of date",
+            ", 사용량 확인값이 오래됨",
+        ),
+        (ReserveCause::Expired, _) => local_reserve_evidence(
+            korean,
+            ", waiting for readings after reset",
+            ", 한도 초기화 후 사용량 확인 대기 중",
+        ),
+        (ReserveCause::Crossed, Some(remaining)) if korean => {
+            format!(", 남은 사용량 {remaining:.1}%")
+        }
+        (ReserveCause::Crossed, Some(remaining)) => format!(", {remaining:.1}% left"),
+        _ => String::new(),
+    };
+    if korean {
+        format!(
+            "{window} 예비분 {reserve}%{remaining}.{when} 즉시 사용하려면 트레이에서 이 계정의 {setting} 값을 낮추세요."
+        )
+    } else {
+        format!(
+            "{window} reserve {reserve}%{remaining}.{when} Lower {setting} for this account in the tray to use it sooner."
+        )
+    }
+}
+
+fn local_reserve_evidence(korean: bool, en: &str, ko: &str) -> String {
+    if korean { ko } else { en }.to_owned()
 }
 
 /// D41/B': name the reserve, its window and reset, and how to release it.
@@ -58,6 +353,19 @@ struct Row<'a> {
     id: &'a str,
     plan: Option<&'a str>,
     login_reason: Option<&'a str>,
+}
+
+fn safe_id(id: &str) -> &str {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        id
+    } else {
+        "<invalid-id>"
+    }
 }
 
 pub(super) fn format_accounts(
@@ -104,6 +412,7 @@ fn gate_label(gate: Option<&&'static str>) -> (&'static str, &'static str, bool)
             false,
         ),
         Some("retry_exclusion") => ("retry_exclusion", "excluded for this retry", false),
+        Some("retry_limit") => ("retry_limit", "request retry limit reached", false),
         Some("runtime_unavailable") => ("runtime_unavailable", "runtime unavailable", false),
         Some("assignability") => ("assignability", "not assignable", false),
         Some("catalog_lookup") => ("catalog_lookup", "catalog lookup refused", false),
@@ -243,18 +552,7 @@ fn format_rows(
     const MAX_ROWS: usize = 16;
     for (index, row) in rows.iter().take(MAX_ROWS).enumerate() {
         message.push_str(if index == 0 { " — " } else { "; " });
-        let id = if !row.id.is_empty()
-            && row.id.len() <= 64
-            && row
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            row.id
-        } else {
-            "<invalid-id>"
-        };
-        message.push_str(id);
+        message.push_str(safe_id(row.id));
         if let Some(plan) = row.plan {
             let plan = match plan {
                 "free" | "plus" | "pro" | "prolite" | "team" | "business" | "enterprise"
@@ -289,6 +587,65 @@ fn format_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_refusal_reports_distinct_gates_and_keeps_private_fields_out() {
+        let mut reserve = crate::accounts::health::tests::fixture();
+        reserve.provider = Provider::Claude;
+        reserve.id = "cl-reserve".into();
+        reserve.email = "private@example.test".into();
+        reserve.plan = Some("private-plan".into());
+        let mut login = reserve.clone();
+        login.id = "cl-login".into();
+        let mut placement = reserve.clone();
+        placement.id = "cl-placement".into();
+        let mut unknown = reserve.clone();
+        unknown.id = "unsafe\naccount".into();
+        let accounts = [reserve, login, placement, unknown];
+        let gates = BTreeMap::from([
+            ("cl-reserve".into(), "reserve"),
+            ("cl-login".into(), "needs_relogin"),
+            ("cl-placement".into(), "placement_gate"),
+            ("unsafe\naccount".into(), "private-gate"),
+        ]);
+        let reset = Utc::now() + Duration::hours(2);
+        let block = ReserveBlock {
+            weekly: true,
+            cause: ReserveCause::Crossed,
+            remaining: Some(70.0),
+            reserve: 70,
+            reset_at: Some(reset),
+            observed: true,
+        };
+        let reserves = BTreeMap::from([("cl-reserve".into(), (reset, block))]);
+        let rows = accounts.iter().collect::<Vec<_>>();
+        for korean in [false, true] {
+            let details = claude_details(korean, Some(&rows), &gates, &BTreeMap::new(), &reserves);
+            assert!(details.contains("cl-reserve [gate=reserve]"));
+            assert!(details.contains("cl-login [gate=needs_relogin]"));
+            assert!(details.contains("cl-placement [gate=placement_gate]"));
+            assert!(details.contains("<invalid-id> [gate=internal]"));
+            assert!(details.contains(&local_time(reset)));
+            assert!(details.contains("reserve_7d"));
+            assert!(details.contains(if korean {
+                "남은 사용량 70.0%"
+            } else {
+                "70.0% left"
+            }));
+            assert!(!details.contains("accounts login"));
+            assert!(!details.contains("private"));
+            assert!(!details.contains('\n'));
+        }
+        let refusal = ClaudeRefusal::new(
+            Some("synthetic-model"),
+            Some(&accounts),
+            &gates,
+            &BTreeMap::new(),
+            &reserves,
+        );
+        assert!(refusal.message.contains("synthetic-model"));
+        assert!(!refusal.details.contains("synthetic-model"));
+    }
 
     #[test]
     fn r32_login_hint_requires_all_actual_gates_or_known_empty_list() {

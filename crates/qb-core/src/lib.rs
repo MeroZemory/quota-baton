@@ -14,6 +14,7 @@ pub mod debug_pin;
 pub mod guard;
 pub(crate) mod issue_operation;
 mod json_unique;
+pub mod launch_diagnostics;
 pub(crate) mod launch_path;
 pub mod launch_tokens;
 pub mod oauth;

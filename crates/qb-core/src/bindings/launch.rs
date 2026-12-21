@@ -929,6 +929,9 @@ impl BindingTable {
             let usable = current.is_some_and(|c| {
                 effective_account(c, &d, &self.config, old_model.as_deref(), now)
                     .eligible_at(old_model.as_deref(), now)
+                    // A protected owner still supplies resume metadata, but cannot
+                    // short-circuit destination selection before final admission.
+                    && c.account.reserve_eligible_at(c.quota.as_ref(), now)
                     && (!c.account.drain || Self::accepted_in(&d, Some(&key), &c.account.id))
             });
             let mut model_move = false;
