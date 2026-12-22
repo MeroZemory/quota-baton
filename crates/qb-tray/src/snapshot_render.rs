@@ -91,6 +91,8 @@ fn flyout_presentation(
 ) -> anyhow::Result<flyout::Presentation> {
     let mut presentation = flyout::Presentation {
         core_ok: data.connection.core_ok,
+        // 설정을 읽지 않는 렌더는 제품 기본값(한 줄)을 따른다.
+        limits_inline: true,
         ..Default::default()
     };
     if view == View::Menu {

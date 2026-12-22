@@ -58,7 +58,7 @@ codex-qb
 
 Send a prompt, then double-click the tray icon. In **Overview**, select **Group by account**. If your session appears under the account you just added, the connection works. Repeat the login step to add a second account for switching.
 
-**Want the tray in English?** Open **설정 → 모든 설정… → 화면**, select **English** under **표시 언어** and click **저장**. You can also change notifications, the theme and placement for new sessions in **All settings** without restarting. The installer’s `-Lang en` flag only changes its own prompts.
+**Want the tray in English?** Open **설정 → 모든 설정…**, click the value on the **언어** row and choose **English**. Every setting is one row with an icon and its current value in that list, so you can also change the theme, the tray limit layout, notifications and placement for new sessions in **All settings** without restarting. By default the tray stacks the five-hour and weekly limits and shows each one on one line: label, remaining, gauge and reset time. Choose **Above gauge** under **Time and remaining** to put the text above each gauge, or set `limit_text = "above"` under `[tray]` in `config.toml`. The installer’s `-Lang en` flag only changes its own prompts.
 
 ### Claude sign-in
 
@@ -207,7 +207,7 @@ Restart the tray to load the file. The marker disappears at the deadline or when
 
 ### Prefer accounts with more weekly quota
 
-In the tray, open **Settings → Conversation routing → Weekly quota used**. The default is 90%. Once projected usage reaches that threshold, Quota Baton prefers other accounts for new conversations. Changes take effect on the next placement. A separate threshold applies near reset.
+In the tray, open **Settings → All settings… → Conversation spreading** and change **Weekly quota used**. The default is 90%. Once projected usage reaches that threshold, Quota Baton prefers other accounts for new conversations. Changes take effect on the next placement. A separate threshold applies near reset.
 
 If the only eligible account has 4% left and no reserve, you can still start or resume a conversation on it. To stop assigning requests at a specific remaining percentage, set an account reserve. Requests already in flight can still use quota.
 
@@ -215,13 +215,13 @@ If a launch or resume fails, check the terminal for each account’s status, ava
 
 ### Leave quota for other work
 
-In the tray, open **Settings → All settings… → Subscriptions** and choose **Manage** next to the account. Save a five-hour or weekly reserve. The next routing decision uses the new values. A reserve of 0% turns that limit off.
+In the tray, open **Settings → All settings… → Reserve for other work** and choose **Manage** next to the account. Save a five-hour or weekly reserve. The next routing decision uses the new values. A reserve of 0% turns that limit off.
 
 For file-based configuration, under `[accounts."<account-id>"]` in `config.toml`, set `reserve_5h = 20` to keep 20% of the five-hour allowance or `reserve_7d = 10` to keep 10% of the weekly allowance. Both default to zero.
 
 If you set a reserve, the proxy checks that limit before routing requests. The proxy stops using the account at the reserve or if it can’t verify the current balance. It treats an idle window as full when the last known reset has passed or a fresh snapshot shows no active window. In-flight requests, delayed usage reports and usage outside quota-baton can still reduce the balance below the reserve.
 
-If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (quota-baton Settings > Subscriptions in the tray).
+If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (it says Settings > Subscriptions; the tray now lists that page as **Reserve for other work**).
 
 ## Optional Claude API fallback on Windows
 

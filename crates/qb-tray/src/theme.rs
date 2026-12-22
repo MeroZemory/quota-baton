@@ -62,12 +62,13 @@ mod tests {
     }
 }
 
-/// Worker-only file read; UI callbacks consume only the cached result.
-pub fn configured() -> qb_core::config::TrayTheme {
+/// Worker-only file read of the whole `[tray]` table (theme and limit
+/// layout together); UI callbacks consume only the cached result.
+pub fn configured_tray() -> qb_core::config::TrayConfig {
     qb_core::home()
         .ok()
         .and_then(|home| qb_core::config::Config::load(&home).ok())
-        .map(|config| config.tray.theme)
+        .map(|config| config.tray)
         .unwrap_or_default()
 }
 pub fn resolve(mode: qb_core::config::TrayTheme) -> bool {
@@ -77,7 +78,7 @@ pub fn resolve(mode: qb_core::config::TrayTheme) -> bool {
         qb_core::config::TrayTheme::System => system_dark(),
     }
 }
-pub const COMMENTED_DEFAULTS: &str = "# quota-baton configuration; uncomment values to override defaults.\n# [tray]\n# theme = \"light\" # light | dark | system\n# burst_new_sessions = 30\n";
+pub const COMMENTED_DEFAULTS: &str = "# quota-baton configuration; uncomment values to override defaults.\n# [tray]\n# theme = \"light\" # light | dark | system\n# burst_new_sessions = 30\n# limit_layout = \"stacked\" # stacked | side\n# limit_text = \"inline\" # inline | above\n";
 
 #[cfg(test)]
 mod configured_theme_tests {

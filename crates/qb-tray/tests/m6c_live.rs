@@ -192,6 +192,7 @@ fn live_scene(hwnd: HWND, state: &str) -> anyhow::Result<geometry::Scene> {
     }
     let extent = (client.bottom - client.top) as f32 / scale;
     let mut p = geometry::Presentation {
+        limits_inline: true,
         offset: trace["scene"]["offset"]
             .as_f64()
             .ok_or_else(|| anyhow::anyhow!("paint offset missing"))? as f32,

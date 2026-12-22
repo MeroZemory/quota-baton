@@ -2165,7 +2165,8 @@ mod tests {
             .unwrap();
         assert_eq!(group.disabled_rows.len(), 3);
         assert!(!group.auto_expand_recommended);
-        assert_eq!(collapsed, 859.0);
+        // One-line limits save 12 DIPs on each two-window row and 8 on the single-window row.
+        assert_eq!(collapsed, 859.0 - 3. * 12. - 8.);
         assert_eq!(
             native_render::content_height(&rows, true) - collapsed,
             3. * 44.

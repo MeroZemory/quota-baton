@@ -9,10 +9,7 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "Reset credits expiring: {0} · {1}\n{2}h {3}m left\n{4} target used {5}% · current {6}%",
     ),
     ("일부 모델 한도", "Model limit"),
-    (
-        "예약분 도달 · 새 요청 안 받음",
-        "Reserve reached · no new requests",
-    ),
+    ("예약분 도달", "Reserve reached"),
     ("모델 주간", "Model weekly"),
     ("{0} 주간", "{0} weekly"),
     (

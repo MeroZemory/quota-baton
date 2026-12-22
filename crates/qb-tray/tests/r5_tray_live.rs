@@ -1081,6 +1081,7 @@ impl Live {
         candidate.open = self.session.open;
         candidate.update(&view);
         let mut p = g::Presentation {
+            limits_inline: true,
             expanded: self.session.expansion.clone(),
             overlay: self.overlay.clone(),
             offset: trace["scene"]["offset"].as_f64().context("trace offset")? as f32,
@@ -2309,6 +2310,32 @@ fn r5_live_same_size_repaints_reuse_native_render_target() -> Result<()> {
             "visible paint recreated its text engine"
         );
     }
+    Ok(())
+}
+
+/// The settings page sends these codes to the tray window. Each one must open
+/// what its row names.
+#[test]
+#[ignore = "manual settings page requests against a synthetic spawned core"]
+fn r5_live_settings_page_requests_open_what_the_rows_name() -> Result<()> {
+    const PAGE_REQUEST: u32 = 0x8000 + 0x4c5;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _dpi = Dpi::enter()?;
+    let mut live = Live::start("empty")?;
+    for (code, state) in [(1, "add-menu"), (2, "takeover-providers")] {
+        let epoch = live.trace()?["scene"]["epoch"].as_u64().unwrap_or(0);
+        send(live.hwnd()?, PAGE_REQUEST, WPARAM(code), LPARAM(0))?;
+        live.wait_paint(epoch, state)?;
+    }
+    send(live.hwnd()?, PAGE_REQUEST, WPARAM(3), LPARAM(0))?;
+    live.until(INPUT, "settings file request", |s| {
+        Ok(fs::read_to_string(s.home.join("file-launch.json"))
+            .is_ok_and(|v| v.contains("open_config") && v.contains("config.toml")))
+    })?;
+    send(live.hwnd()?, PAGE_REQUEST, WPARAM(4), LPARAM(0))?;
+    live.until(INPUT, "log folder request", |s| {
+        Ok(fs::read_to_string(s.home.join("launch.log")).is_ok_and(|v| v.ends_with("logs")))
+    })?;
     Ok(())
 }
 

@@ -290,6 +290,23 @@ impl Renderer {
                 }
                 continue;
             }
+            // One-line limits place the gauge after the widest label and
+            // remaining text, so geometry needs their real widths.
+            if p.limits_inline
+                && let Some(usage) = &row.usage
+            {
+                for line in &usage.lines {
+                    let rest = g::remaining_text(&line.window);
+                    for (text, bold) in [
+                        (line.window.label.as_str(), false),
+                        (rest.as_str(), true),
+                        (line.window.reset_text.as_deref().unwrap_or(""), false),
+                    ] {
+                        p.text_widths
+                            .insert(g::text_key(text, 12, bold), self.width(text, 12, bold)?);
+                    }
+                }
+            }
             for line in &row.subscription_lines {
                 let mut s = style(12., false, 16.);
                 s.wrap = Wrap::KeepAll;
@@ -1121,10 +1138,7 @@ impl Renderer {
                         p.secondary,
                         alpha,
                     )?;
-                    let rest = line.window.remaining.map_or_else(
-                        || crate::i18n::static_text("확인 전").into(),
-                        |n| crate::i18n::format("{0}% 남음", &[n.to_string()]),
-                    );
+                    let rest = g::remaining_text(&line.window);
                     self.text(
                         target,
                         r(
@@ -1968,6 +1982,108 @@ mod n10_outside_note_render_tests {
         }
     }
 
+    /// Two accounts often differ only at the start of their names, so no chip
+    /// or folded reason may cut that part, in either language.
+    #[test]
+    fn long_chips_keep_similar_account_names_apart() -> Result<()> {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        }
+        let _apartment = Apartment;
+        let renderer = Renderer::new(false)?;
+        let cooling = |scope: &str, reason: &str| serde_json::json!({"kind":"cooling","scope":scope,"reason":reason});
+        let ready = serde_json::json!({"kind":"ready"});
+        let relogin = serde_json::json!({"kind":"needs_relogin"});
+        let cases = [
+            ("free plan", "active", ready.clone(), false),
+            ("reserve", "active", ready.clone(), true),
+            ("in use", "active", ready.clone(), false),
+            (
+                "account limit",
+                "active",
+                cooling("account", "quota"),
+                false,
+            ),
+            (
+                "model limit",
+                "active",
+                cooling("model:claude-opus-5-6", "quota"),
+                true,
+            ),
+            ("auth", "active", cooling("account", "auth"), false),
+            ("link", "active", cooling("account", "link_stale"), false),
+            ("payment", "active", cooling("account", "payment"), false),
+            (
+                "permission",
+                "active",
+                cooling("account", "permission"),
+                false,
+            ),
+            ("store", "active", cooling("account", "store_error"), false),
+            ("relogin", "active", relogin.clone(), false),
+            ("paused", "paused", ready.clone(), false),
+            ("paused relogin", "paused", relogin.clone(), false),
+            ("off relogin", "disabled", relogin, false),
+        ];
+        let mut cut = vec![];
+        for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
+            crate::i18n::with_language(language, || -> Result<()> {
+                for (case, user_state, health, blocked) in &cases {
+                    let accounts: Vec<_> = [("cl-000001", "Team 1 · Research"), ("cl-000002", "Team 2 · Research")]
+                        .iter()
+                        .map(|(id, label)| {
+                            serde_json::json!({
+                                "id":id, "provider":"claude", "label":label, "plan":if *case == "free plan" { "free" } else { "max_20x" },
+                                "user_state":user_state, "health":health, "active_sessions":1,
+                                "source":{"kind":"oauth"}, "reserve_5h":45, "reserve_blocked":blocked
+                            })
+                        })
+                        .collect();
+                    let wire = serde_json::json!({"accounts":accounts});
+                    let view = v2::project(&wire.to_string(), SystemTime::UNIX_EPOCH).unwrap();
+                    let mut p = g::Presentation::default();
+                    p.expanded.insert("claude".into(), true);
+                    p.expanded.insert(v2::EXCLUDED_GROUP_KEY.into(), true);
+                    renderer.measure(&view, &mut p)?;
+                    let scene = g::Scene::build(&view, p, 1200.);
+                    let boxes = scene.row("cl-000001").expect(case);
+                    let row = view
+                        .sections
+                        .iter()
+                        .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
+                        .find(|r| r.raw.id == "cl-000001")
+                        .expect(case);
+                    let (size, bold) = if row.excluded_reason.is_some() {
+                        (13, false)
+                    } else {
+                        (13, true)
+                    };
+                    let full = renderer.width(&row.name, size, bold)?;
+                    let start = renderer.width("Team 1 · R…", size, bold)?;
+                    let width = boxes.name.right - boxes.name.left;
+                    println!(
+                        "{language:?} {case}: {:?} name {width:.0}/{full:.0} (start {start:.0}) plan {}",
+                        row.chip.as_ref().map(|c| c.text.as_str()),
+                        boxes.plan.is_some()
+                    );
+                    assert_eq!(row.name, "Team 1 · Research", "{case}");
+                    if width < start {
+                        cut.push(format!("{language:?} {case}: {width} of {full}"));
+                    }
+                    if matches!(*case, "reserve" | "in use") {
+                        assert!(width >= full - 2., "{case}: full name must fit");
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        assert!(
+            cut.is_empty(),
+            "names cut too short to tell apart: {cut:#?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn n10_outside_note_paints_ko_en_without_consuming_identity_or_controls() -> Result<()> {
         unsafe {
@@ -2022,7 +2138,7 @@ mod n10_outside_note_render_tests {
                     );
                     assert!(boxes.more.left >= boxes.name.right);
                     if let Some(chip) = boxes.chip {
-                        assert!(boxes.plan.unwrap().right <= chip.left);
+                        assert!(boxes.plan.unwrap_or(boxes.name).right <= chip.left);
                     }
                     assert!(row.raw.outside_used);
                     assert_eq!(row.raw.credits_in_use, Some(true));

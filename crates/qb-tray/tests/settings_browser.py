@@ -38,29 +38,42 @@ def check():
         sent = []
         page.on("request", lambda req: sent.append((req.post_data or "").find(secret) == -1))
         page.goto(url)
-        page.wait_for_selector('[data-page="display"]')
+        page.wait_for_selector(".slist")
         assert not page.evaluate("location.hash")
         assert page.request.post(origin + "/api", data={"action":"read"}).status in (401,403)
 
-        def save():
+        def save(selector="#save"):
             with page.expect_response(origin + "/api") as response:
-                page.click("#save")
+                page.click(selector)
             data = response.value.json()
             assert data["ok"] and data["state"] and not data.get("warning")
             page.wait_for_selector('#content[aria-busy="false"]')
 
-        page.click('[data-page="display"]')
-        page.select_option("#language", "en")
-        page.select_option("#theme", "dark")
-        save()
+        def go(name):
+            if page.is_visible("#back"):
+                page.click("#back")
+            page.click(f'[data-row="{name}"] .go')
+
+        def choose(row, value):
+            if not page.is_visible(f"#choice-{row}-{value}"):
+                page.click(f'[data-row="{row}"] .go')
+            save(f"#choice-{row}-{value}")
+
+        choose("lang", "en")
+        choose("theme", "dark")
+        assert state()["limit_layout"] == "stacked" and state()["limit_text"] == "inline"
+        choose("density", "above")
+        assert state()["limit_text"] == "above"
+        choose("density", "inline")
+        assert state()["limit_text"] == "inline"
         assert page.get_attribute("html", "lang") == "en"
         assert page.get_attribute("html", "data-theme") == "dark"
         assert state()["revision"] != initial["revision"]
-        page.click('[data-page="notifications"]')
+        go("burst")
         page.fill("#burst", "42")
-        save()
+        save("#save-burst")
         assert state()["runtime"]["burst_new_sessions"] == 42
-        page.click('[data-page="switch"]')
+        go("spread")
         page.fill("#default-threshold", "7")
         page.fill("#weekly-placement", "96.5")
         save()
@@ -68,7 +81,7 @@ def check():
         assert routing["runtime"]["spread_threshold"] == 7
         assert routing["gate_weekly_pct"] == routing["runtime"]["gate_weekly_pct"] == 96.5
         assert routing["gate_weekly_near_reset_pct"] == initial["gate_weekly_near_reset_pct"]
-        page.click('[data-page="keys"]')
+        go("cost")
         page.click('[data-action="new_key"]')
         assert not page.input_value("#daily") and not page.is_checked("#activate")
         page.fill("#label", "demo")

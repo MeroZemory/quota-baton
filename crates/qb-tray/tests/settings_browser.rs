@@ -81,7 +81,7 @@ fn serve_fixture() {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(settings_server::serve(
             client,
-            || {},
+            |_| {},
             || {},
             move |url| {
                 let _ = tx.send(url);

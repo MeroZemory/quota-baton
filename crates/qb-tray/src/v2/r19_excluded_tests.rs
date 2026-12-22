@@ -369,8 +369,19 @@ fn compact_geometry_uses_measured_widths_clips_hits_and_retains_full_accessible_
             let reason = b.compact_reason.as_ref().unwrap();
             assert_eq!(g::h(b.rect), 44.);
             assert_eq!(reason.rect.right - reason.rect.left, 160.);
-            assert!(b.name.right + 6. <= b.plan.unwrap().left);
-            assert!(b.plan.unwrap().right + 8. <= reason.rect.left);
+            // A long name beside a long reason leaves no room for the plan;
+            // the menu still names it.
+            assert!(b.plan.is_none());
+            assert!(row.menu.identity_line.contains("Free"));
+            assert!(b.name.right + 8. <= reason.rect.left);
+            let mut short = p.clone();
+            short
+                .text_widths
+                .insert(g::text_key(&row.name, 13, false), 90.);
+            let short = g::Scene::build(&view, short, 700.);
+            let kept = short.row(&row.raw.id).unwrap();
+            assert!(kept.name.right + 6. <= kept.plan.unwrap().left);
+            assert!(kept.plan.unwrap().right + 8. <= reason.rect.left);
             assert!(reason.rect.right < b.more.left);
             assert_eq!(reason.tooltip.as_deref(), row.excluded_reason);
             assert!(

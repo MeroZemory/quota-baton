@@ -15,7 +15,7 @@ All sizes are DIPs at 100 % scale; multiply by the monitor scale. Coordinates ar
 - **Config key.** Add `[tray] theme = "light" | "dark" | "system"` to `config.toml`. The default is `"light"`. The tray reads it at startup and again when the file changes (the same watcher as the other config, or the next flyout open).
   - `system` follows `AppsUseLightTheme`.
   - An unknown value means `light`, with one warn log line.
-- **No toggle in the UI** in v2 (see open question Q3).
+- Apply theme changes from the **Theme** row in **All settings** to open windows immediately.
 
 ## 2. Fonts and text
 
@@ -160,7 +160,7 @@ Derive one display state per active or paused account. The first matching row wi
 | 11 | `drain=true` | 새 대화 안 받음 (off) | ready | none |
 | 12 | otherwise (ready, idle) | **no chip** | ready | none, or pacing |
 
-- **Reserve reached (D41).** When `reserve_blocked=true` and the row would be 10, 11 or 12 (in use, draining or idle), the chip is 예약분 도달 · 새 요청 안 받음 / Reserve reached · no new requests (warn); the group is unchanged. Rows 1–9 keep their own chip: an error, credit, pause, limit or auth chip says more than the reserve. On a usage bar whose account window has an enabled reserve (`reserve_5h` for windows up to five hours, `reserve_7d` otherwise; model windows have none), draw a reserve tick at the reserve's remaining percentage: the pace marker's shape (a 2 DIP tick with a dark 1 DIP outline, 3 DIP above and below the bar) filled with warn-text instead of white, so it shows on the track and on every fill. The pace marker is drawn after it. Colour the bar at least Low once remaining is at or below the reserve.
+- **Reserve reached (D41).** When `reserve_blocked=true` and the row would be 10, 11 or 12 (in use, draining or idle), the chip is 예약분 도달 / Reserve reached (warn) and a note line under the name reads 새 요청 안 받음 · 예약분 / No new requests · Reserve followed by the reserved percentages; the group is unchanged. The chip stays short so the account name fits beside it. Rows 1–9 keep their own chip: an error, credit, pause, limit or auth chip says more than the reserve. On a usage bar whose account window has an enabled reserve (`reserve_5h` for windows up to five hours, `reserve_7d` otherwise; model windows have none), draw a reserve tick at the reserve's remaining percentage: the pace marker's shape (a 2 DIP tick with a dark 1 DIP outline, 3 DIP above and below the bar) filled with warn-text instead of white, so it shows on the track and on every fill. The pace marker is drawn after it. Colour the bar at least Low once remaining is at or below the reserve.
 - **Snapshots.** `quota-baton debug snapshot` keeps `reserve_5h`, `reserve_7d` and `reserve_blocked` for each account, so `--render-snapshot` shows the chip and the ticks.
 - **Model-scoped coolings.** They never produce a chip. They appear only in the menu info block.
 - **Sort order.** Sort by group: in-use, then needs-action, then ready, then waiting, then paused.
@@ -193,7 +193,7 @@ Overview fixture heights:
 3. **Name** at x 16, 13/18 600.
 4. **Plan** 6 after the name, 12/16 secondary. It is hidden when unknown.
 
-- **Rule.** The chip and the plan never shrink. The name is trimmed first and keeps at least 8 to the chip.
+- **Rule.** The chip never shrinks. The plan is left out when it would cut the name below 150 (about 20 characters); the row menu always lists it. Otherwise the name is trimmed and keeps at least 8 to the chip. Folded rows follow the same rule with their reason text.
 - **Name.** Use `label` when it is set. Otherwise use the local part of `email`. If two accounts of the same provider share the local part, show the full email for both. If there is no email, show "이름 없는 계정".
 - **Plan labels.**
   - **Claude**: `pro` → Pro, `max_5x` → Max (5×), `max_20x` → Ultra (10×), `max` (tier unknown) → Max. Parenthesized multipliers compare Pro weekly usage; legacy raw keys remain unchanged. Labels do not infer entitlement, remove reported windows, or change routing/forecast capacity.
@@ -504,7 +504,7 @@ The other states vary this fixture. Each state's numbers are in `S.<state>` in `
 
 - **Q1 (resolved by the R5 user decision).** Every off-to-on attempt requires confirmation; off never does. The mandatory rule in §6.4 supersedes the original mockup assumption.
 - **Q2.** Claude Max tier: confirm the core can read `max_5x` / `max_20x` from the OAuth profile or usage response. Until it can, show "Max" or hide the plan.
-- **Q3.** A theme choice in the settings menu, which would write `[tray] theme`: deferred, so that `config.toml` stays the single owner.
+- **Q3 (settled).** The settings page offers the theme choice and writes `[tray] theme`; `config.toml` stays the single owner.
 - **Q4.** Opening `config.toml` directly instead of the folder is a behaviour change from R1. The fallback is notepad.
 
 

@@ -1149,7 +1149,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "이후 확인 못 함 · 일부 관측만 표시",
         "Not checked since · Partial observations",
     ),
-    ("인증 확인 대기", "Waiting for authentication check"),
+    ("인증 확인 대기", "Checking sign-in"),
     (
         "인증을 {0}에 다시 확인합니다.",
         "Authentication will be checked again at {0}.",

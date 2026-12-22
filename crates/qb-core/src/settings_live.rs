@@ -41,6 +41,54 @@ impl Language {
     }
 }
 
+/// Tray limit placement. Patch values are strict; the config reader is lenient.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitLayout {
+    #[default]
+    Stacked,
+    Side,
+}
+
+impl LimitLayout {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stacked => "stacked",
+            Self::Side => "side",
+        }
+    }
+    fn of(value: crate::config::TrayLimitLayout) -> Self {
+        match value {
+            crate::config::TrayLimitLayout::Stacked => Self::Stacked,
+            crate::config::TrayLimitLayout::Side => Self::Side,
+        }
+    }
+}
+
+/// Tray position of each limit's remaining percent and reset time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitText {
+    #[default]
+    Inline,
+    Above,
+}
+
+impl LimitText {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Above => "above",
+        }
+    }
+    fn of(value: crate::config::TrayLimitText) -> Self {
+        match value {
+            crate::config::TrayLimitText::Inline => Self::Inline,
+            crate::config::TrayLimitText::Above => Self::Above,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountSettings {
@@ -60,6 +108,11 @@ pub struct SettingsSnapshot {
     pub revision: String,
     pub theme: Theme,
     pub language: Language,
+    /// Absent from an older core: read as the default.
+    #[serde(default)]
+    pub limit_layout: LimitLayout,
+    #[serde(default)]
+    pub limit_text: LimitText,
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
     pub gate_weekly_pct: f64,
@@ -87,6 +140,10 @@ pub struct SettingsPatch {
     pub revision: String,
     pub theme: Option<Theme>,
     pub language: Option<Language>,
+    #[serde(default)]
+    pub limit_layout: Option<LimitLayout>,
+    #[serde(default)]
+    pub limit_text: Option<LimitText>,
     pub burst_new_sessions: Option<u32>,
     pub spread_threshold: Option<usize>,
     pub gate_weekly_pct: Option<f64>,
@@ -161,6 +218,8 @@ pub(crate) fn read_snapshot(
             crate::config::UiLanguage::Ko => Language::Ko,
             crate::config::UiLanguage::En => Language::En,
         },
+        limit_layout: LimitLayout::of(config.tray.limit_layout),
+        limit_text: LimitText::of(config.tray.limit_text),
         burst_new_sessions: config.tray.burst_new_sessions,
         spread_threshold: config.routing.spread_threshold,
         gate_weekly_pct: config.routing.gate_weekly_pct,
@@ -249,6 +308,22 @@ pub(crate) fn prepare_edit(
         );
         snapshot.language = language;
     }
+    if let Some(layout) = patch.limit_layout {
+        put(
+            table(doc.as_table_mut(), "tray")?,
+            "limit_layout",
+            Value::from(layout.as_str()),
+        );
+        snapshot.limit_layout = layout;
+    }
+    if let Some(text) = patch.limit_text {
+        put(
+            table(doc.as_table_mut(), "tray")?,
+            "limit_text",
+            Value::from(text.as_str()),
+        );
+        snapshot.limit_text = text;
+    }
     if let Some(threshold) = patch.burst_new_sessions {
         put(
             table(doc.as_table_mut(), "tray")?,
@@ -336,8 +411,14 @@ pub(crate) fn prepare_edit(
                 | (Language::En, crate::config::UiLanguage::En)
         )
     }) || patch
-        .burst_new_sessions
-        .is_some_and(|threshold| threshold != candidate.tray.burst_new_sessions)
+        .limit_layout
+        .is_some_and(|layout| layout != LimitLayout::of(candidate.tray.limit_layout))
+        || patch
+            .limit_text
+            .is_some_and(|text| text != LimitText::of(candidate.tray.limit_text))
+        || patch
+            .burst_new_sessions
+            .is_some_and(|threshold| threshold != candidate.tray.burst_new_sessions)
         || patch
             .spread_threshold
             .is_some_and(|threshold| threshold != candidate.routing.spread_threshold)
@@ -371,6 +452,8 @@ mod tests {
             revision: revision(Some(original)),
             theme: Theme::Light,
             language: Language::Ko,
+            limit_layout: LimitLayout::Stacked,
+            limit_text: LimitText::Inline,
             burst_new_sessions: 30,
             spread_threshold: config.routing.spread_threshold,
             gate_weekly_pct: config.routing.gate_weekly_pct,
@@ -544,6 +627,52 @@ mod tests {
         assert_eq!(config.tray.burst_new_sessions, 32);
         assert_eq!(config.accounts["synthetic"].spread_threshold, None);
         assert_eq!(state.revision, revision(Some(&edited)));
+    }
+
+    #[test]
+    fn tray_limit_edits_write_tray_keys_and_reject_unknown_values() {
+        let original = "[tray]\ntheme = 'dark' # keep\n";
+        let state = snapshot(original);
+        assert_eq!(
+            (state.limit_layout, state.limit_text),
+            (LimitLayout::Stacked, LimitText::Inline)
+        );
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": revision(Some(original)), "limit_layout":"side", "limit_text":"above"
+        }))
+        .unwrap();
+        let (edited, result) =
+            prepare_edit(Some(original), state, &patch, &BTreeMap::new()).unwrap();
+        assert!(edited.contains("theme = 'dark' # keep"));
+        let config = Config::parse_text(&edited).unwrap();
+        assert_eq!(
+            config.tray.limit_layout,
+            crate::config::TrayLimitLayout::Side
+        );
+        assert_eq!(config.tray.limit_text, crate::config::TrayLimitText::Above);
+        assert_eq!(
+            (result.limit_layout, result.limit_text),
+            (LimitLayout::Side, LimitText::Above)
+        );
+        // The page may only send known values; the lenient config reader is not a fallback.
+        for (key, value) in [("limit_layout", "diagonal"), ("limit_text", "under")] {
+            assert!(
+                serde_json::from_value::<SettingsPatch>(serde_json::json!({
+                    "revision": revision(Some(original)), key: value
+                }))
+                .is_err()
+            );
+        }
+        // An older core omits both fields; the tray reads its defaults.
+        let mut wire = serde_json::to_value(snapshot(original)).unwrap();
+        let object = wire.as_object_mut().unwrap();
+        object.remove("limit_layout");
+        object.remove("limit_text");
+        let old: SettingsSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            (old.limit_layout, old.limit_text),
+            (LimitLayout::Stacked, LimitText::Inline)
+        );
     }
 
     #[test]

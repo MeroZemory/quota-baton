@@ -827,6 +827,8 @@ memory_hard_limit_mib = 1024
 [tray]
 theme = "light"                  # "light", "dark", "system"; tray-v2.md §1
 burst_new_sessions = 30           # per client per 10 minutes; toast on excess (R8 I-40)
+limit_layout = "stacked"          # "stacked" (default since 2026-12-22) or "side"; rows narrower than the side-by-side threshold stay stacked
+limit_text = "inline"             # "inline" (default since 2026-12-22): label, remaining, gauge and reset on one line; "above": text above each gauge
 
 [dashboard]
 resolve_claude_project = true     # filename-only Claude project lookup; false disables it

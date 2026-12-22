@@ -146,6 +146,8 @@ static LOGIN_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static NOTICES: OnceLock<Mutex<Controller>> = OnceLock::new();
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static DARK: AtomicBool = AtomicBool::new(false);
+// `[tray] limit_text`; starts at the default until the first config read.
+static LIMITS_INLINE: AtomicBool = AtomicBool::new(true);
 static THEME_SYSTEM: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicUsize = AtomicUsize::new(1);
 static FRAME_EPOCH: AtomicUsize = AtomicUsize::new(1);
@@ -526,7 +528,12 @@ fn refresh_theme(hwnd: HWND, reload: bool) {
         let handle = hwnd.0 as isize;
         let _ = worker.submit(async move {
             if reload {
-                let mode = crate::theme::configured();
+                let tray = crate::theme::configured_tray();
+                let inline = tray.limit_text == qb_core::config::TrayLimitText::Inline;
+                if LIMITS_INLINE.swap(inline, Ordering::AcqRel) != inline {
+                    invalidate_model();
+                }
+                let mode = tray.theme;
                 THEME_SYSTEM.store(
                     mode == qb_core::config::TrayTheme::System,
                     Ordering::Release,
@@ -840,6 +847,7 @@ fn presentation(
         overlay: active_overlay,
         offset: VIEWPORT.with(|v| v.borrow().offset),
         popup_offset: INPUT.with(|i| i.borrow().popup_offset),
+        limits_inline: LIMITS_INLINE.load(Ordering::Acquire),
         ..Default::default()
     };
     if let Some(id) = state.and_then(|s| s.strip_prefix("reset-credits:"))
@@ -3497,7 +3505,7 @@ fn open_settings(hwnd: HWND, target: Option<String>) {
             };
             let result = super::client::settings_server::serve(
                 client,
-                move || post(SETTINGS_RESET, 0),
+                move |request| post(SETTINGS_RESET, settings_request_code(request)),
                 move || {
                     if let Ok(home) = qb_core::home()
                         && let Ok(config) = qb_core::config::Config::load(&home)
@@ -3532,6 +3540,66 @@ fn open_settings(hwnd: HWND, target: Option<String>) {
     } else {
         set_view(None);
     }
+}
+
+// Requests from the settings page travel as a window message code.
+fn settings_request_code(request: super::client::settings_server::TrayRequest) -> usize {
+    use super::client::settings_server::TrayRequest;
+    match request {
+        TrayRequest::ResetAutomation => 0,
+        TrayRequest::AddAccount => 1,
+        TrayRequest::Takeover => 2,
+        TrayRequest::OpenConfig => 3,
+        TrayRequest::OpenLogs => 4,
+    }
+}
+/// Shows what the settings page asked for in the tray's own window. The page
+/// cannot pass a path or a command: only these fixed tray actions exist.
+fn open_settings_request(hwnd: HWND, code: usize) {
+    let fixture = FIXTURE_MODE.load(Ordering::Relaxed);
+    match code {
+        3 => open_config(),
+        4 => open_folder("logs"),
+        // A running sign-in or an open confirmation stays; show it instead.
+        0..=2 if !fixture && view_in_progress() => show_flyout_for_settings(hwnd),
+        0 => open_reset_automation(hwnd),
+        1 | 2 if !fixture => {
+            set_view(Some(
+                if code == 1 {
+                    "add-menu"
+                } else {
+                    "takeover-providers"
+                }
+                .into(),
+            ));
+            show_flyout_for_settings(hwnd);
+        }
+        _ => {}
+    }
+}
+fn view_in_progress() -> bool {
+    view_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .is_some_and(|view| !replaceable_view(view))
+}
+/// Lists, menus and error text can be replaced; anything else has started work
+/// or waits for an answer.
+fn replaceable_view(view: &str) -> bool {
+    matches!(view, "add" | "add-menu" | "settings" | "takeover-providers")
+        || view.starts_with("menu:")
+        || view.starts_with("error:")
+}
+
+// Same reveal as a dashboard handoff: the flyout opens on the requested view.
+fn show_flyout_for_settings(hwnd: HWND) {
+    unsafe {
+        position_flyout(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    redraw_now(hwnd);
 }
 
 fn open_reset_automation(hwnd: HWND) {
@@ -5306,7 +5374,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         SETTINGS_RESET => {
-            open_reset_automation(hwnd);
+            open_settings_request(hwnd, wparam.0);
             LRESULT(0)
         }
         PAID_STOP_FAILED => {
@@ -5695,6 +5763,28 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_page_requests_never_replace_a_sign_in_or_confirmation() {
+        for view in [
+            "add-menu",
+            "takeover-providers",
+            "settings",
+            "menu:a:0",
+            "error:x",
+        ] {
+            assert!(replaceable_view(view), "{view}");
+        }
+        for view in [
+            "codex-login",
+            "login:claude",
+            "confirm-credits:a",
+            "confirm-delete:a",
+            "reset-credits:a",
+        ] {
+            assert!(!replaceable_view(view), "{view}");
+        }
+    }
 
     #[test]
     fn focus_epoch_reuse_requires_the_exact_native_action_domain() {

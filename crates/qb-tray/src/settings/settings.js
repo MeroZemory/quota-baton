@@ -31,7 +31,7 @@ async function encryptKey(secret) {
 const $ = id => document.getElementById(id);
 const content = $("content");
 let state;
-let page = "accounts";
+let page = "home";
 let editing = null;
 let busy = false;
 let dirty = false;
@@ -54,7 +54,6 @@ function endSession() {
     if ($("confirm").open) $("confirm").close();
     if ($("secret")) $("secret").value = "";
     $("details").replaceChildren();
-    $("navigation").replaceChildren();
     $("back").hidden = $("refresh").hidden = true;
     $("title").textContent = t("설정", "Settings");
     content.replaceChildren();
@@ -88,14 +87,209 @@ const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" st
     stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65"><path d="${icons[name]}"/></svg>`;
 function pages() {
     return {
-        accounts:t("구독 계정", "Subscriptions"),
-        keys:t("예비 API 키", "Reserve API keys"),
-        switch:t("계정 전환", "Account switching"),
+        home:t("일반 설정", "Settings"),
+        accounts:t("다른 작업에 남길 양", "Reserve for other work"),
+        switch:t("대화 분산 기준", "Conversation spreading"),
+        login:t("계정 연결", "Connect accounts"),
+        keys:t("비용 관리", "Costs"),
         reset:t("리셋권", "Reset credits"),
-        notifications:t("알림", "Notifications"),
-        display:t("화면", "Appearance"),
+        stop:t("긴급 제어와 종료", "Emergency stop and quit"),
     };
 }
+/* Setting-row icons are from Lucide (https://lucide.dev), used under this license:
+
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+const lucide = {
+    "sun":"<circle cx=\"12\" cy=\"12\" r=\"4\" /> <path d=\"M12 2v2\" /> <path d=\"M12 20v2\" /> <path d=\"m4.93 4.93 1.41 1.41\" /> <path d=\"m17.66 17.66 1.41 1.41\" /> <path d=\"M2 12h2\" /> <path d=\"M20 12h2\" /> <path d=\"m6.34 17.66-1.41 1.41\" /> <path d=\"m19.07 4.93-1.41 1.41\" />",
+    "moon":"<path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\" />",
+    "monitor":"<rect width=\"20\" height=\"14\" x=\"2\" y=\"3\" rx=\"2\" /> <line x1=\"8\" x2=\"16\" y1=\"21\" y2=\"21\" /> <line x1=\"12\" x2=\"12\" y1=\"17\" y2=\"21\" />",
+    "rows-2":"<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" /> <path d=\"M3 12h18\" />",
+    "columns-2":"<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" /> <path d=\"M12 3v18\" />",
+    "minus":"<path d=\"M5 12h14\" />",
+    "panel-top":"<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" /> <path d=\"M3 9h18\" />",
+    "languages":"<path d=\"m5 8 6 6\" /> <path d=\"m4 14 6-6 2-3\" /> <path d=\"M2 5h12\" /> <path d=\"M7 2h1\" /> <path d=\"m22 22-5-10-5 10\" /> <path d=\"M14 18h6\" />",
+    "shield":"<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\" />",
+    "shield-check":"<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\" /> <path d=\"m9 12 2 2 4-4\" />",
+    "arrow-left-right":"<path d=\"M8 3 4 7l4 4\" /> <path d=\"M4 7h16\" /> <path d=\"m16 21 4-4-4-4\" /> <path d=\"M20 17H4\" />",
+    "bell":"<path d=\"M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9\" /> <path d=\"M10.3 21a1.94 1.94 0 0 0 3.4 0\" />",
+    "bell-off":"<path d=\"M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5\" /> <path d=\"M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7\" /> <path d=\"M10.3 21a1.94 1.94 0 0 0 3.4 0\" /> <path d=\"m2 2 20 20\" />",
+    "log-in":"<path d=\"M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4\" /> <polyline points=\"10 17 15 12 10 7\" /> <line x1=\"15\" x2=\"3\" y1=\"12\" y2=\"12\" />",
+    "coins":"<circle cx=\"8\" cy=\"8\" r=\"6\" /> <path d=\"M18.09 10.37A6 6 0 1 1 10.34 18\" /> <path d=\"M7 6h1v4\" /> <path d=\"m16.71 13.88.7.71-2.82 2.82\" />",
+    "ticket":"<path d=\"M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z\" /> <path d=\"M13 5v2\" /> <path d=\"M13 17v2\" /> <path d=\"M13 11v2\" />",
+    "octagon-alert":"<path d=\"M12 16h.01\" /> <path d=\"M12 8v4\" /> <path d=\"M15.312 2a2 2 0 0 1 1.414.586l4.688 4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688a2 2 0 0 1-1.414-.586l-4.688-4.688A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2z\" />",
+    "file-text":"<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\" /> <path d=\"M14 2v4a2 2 0 0 0 2 2h4\" /> <path d=\"M10 9H8\" /> <path d=\"M16 13H8\" /> <path d=\"M16 17H8\" />",
+    "folder-open":"<path d=\"m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2\" />",
+    "info":"<circle cx=\"12\" cy=\"12\" r=\"10\" /> <path d=\"M12 16v-4\" /> <path d=\"M12 8h.01\" />",
+    "chevron-down":"<path d=\"m6 9 6 6 6-6\" />",
+    "chevron-right":"<path d=\"m9 18 6-6-6-6\" />",
+    "external-link":"<path d=\"M15 3h6v6\" /> <path d=\"M10 14 21 3\" /> <path d=\"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\" />",
+    "user-plus":"<path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\" /> <circle cx=\"9\" cy=\"7\" r=\"4\" /> <line x1=\"19\" x2=\"19\" y1=\"8\" y2=\"14\" /> <line x1=\"22\" x2=\"16\" y1=\"11\" y2=\"11\" />",
+    "key-round":"<path d=\"M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z\" /> <circle cx=\"16.5\" cy=\"7.5\" r=\".5\" fill=\"currentColor\" />",
+    "power":"<path d=\"M12 2v10\" /> <path d=\"M18.4 6.6a9 9 0 1 1-12.77.04\" />",
+};
+const glyph = (name, cls="i") => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none"
+    stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${lucide[name]}</svg>`;
+// The settings list: one row per setting, top to bottom.
+// A row either opens its choices in place (chevron down) or goes to a page (chevron right).
+let openRow = "";
+let lastAccountId = null;
+let homeReturn = null;
+const nbsp = text => String(text).replace(/ (?=\d)/g, "\u00a0");
+function choices(row, list, current, label) {
+    return `<div class="choices" role="group" aria-label="${label}">${list.map(([value, text, icon]) =>
+        `<button type="button" id="choice-${row}-${value}" data-choice="${row}:${value}" aria-pressed="${value === current}"
+            aria-label="${label} ${text}" title="${text}">${icon ? glyph(icon) : ""}<span class="lbl">${text}</span></button>`).join("")}</div>`;
+}
+function homeItems() {
+    const last = state.accounts.find(account => account.id === lastAccountId);
+    const floors = account => account.reserve_5h || account.reserve_7d
+        ? nbsp(`${t("5시간","5h")} ${account.reserve_5h}% · ${t("주간","Weekly")} ${account.reserve_7d}%`)
+        : t("설정 안 함", "Not set");
+    const withFloors = state.accounts.filter(account => account.reserve_5h || account.reserve_7d).length;
+    const keysOn = state.keys.filter(key => key.enabled).length;
+    const creditsOn = state.accounts.filter(account => account.allow_credits).length;
+    const themeName = {light:t("밝게","Light"), dark:t("어둡게","Dark"), system:t("시스템","System")};
+    const layoutName = {stacked:t("위아래","Stacked"), side:t("좌우","Side by side")};
+    const textName = {inline:t("한 줄","One line"), above:t("게이지 위","Above gauge")};
+    return {
+        theme:{icon:{light:"sun", dark:"moon", system:"monitor"}[state.theme] || "monitor", name:t("테마","Theme"),
+            sub:t("이 창과 트레이에 바로 적용","Applies to this window and the tray"), value:themeName[state.theme],
+            control:() => choices("theme", [["light",themeName.light,"sun"],["dark",themeName.dark,"moon"],
+                ["system",themeName.system,"monitor"]], state.theme, t("테마","Theme"))},
+        arrange:{icon:state.limit_layout === "side" ? "columns-2" : "rows-2", name:t("트레이 한도 배치","Tray limit layout"),
+            sub:t("5시간과 주간을 놓는 방향","How the 5-hour and weekly limits are placed"), value:layoutName[state.limit_layout],
+            control:() => choices("arrange", [["side",layoutName.side,"columns-2"],["stacked",layoutName.stacked,"rows-2"]],
+                state.limit_layout, t("한도 배치","Limit layout"))},
+        density:{icon:state.limit_text === "above" ? "panel-top" : "minus", name:t("시간·잔량 표시","Time and remaining"),
+            sub:t("잔량과 초기화 시각의 자리","Where remaining and reset time go"), value:textName[state.limit_text],
+            control:() => choices("density", [["above",textName.above,"panel-top"],["inline",textName.inline,"minus"]],
+                state.limit_text, t("시간과 잔량 위치","Time and remaining position"))},
+        lang:{icon:"languages", name:t("언어","Language"), sub:t("저장하면 열린 화면에 바로 적용","Applies to open windows when saved"),
+            cond:true, value:state.language === "en" ? "English" : "한국어",
+            control:() => choices("lang", [["ko","한국어"],["en","English"]], state.language, t("언어","Language"))},
+        keep:{icon:withFloors ? "shield-check" : "shield", name:t("다른 작업에 남길 양","Reserve for other work"),
+            sub:last ? t("방금 본 계정 · 다음 요청부터","Account you just viewed · from the next request")
+                : t("계정별로 설정 · 다음 요청부터","Set per account · from the next request"), cond:true,
+            value:last ? `${accountName(last)} ${escape(last.id)} · ${floors(last)}`
+                : !state.accounts.length ? t("등록된 계정 없음","No subscriptions")
+                : nbsp(t(`계정 ${state.accounts.length}개 중 ${withFloors}개 설정`,`${withFloors} of ${state.accounts.length} accounts set`)),
+            go:last ? `account:${last.id}` : "accounts",
+            goLabel:last ? t(`${last.id} 남길 양 조정`,`Adjust reserve for ${last.id}`) : t("계정별 남길 양 보기","View reserves by account")},
+        spread:{icon:"arrow-left-right", name:t("대화 분산 기준","Conversation spreading"),
+            sub:t("다음 배정부터 · 대화 수 상한 아님","From the next placement · not a conversation cap"), cond:true,
+            value:state.gate_weekly_pct != null ? nbsp(t(`주간 ${state.gate_weekly_pct}%부터 양보`,`Yield from ${state.gate_weekly_pct}% weekly`))
+                : nbsp(t(`대화 ${state.spread_threshold}개부터 분산`,`Spread from ${state.spread_threshold} conversations`)),
+            go:"switch", goLabel:t("분산 기준 변경","Change spreading")},
+        burst:{icon:state.burst_new_sessions ? "bell" : "bell-off", name:t("새 대화 급증 알림","New conversation surge"),
+            sub:t("한 클라이언트 기준","Per client"),
+            value:state.burst_new_sessions ? nbsp(t(`10분에 ${state.burst_new_sessions}개부터`,`From ${state.burst_new_sessions} in 10 minutes`))
+                : t("알림 끔","Off"),
+            go:"switch:burst", goLabel:t("알림 기준 변경","Change alert threshold")},
+        login:{icon:"log-in", name:t("계정 연결","Connect accounts"), risk:1,
+            sub:t("로그인을 시작하기 전에는 브라우저가 열리지 않음","No browser opens until you start a sign-in"),
+            value:t("Claude·Codex 로그인 · 권한 이관","Claude·Codex sign-in · takeover"), go:"login", goLabel:t("계정 연결 열기","Open account connection")},
+        cost:{icon:"coins", name:t("비용 관리","Costs"), risk:1, sub:t("API 요금과 크레딧은 따로 계산","API charges and credits are counted separately"),
+            value:nbsp(t(`API 키 ${keysOn}개 켜짐 · 크레딧 허용 ${creditsOn}개`,`${keysOn} API keys on · credits on ${creditsOn} accounts`)),
+            go:"keys", goLabel:t("비용 관리 열기","Open costs")},
+        reset:{icon:"ticket", name:t("리셋권","Reset credits"), risk:1, sub:t("조회만으로는 소모되지 않음","Viewing never uses a credit"),
+            value:t("트레이 창에서 보유와 자동 사용 관리","Holdings and automatic use in the tray window"), go:"reset", goLabel:t("리셋권 열기","Open reset credits")},
+        stop:{icon:"octagon-alert", name:t("긴급 제어와 종료","Emergency stop and quit"), risk:2,
+            sub:t("이미 보낸 요청은 취소되지 않음","Requests already sent are not cancelled"),
+            value:keysOn ? nbsp(t(`API 키 ${keysOn}개 사용 중 · 종료는 확인 후`,`${keysOn} API keys in use · quit asks first`))
+                : t("차단 안 함 · 종료는 확인 후","Nothing blocked · quit asks first"),
+            go:"stop", goLabel:t("긴급 제어와 종료 열기","Open emergency stop and quit")},
+        files:{icon:"file-text", name:t("설정 파일","Settings file"), sub:"config.toml", value:t("메모장으로 열기","Open in Notepad"),
+            request:"open_config", goLabel:t("설정 파일 열기","Open settings file")},
+        logs:{icon:"folder-open", name:t("로그 폴더","Log folder"), sub:t("코어와 트레이 기록","Core and tray logs"),
+            value:t("탐색기로 열기","Open in Explorer"), request:"open_logs", goLabel:t("로그 폴더 열기","Open log folder")},
+        version:{icon:"info", name:t("버전","Version"), value:escape(state.version || t("확인 불가","Unavailable")), info:true},
+    };
+}
+function trayPreview() {
+    const inline = state.limit_text !== "above";
+    const line = (label, remaining, width, reset) => `<div class="limit"><span class="lab">${label}</span>
+        <strong>${t(`${remaining}% 남음`,`${remaining}% left`)}</strong><span class="track"><i class="w${width}"></i></span>
+        <time>${reset}</time></div>`;
+    return `<div class="preview" role="img" aria-label="${t("트레이 미리보기","Tray preview")}: ${t("5시간 77% 남음, 18:00 초기화; 주간 45% 남음, 금 09:00 초기화",
+        "5-hour 77% left, resets 18:00; weekly 45% left, resets Fri 09:00")}">
+        <small>${t("트레이 미리보기 · 예시 값","Tray preview · sample values")}</small>
+        <div class="limits ${inline ? "inline" : "above"}">${line(t("5시간","5-hour"),77,77,"18:00")}${line(t("주간","Weekly"),45,45,t("금 09:00","Fri 09:00"))}</div>
+        ${state.limit_layout === "side" ? `<small class="fit" role="status">${t("표시 공간이 좁아 위아래로 표시합니다. 넓어지면 좌우로 돌아옵니다.",
+            "There is not enough room, so limits are stacked. They return side by side where wider.")}</small>` : ""}</div>`;
+}
+function homeRow(key, item) {
+    const pair = ["arrange", "density"];
+    const open = item.control && (openRow === key || (pair.includes(key) && pair.includes(openRow)));
+    let tail;
+    if (item.control) {
+        tail = open ? `<div class="ctl">${item.control()}</div><button type="button" class="go" data-open="${key}" aria-expanded="true"
+                aria-label="${item.name} ${t("닫기","close")}" title="${t("닫기","Close")}">${glyph("chevron-down","i turn")}</button>`
+            : `<div class="val">${item.value}</div><button type="button" class="go" data-open="${key}" aria-expanded="false"
+                aria-label="${item.name} ${t("바꾸기","change")} · ${t("현재","current")} ${item.value}" title="${t("이 자리에서 바꾸기","Change here")}">${glyph("chevron-down")}</button>`;
+    } else if (item.info) {
+        tail = `<div class="val">${item.value}</div><span></span>`;
+    } else {
+        const target = item.go ? `data-go="${item.go}"` : `data-request="${item.request}"`;
+        tail = `<div class="val">${item.value}</div><button type="button" class="go" ${target} aria-label="${item.goLabel}"
+            title="${item.goLabel}">${glyph(item.request ? "external-link" : "chevron-right")}</button>`;
+    }
+    const classes = ["srow", item.risk ? `risk${item.risk}` : "", item.cond ? "cond" : "", open ? "open" : "",
+        item.control && !open ? "openable" : "", String(item.value).length > 14 && !open ? "longv" : ""].filter(Boolean).join(" ");
+    return `<div class="${classes}" data-row="${key}"${item.control && !open ? ` data-open-row="${key}"` : ""}>
+        <span class="state">${glyph(item.icon)}</span><div class="nm"><b>${item.name}</b>${
+        item.sub && (open || item.risk || item.cond) ? `<small class="sub">${item.sub}</small>` : ""}</div>${tail}</div>${
+        open && key === "density" ? trayPreview() : ""}`;
+}
+function homeView() {
+    const items = homeItems();
+    const list = keys => keys.map(key => homeRow(key, items[key])).join("");
+    return `<p class="lead">${t("현재 값을 한 줄씩 · 줄을 누르면 그 자리에서 바뀝니다","Current values, one per line · select a line to change it here")}</p>
+        <div class="slist">${list(["theme","arrange","density","lang","keep","spread","burst"])}
+        <h2 class="divide">${glyph("coins")}<span>${t("돈, 인증, 진행 중인 작업에 영향","Affects money, sign-in or running work")}</span></h2>
+        ${list(["login","cost","reset","stop"])}
+        <h2 class="divide">${glyph("file-text")}<span>${t("파일과 버전","Files and version")}</span></h2>
+        ${list(["files","logs","version"])}</div>`;
+}
+function loginView() {
+    return `${heading(t("계정 연결","Connect accounts"),
+        t("구독 계정 추가와 다시 로그인은 트레이에서 진행합니다. Claude는 주소를 복사하거나 브라우저를 열어 로그인합니다. Codex는 브라우저 로그인을 고르면 브라우저가 열립니다.",
+          "Adding a subscription and signing in again happen in the tray. For Claude, copy the address or open the browser yourself. For Codex, choosing browser sign-in opens the browser."))}
+        ${row(t("구독 계정 추가","Add a subscription"), button("add_account", `${glyph("user-plus")}${t("트레이에서 계정 추가 열기","Open Add account in the tray")}`),
+            t("Claude 또는 Codex를 고른 뒤 로그인합니다. 기존 로그인을 새 요청으로 덮지 않습니다.",
+              "Choose Claude or Codex, then sign in. An existing sign-in is not replaced by a new request."))}
+        ${row(t("갱신 권한 이관","Take over refresh rights"), button("open_takeover", `${glyph("key-round")}${t("트레이에서 이관 열기","Open takeover in the tray")}`),
+            t("이미 로그인한 Claude Code나 Codex의 갱신 권한을 넘겨받습니다. 원래 앱에서 다시 로그인해야 할 수 있습니다.",
+              "Takes over refresh rights from a signed-in Claude Code or Codex. You may need to sign in again in that app."))}`;
+}
+function stopView() {
+    const keysOn = state.keys.filter(key => key.enabled).length;
+    return `${heading(t("긴급 제어","Emergency stop"),
+        t("이미 보낸 요청은 취소되지 않습니다. 아래 동작은 다음 요청부터 적용됩니다.",
+          "Requests already sent are not cancelled. These actions apply from the next request."))}
+        ${row(t("API 키 사용 모두 중지","Stop all API key use"), button("disable_keys", t("모든 API 키 끄기","Turn off all API keys"), "", "stop"),
+            keysOn ? t(`지금 켜진 키 ${keysOn}개`,`${keysOn} keys on now`) : t("켜진 키가 없습니다.","No keys are on."))}
+        ${row(t("리셋권 자동 사용 모두 중지","Stop all automatic reset-credit use"), button("reset_settings", t("트레이에서 리셋권 창 열기","Open reset credits in the tray")),
+            t("트레이 창의 '모두 중지'는 계정별 설정보다 우선합니다.","Stop all in the tray window overrides each account's setting."))}
+        ${heading(t("종료","Quit"))}
+        <p>${t("이 창을 닫아도 코어는 계속 요청을 처리합니다. 코어까지 끄려면 트레이의 종료 메뉴에서 확인한 뒤 종료하세요.",
+            "Closing this window keeps the core serving requests. To stop the core too, use Quit in the tray and confirm.")}</p>`;
+}
+
 const button = (action, text, index="", style="") =>
     `<button type="button" data-action="${action}" data-index="${index}" class="${style}">${text}</button>`;
 const badge = (text, tone="") => `<span class="chip ${tone}">${text}</span>`;
@@ -107,9 +301,9 @@ const row = (text, value, note="") =>
     `<div class="row"><div>${text}${note ? `<small>${note}</small>` : ""}</div>${value}</div>`;
 const heading = (label, note="", action="") =>
     `<div class="heading"><div><h2>${label}</h2>${note ? `<p>${note}</p>` : ""}</div>${action}</div>`;
-const footer = (message, save=t("저장", "Save"), cancel=t("취소", "Cancel")) =>
+const footer = (message, save=t("저장", "Save"), cancel=t("취소", "Cancel"), id="save") =>
     `<div class="action-bar"><p>${message}</p><div class="buttons">${button("cancel", cancel)}
-    <button type="submit" class="primary" id="save">${save}</button></div></div>`;
+    <button type="submit" class="primary" id="${id}">${save}</button></div></div>`;
 function setTheme() {
     const theme = state?.theme || "system";
     document.documentElement.dataset.theme = theme === "system" ? (media.matches ? "dark" : "light") : theme;
@@ -212,7 +406,6 @@ function requireRefresh(message) {
     dirty = false;
     editing = null;
     refreshRequired = true;
-    $("navigation").replaceChildren();
     $("title").textContent = pages()[page];
     $("back").hidden = true;
     content.replaceChildren();
@@ -224,6 +417,10 @@ async function send(action, fields={}, success) {
     if (refreshRequired && action !== "read") return;
     busy = true;
     const origin = document.activeElement;
+    const scroll = {x:window.scrollX, y:window.scrollY};
+    const originId = origin?.id;
+    const originAction = origin?.dataset?.action;
+    const originIndex = origin?.dataset?.index;
     document.querySelector(".shell").inert = true;
     content.setAttribute("aria-busy", "true");
     showNotice(action === "read" ? "" : t("처리 중…", "Working…"));
@@ -285,8 +482,16 @@ async function send(action, fields={}, success) {
         document.querySelector(".shell").inert = false;
         content.setAttribute("aria-busy", "false");
         if ($("error").textContent) $("error").focus();
-        else if (origin?.isConnected && origin !== document.body) origin.focus();
-        else $("title").focus();
+        else if (origin?.isConnected && origin !== document.body) origin.focus({preventScroll:true});
+        else {
+            // The list redraws after every save: stay on the control that was used.
+            const replacement = (originId && $(originId)) || (originAction &&
+                content.querySelector(`[data-action="${originAction}"][data-index="${originIndex}"]`));
+            if (replacement) {
+                replacement.focus({preventScroll:true});
+                window.scrollTo(scroll.x, scroll.y);
+            } else if (page !== "home") $("title").focus();
+        }
     }
 }
 function render() {
@@ -294,20 +499,19 @@ function render() {
     setTheme();
     document.documentElement.lang = state.language;
     document.title = `${labels[page]} · quota-baton`;
-    $("navigation").setAttribute("aria-label", t("설정", "Settings"));
-    $("navigation").innerHTML = Object.entries(labels).map(([key, title]) =>
-        `<button type="button" data-page="${key}"${key === page ? ' aria-current="page"' : ""}>${icon(key)}${title}</button>`).join("");
     $("title").textContent = labels[page];
     $("refresh").hidden = false;
     $("refresh").innerHTML = `${icon("refresh")}${t("새로고침", "Refresh")}`;
-    $("back").hidden = true;
+    $("back").hidden = page === "home";
+    $("back").innerHTML = `${icon("back")}${t("설정 목록", "All settings")}`;
+    document.body.dataset.page = page;
     showNotice();
     if (state.runtime_mismatch) {
         showError(t("저장된 설정과 실행 중인 코어의 값이 다릅니다. 새로고침해 적용 여부를 확인하세요.",
             "Saved settings differ from the running core. Refresh to confirm."));
     }
-    content.innerHTML = ({accounts:accountsView, keys:keysView, switch:switchView, reset:resetView,
-        notifications:notificationsView, display:displayView})[page]();
+    content.innerHTML = ({home:homeView, accounts:accountsView, keys:keysView, reset:resetView, login:loginView, stop:stopView,
+        switch:() => switchView() + (editing === null ? notificationsView() : "")})[page]();
     if (editing !== null) {
         $("back").hidden = false;
         $("back").innerHTML = `${icon("back")}${t("목록", "List")}`;
@@ -316,17 +520,78 @@ function render() {
 function navigate(next, target=null) {
     if (expired()) return endSession();
     if (refreshRequired) return;
+    if (page === "home" && next !== "home") homeReturn = document.activeElement?.closest("[data-row]")?.dataset.row || homeReturn;
     page = next;
     editing = target;
     dirty = false;
+    if (page === "accounts" && editing !== null) lastAccountId = state.accounts[editing.index]?.id ?? lastAccountId;
     render();
+    if (page === "home") {
+        const back = homeReturn && content.querySelector(`[data-row="${homeReturn}"] .go`);
+        (back || $("title")).focus();
+        if (!back) window.scrollTo(0,0);
+        return;
+    }
     $("title").focus();
 }
-$("navigation").onclick = async event => {
-    const item = event.target.closest("button");
-    if (item && await canLeave()) navigate(item.dataset.page);
+$("back").onclick = async () => {
+    if (!await canLeave()) return;
+    if (editing !== null) navigate(page);
+    else navigate("home");
 };
-$("back").onclick = async () => { if (await canLeave()) navigate(page); };
+// Settings-list interactions: open a row in place, pick a value, go to a page, or ask the tray.
+content.addEventListener("click", async event => {
+    if (page !== "home" || busy || filePending) return;
+    const choice = event.target.closest("[data-choice]");
+    if (choice) {
+        const [row, value] = choice.dataset.choice.split(":");
+        if (choice.getAttribute("aria-pressed") === "true") return;
+        const revision = state.revision;
+        const done = () => t("설정을 저장했습니다.", "Settings saved.");
+        if (row === "theme" || row === "lang") {
+            return send("display", {revision, theme:row === "theme" ? value : state.theme,
+                language:row === "lang" ? value : state.language}, done);
+        }
+        return send("tray_limits", {revision, limit_layout:row === "arrange" ? value : state.limit_layout,
+            limit_text:row === "density" ? value : state.limit_text}, done);
+    }
+    const toggle = event.target.closest("[data-open]") || (!event.target.closest("button") && event.target.closest("[data-open-row]"));
+    if (toggle) {
+        const key = toggle.dataset.open || toggle.dataset.openRow;
+        const pair = ["arrange", "density"];
+        openRow = openRow === key || (pair.includes(key) && pair.includes(openRow)) ? "" : key;
+        render();
+        content.querySelector(`[data-row="${key}"] .go`)?.focus();
+        return;
+    }
+    const go = event.target.closest("[data-go]");
+    if (go) {
+        homeReturn = go.closest("[data-row]").dataset.row;
+        const [target, detail] = go.dataset.go.split(":");
+        if (target === "account") {
+            const index = state.accounts.findIndex(account => account.id === detail);
+            return navigate("accounts", index >= 0 ? {index} : null);
+        }
+        navigate(target);
+        if (detail === "burst") $("burst")?.focus();
+        return;
+    }
+    const request = event.target.closest("[data-request]");
+    if (request) {
+        const opened = request.dataset.request === "open_config"
+            ? t("트레이에 설정 파일 열기를 요청했습니다.", "Asked the tray to open the settings file.")
+            : t("트레이에 로그 폴더 열기를 요청했습니다.", "Asked the tray to open the log folder.");
+        return send(request.dataset.request, {}, () => opened);
+    }
+});
+content.addEventListener("keydown", event => {
+    if (page === "home" && event.key === "Escape" && openRow) {
+        const key = openRow;
+        openRow = "";
+        render();
+        content.querySelector(`[data-row="${key}"] .go`)?.focus();
+    }
+});
 $("refresh").onclick = async () => { if (await canLeave()) await send("read"); };
 content.addEventListener("input", event => {
     dirty = true;
@@ -710,7 +975,7 @@ function notificationsView() {
             integerInput("burst",state.burst_new_sessions,0,4294967295),
             state.runtime_mismatch && state.runtime?.burst_new_sessions != null ?
                 `${t("현재 적용값","Running value")} · ${escape(state.runtime.burst_new_sessions)}` : "")}</div>
-        ${footer("")}</form>`;
+        ${footer("", undefined, undefined, "save-burst")}</form>`;
 }
 function resetView() {
     return `${heading(t("만료 직전 자동 사용","Automatic use before expiry"))}
@@ -720,15 +985,6 @@ function resetView() {
               "Use the tray window to check expiry and history, enable automatic use or stop it for all accounts."))}
         <p>${t("리셋권은 유료 크레딧과 별개입니다. 설정을 열어도 리셋권은 소모되지 않습니다.",
            "Reset credits are separate from paid credits. Opening settings does not use a reset credit.")}</p>`;
-}
-function displayView() {
-    return `<form id="display-form">
-        ${row(`<label for="language">${t("표시 언어","Language")}</label>`,
-          select("language",{ko:"한국어",en:"English"},state.language))}
-        ${row(`<label for="theme">${t("테마","Theme")}</label>`,
-          select("theme",{light:t("밝게","Light"),dark:t("어둡게","Dark"),system:t("Windows 설정 따르기","Follow Windows")},state.theme))}
-        ${footer(t("저장하면 열린 화면에 반영됩니다.","Applies to open windows when you save."))}
-        </form>`;
 }
 content.addEventListener("click", async event => {
     const target = event.target.closest("[data-action]");
@@ -741,6 +997,12 @@ content.addEventListener("click", async event => {
     }
     if (action === "reset_settings") {
         await send(action, {}, () => t("트레이에서 리셋권 설정을 확인하세요.", "Check reset credit settings in the tray."));
+        return;
+    }
+    if (action === "add_account" || action === "open_takeover") {
+        await send(action, {}, () => action === "add_account"
+            ? t("트레이에서 계정 추가 메뉴를 확인하세요.", "Check Add account in the tray.")
+            : t("트레이에서 갱신 권한 이관을 확인하세요.", "Check takeover in the tray."));
         return;
     }
     if (!await canLeave()) return;
@@ -829,8 +1091,6 @@ content.addEventListener("submit", async event => {
             if (burst_new_sessions === null) return;
             return send("notifications",{burst_new_sessions,revision},saved);
         }
-        case "display-form":
-            return send("display",{language:$("language").value, theme:$("theme").value, revision},saved);
     }
 });
 setTheme();

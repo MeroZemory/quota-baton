@@ -166,6 +166,10 @@ impl Default for DashboardConfig {
 pub struct TrayConfig {
     pub theme: TrayTheme,
     pub burst_new_sessions: u32,
+    /// How an account row places its 5-hour and weekly limits.
+    pub limit_layout: TrayLimitLayout,
+    /// Where each limit's remaining percent and reset time sit.
+    pub limit_text: TrayLimitText,
 }
 
 impl Default for TrayConfig {
@@ -173,7 +177,83 @@ impl Default for TrayConfig {
         Self {
             theme: TrayTheme::Light,
             burst_new_sessions: 30,
+            limit_layout: TrayLimitLayout::Stacked,
+            limit_text: TrayLimitText::Inline,
         }
+    }
+}
+
+/// Default since 2026-12-22: limits one above the other ("위아래").
+/// `Side` puts them side by side where the row is wide enough; narrower rows
+/// fall back to stacked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayLimitLayout {
+    #[default]
+    Stacked,
+    Side,
+}
+
+/// Default since 2026-12-22: label, remaining, gauge and reset time on one
+/// line ("한 줄"). `Above` keeps the text line above each gauge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayLimitText {
+    #[default]
+    Inline,
+    Above,
+}
+
+// Unknown values fall back to the default with one warning, like `theme`.
+fn lenient<'de, D: serde::Deserializer<'de>, T: Default + Copy>(
+    deserializer: D,
+    values: &[(&str, T)],
+    warn: fn(),
+) -> Result<T, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    Ok(values
+        .iter()
+        .find(|(name, _)| *name == value)
+        .map(|(_, v)| *v)
+        .unwrap_or_else(|| {
+            warn();
+            T::default()
+        }))
+}
+
+impl<'de> Deserialize<'de> for TrayLimitLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        lenient(
+            deserializer,
+            &[("stacked", Self::Stacked), ("side", Self::Side)],
+            || {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    tracing::warn!(
+                        code = "unknown_tray_limit_layout",
+                        "Unknown tray limit layout; using stacked"
+                    )
+                });
+            },
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for TrayLimitText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        lenient(
+            deserializer,
+            &[("inline", Self::Inline), ("above", Self::Above)],
+            || {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    tracing::warn!(
+                        code = "unknown_tray_limit_text",
+                        "Unknown tray limit text position; using inline"
+                    )
+                });
+            },
+        )
     }
 }
 
@@ -1080,6 +1160,41 @@ mod tray_v2_theme_tests {
                 .theme,
             TrayTheme::Light
         );
+    }
+
+    #[test]
+    fn tray_limits_default_to_stacked_inline_and_round_trip() {
+        let tray = Config::default().tray;
+        assert_eq!(tray.limit_layout, TrayLimitLayout::Stacked);
+        assert_eq!(tray.limit_text, TrayLimitText::Inline);
+        for (layout, text, want) in [
+            (
+                "side",
+                "above",
+                (TrayLimitLayout::Side, TrayLimitText::Above),
+            ),
+            (
+                "stacked",
+                "inline",
+                (TrayLimitLayout::Stacked, TrayLimitText::Inline),
+            ),
+            (
+                "diagonal",
+                "under",
+                (TrayLimitLayout::Stacked, TrayLimitText::Inline),
+            ),
+        ] {
+            let config: Config = toml::from_str(&format!(
+                "[tray]\nlimit_layout = {layout:?}\nlimit_text = {text:?}\n"
+            ))
+            .unwrap();
+            assert_eq!((config.tray.limit_layout, config.tray.limit_text), want);
+            let roundtrip: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(
+                (roundtrip.tray.limit_layout, roundtrip.tray.limit_text),
+                want
+            );
+        }
     }
 }
 

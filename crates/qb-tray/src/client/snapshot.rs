@@ -594,7 +594,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             row.chip.as_ref().map(|c| c.text.as_str()),
-            Some("예약분 도달 · 새 요청 안 받음")
+            Some("예약분 도달")
         );
         let floors: Vec<_> = row
             .usage

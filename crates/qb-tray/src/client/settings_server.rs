@@ -27,6 +27,16 @@ const LIMIT: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(15 * 60);
 const LIFETIME: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// What the page may ask the tray to show. None of these changes a setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayRequest {
+    ResetAutomation,
+    AddAccount,
+    Takeover,
+    OpenConfig,
+    OpenLogs,
+}
+
 struct Session {
     client: AdminClient,
     host: String,
@@ -37,14 +47,14 @@ struct Session {
     expires_at: Instant,
     expires_at_unix: i64,
     operation: tokio::sync::Mutex<()>,
-    reset: Box<dyn Fn() + Send + Sync>,
+    tray: Box<dyn Fn(TrayRequest) + Send + Sync>,
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
 /// The capability is held in the URL fragment and the short-lived listener.
 pub async fn serve(
     client: AdminClient,
-    reset: impl Fn() + Send + Sync + 'static,
+    tray: impl Fn(TrayRequest) + Send + Sync + 'static,
     changed: impl Fn() + Send + Sync + 'static,
     ready: impl FnOnce(String) + Send,
 ) -> anyhow::Result<()> {
@@ -75,7 +85,7 @@ pub async fn serve(
         expires_at: Instant::now() + LIFETIME,
         expires_at_unix: chrono::Utc::now().timestamp() + LIFETIME.as_secs() as i64,
         operation: tokio::sync::Mutex::new(()),
-        reset: Box::new(reset),
+        tray: Box::new(tray),
         changed: Box::new(changed),
     });
     let app = Router::new()
@@ -219,6 +229,12 @@ enum Action {
         revision: String,
         burst_new_sessions: u32,
     },
+    /// Tray limit placement; the core accepts only its known values.
+    TrayLimits {
+        revision: String,
+        limit_layout: String,
+        limit_text: String,
+    },
     DefaultSpread {
         revision: String,
         spread_threshold: Option<usize>,
@@ -243,6 +259,10 @@ enum Action {
         accept_paid: bool,
     },
     ResetSettings,
+    AddAccount,
+    OpenTakeover,
+    OpenConfig,
+    OpenLogs,
     AddKey {
         paid_revision: String,
         label: String,
@@ -319,12 +339,24 @@ struct LiveSettings {
     revision: String,
     theme: String,
     language: String,
+    /// Absent from an older core: the page shows the defaults.
+    #[serde(default = "default_limit_layout")]
+    limit_layout: String,
+    #[serde(default = "default_limit_text")]
+    limit_text: String,
     burst_new_sessions: u32,
     spread_threshold: usize,
     gate_weekly_pct: Option<f64>,
     gate_weekly_pct_max: Option<f64>,
     accounts: BTreeMap<String, AccountSettings>,
     runtime: Option<qb_core::settings_live::RuntimeSettings>,
+}
+
+fn default_limit_layout() -> String {
+    "stacked".into()
+}
+fn default_limit_text() -> String {
+    "inline".into()
 }
 
 #[derive(Deserialize)]
@@ -447,6 +479,8 @@ async fn read_state(session: &Session, vault: &PaidVault) -> Result<Value, &'sta
     let keys: Vec<_> = keys.iter().map(|key| key_state(&keys, key)).collect();
     Ok(json!({
         "revision":settings.revision,"theme":settings.theme,"language":settings.language,
+        "limit_layout":settings.limit_layout,"limit_text":settings.limit_text,
+        "version":env!("CARGO_PKG_VERSION"),
         "burst_new_sessions":settings.burst_new_sessions,"spread_threshold":settings.spread_threshold,
         "gate_weekly_pct":settings.gate_weekly_pct,"gate_weekly_pct_max":settings.gate_weekly_pct_max,
         "accounts":accounts,"keys":keys,"paid_revision":paid_revision,
@@ -594,7 +628,22 @@ async fn apply(session: &Session, vault: &PaidVault, action: Action) -> Result<(
                 _ => return Err("Invalid account operation"),
             }
         }
-        Action::ResetSettings => (session.reset)(),
+        Action::TrayLimits {
+            revision,
+            limit_layout,
+            limit_text,
+        } => {
+            patch(
+                client,
+                json!({"revision":revision,"limit_layout":limit_layout,"limit_text":limit_text}),
+            )
+            .await?;
+        }
+        Action::ResetSettings => (session.tray)(TrayRequest::ResetAutomation),
+        Action::AddAccount => (session.tray)(TrayRequest::AddAccount),
+        Action::OpenTakeover => (session.tray)(TrayRequest::Takeover),
+        Action::OpenConfig => (session.tray)(TrayRequest::OpenConfig),
+        Action::OpenLogs => (session.tray)(TrayRequest::OpenLogs),
         Action::AddKey {
             paid_revision,
             label,
@@ -709,7 +758,15 @@ async fn api(State(session): State<Arc<Session>>, req: Request) -> Response {
     };
     let vault = PaidVault::new(&home);
     let is_read = matches!(&action, Action::Read);
-    let changed = !matches!(&action, Action::Read | Action::ResetSettings);
+    let changed = !matches!(
+        &action,
+        Action::Read
+            | Action::ResetSettings
+            | Action::AddAccount
+            | Action::OpenTakeover
+            | Action::OpenConfig
+            | Action::OpenLogs
+    );
     if let Err(error) = apply(&session, &vault, action).await {
         return failure(StatusCode::BAD_REQUEST, error);
     }
@@ -797,6 +854,52 @@ mod tests {
         assert!(!token_matches(&headers, "secreT"));
         headers.append("x-qb-session", HeaderValue::from_static("secret"));
         assert!(!token_matches(&headers, "secret"));
+    }
+
+    #[test]
+    fn tray_limits_and_tray_requests_decode_strictly() {
+        assert!(matches!(
+            serde_json::from_str::<Action>(
+                r#"{"action":"tray_limits","revision":"r","limit_layout":"stacked","limit_text":"inline"}"#
+            ),
+            Ok(Action::TrayLimits { .. })
+        ));
+        // Both values are sent together; a half request is not a save.
+        assert!(
+            serde_json::from_str::<Action>(
+                r#"{"action":"tray_limits","revision":"r","limit_layout":"side"}"#
+            )
+            .is_err()
+        );
+        for (wire, expected) in [
+            ("add_account", "AddAccount"),
+            ("open_takeover", "OpenTakeover"),
+            ("open_config", "OpenConfig"),
+            ("open_logs", "OpenLogs"),
+            ("reset_settings", "ResetSettings"),
+        ] {
+            let action =
+                serde_json::from_str::<Action>(&format!(r#"{{"action":"{wire}"}}"#)).unwrap();
+            let name = match action {
+                Action::AddAccount => "AddAccount",
+                Action::OpenTakeover => "OpenTakeover",
+                Action::OpenConfig => "OpenConfig",
+                Action::OpenLogs => "OpenLogs",
+                Action::ResetSettings => "ResetSettings",
+                _ => "other",
+            };
+            assert_eq!(name, expected);
+        }
+        // An older core without the two fields reads as the defaults.
+        let live: LiveSettings = serde_json::from_value(json!({
+            "revision":"new", "theme":"dark", "language":"ko", "burst_new_sessions":5,
+            "spread_threshold":4,"accounts":{}
+        }))
+        .unwrap();
+        assert_eq!(
+            (live.limit_layout.as_str(), live.limit_text.as_str()),
+            ("stacked", "inline")
+        );
     }
 
     #[test]

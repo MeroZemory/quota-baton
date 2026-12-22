@@ -58,6 +58,8 @@ fn presentation(
 ) -> g::Presentation {
     let mut p = g::Presentation {
         core_ok,
+        // 설정을 읽지 않는 렌더는 제품 기본값(한 줄)을 따른다.
+        limits_inline: true,
         ..Default::default()
     };
     if expand || state == Some("expanded") {

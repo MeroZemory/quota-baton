@@ -1255,6 +1255,30 @@ pub fn subscription_lines(a: &Account, now: DateTime<chrono::FixedOffset>) -> Ve
     lines
 }
 
+/// Subscription facts, then what a reached reserve means: the reserve chip
+/// stays short so the account name fits beside it.
+pub fn account_notes(a: &Account, now: DateTime<chrono::FixedOffset>) -> Vec<String> {
+    let mut lines = subscription_lines(a, now);
+    if a.reserve_blocked {
+        let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
+        let floors: Vec<_> = [
+            (if en { "5h" } else { "5시간" }, a.reserve_5h),
+            (if en { "weekly" } else { "주간" }, a.reserve_7d),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(label, n)| format!("{label} {n}%"))
+        .collect();
+        let prefix = if en {
+            "No new requests · Reserve"
+        } else {
+            "새 요청 안 받음 · 예약분"
+        };
+        lines.push(format!("{prefix}  {}", floors.join(" · ")));
+    }
+    lines
+}
+
 fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
     let state = display_state(a);
     let (group, mut chip) = state_style(state);
@@ -1265,10 +1289,10 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
         )
     {
         // D41 (tray-v2 §6.2 rows 10-12): the row looks usable, yet QB refuses
-        // new requests here. Error, credit, pause, limit and auth chips
+        // new requests here (account_notes says so below). Error, credit, pause, limit and auth chips
         // (rows 1-9) say more and stay.
         chip = Some(Chip {
-            text: crate::i18n::static_text("예약분 도달 · 새 요청 안 받음").into(),
+            text: crate::i18n::static_text("예약분 도달").into(),
             tone: Tone::Warn,
         });
     }
@@ -1346,7 +1370,7 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
         name_tooltip: nonempty(a.email.as_deref()).map(clean),
         name,
         plan,
-        subscription_lines: subscription_lines(a, now.with_timezone(&Local).fixed_offset()),
+        subscription_lines: account_notes(a, now.with_timezone(&Local).fixed_offset()),
         outside_note: a
             .outside_used
             .then(|| crate::i18n::static_text("qb 밖에서도 사용 중").to_owned()),
@@ -2956,7 +2980,7 @@ mod tests {
     /// hides an error, credit, pause or limit chip (rows 1-9).
     #[test]
     fn d41_reserve_chip_follows_the_chip_priority() {
-        const RESERVE: &str = "예약분 도달 · 새 요청 안 받음";
+        const RESERVE: &str = "예약분 도달";
         let chip_of = |edit: &dyn Fn(&mut Value)| {
             let mut a = base("a");
             a["windows"] = json!([window("5h", 75., "2026-10-22T00:00:00Z")]);
@@ -3017,8 +3041,13 @@ mod tests {
         let v = view(vec![a.clone()], 0);
         let row = &codex(&v).rows[0];
         let chip = row.chip.as_ref().expect("reserve chip");
-        assert_eq!(chip.text, "예약분 도달 · 새 요청 안 받음");
+        assert_eq!(chip.text, "예약분 도달");
         assert_eq!(chip.tone, Tone::Warn);
+        assert_eq!(
+            row.subscription_lines,
+            ["새 요청 안 받음 · 예약분  5시간 40%"]
+        );
+        assert!(row.accessible_name.contains("새 요청 안 받음"));
         let lines = &row.usage.as_ref().unwrap().lines;
         let five = lines.iter().find(|l| l.window.raw.name == "5h").unwrap();
         let week = lines.iter().find(|l| l.window.raw.name == "7d").unwrap();
@@ -3033,11 +3062,7 @@ mod tests {
         a["windows"] = json!([window("5h", 69., "2026-10-22T00:00:00Z")]);
         let v = view(vec![a], 1);
         let row = &codex(&v).rows[0];
-        assert!(
-            row.chip
-                .as_ref()
-                .is_none_or(|c| c.text != "예약분 도달 · 새 요청 안 받음")
-        );
+        assert!(row.chip.as_ref().is_none_or(|c| c.text != "예약분 도달"));
         let line = &row.usage.as_ref().unwrap().lines[0];
         assert_eq!((line.reserve_floor, line.bar_tone), (None, BarTone::Ok));
     }
@@ -3769,7 +3794,7 @@ mod n10_outside_usage_tests {
                     assert_eq!(row_box.rect.right - row_box.rect.left, 360.);
                     assert!(row_box.more.left >= row_box.name.right);
                     if let Some(chip) = row_box.chip {
-                        assert!(row_box.plan.unwrap().right <= chip.left);
+                        assert!(row_box.plan.unwrap_or(row_box.name).right <= chip.left);
                     }
                     if compact {
                         assert_eq!(row_box.rect.bottom - row_box.rect.top, 44.);

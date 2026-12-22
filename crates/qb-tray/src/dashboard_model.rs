@@ -1355,7 +1355,7 @@ pub fn project(
             crate::i18n::static_text("새 세션 배정 가능").into()
         };
         groups.push(AccountGroup {
-            subscription_lines: v2::subscription_lines(&a.raw, clock.now),
+            subscription_lines: v2::account_notes(&a.raw, clock.now),
             reset_credit_count: a.raw.reset_credits.as_ref().and_then(|i| i.available_count),
             reset_credit_allowed: v2::reset_credit_account_refusal(&a.raw).is_none(),
             reset_credits: crate::client::reset_credits::inventory_line(
@@ -2717,7 +2717,7 @@ fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
                 })
                 .unwrap_or_default();
             UsageTile {
-                subscription_lines: v2::subscription_lines(&a.raw, clock.now),
+                subscription_lines: v2::account_notes(&a.raw, clock.now),
                 reset_credit_count: a.raw.reset_credits.as_ref().and_then(|i| i.available_count),
                 reset_credit_allowed: v2::reset_credit_account_refusal(&a.raw).is_none(),
                 reset_credits: crate::client::reset_credits::inventory_line(

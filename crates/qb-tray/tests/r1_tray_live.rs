@@ -665,6 +665,7 @@ impl Live {
         }
         let extent = (client.bottom - client.top) as f32 / scale;
         let mut p = geometry::Presentation {
+            limits_inline: true,
             offset: frame.offset,
             frozen: geometry::capture_order(&view),
             ..Default::default()

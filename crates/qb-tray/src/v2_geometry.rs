@@ -52,6 +52,10 @@ pub struct Presentation {
     pub credits_body_lines: usize,
     /// Optional scroll within a popup when its contents exceed the scene cap.
     pub popup_offset: f32,
+    /// `[tray] limit_text = "inline"`: each limit's label, remaining, gauge and
+    /// reset time share one line. Off here so fixtures keep the text-above
+    /// layout; the product sets it from config (default on).
+    pub limits_inline: bool,
 }
 impl Default for Presentation {
     fn default() -> Self {
@@ -70,6 +74,7 @@ impl Default for Presentation {
             subtitle_lines: BTreeMap::new(),
             credits_body_lines: 3,
             popup_offset: 0.,
+            limits_inline: false,
         }
     }
 }
@@ -119,6 +124,48 @@ pub struct ResetCreditChoice {
 pub fn text_key(text: &str, size: u8, bold: bool) -> String {
     format!("{size}:{}:{text}", if bold { "b" } else { "r" })
 }
+/// Remaining-quota text painted after a limit's label; geometry sizes it too.
+pub fn remaining_text(window: &v2::WindowMetric) -> String {
+    window.remaining.map_or_else(
+        || crate::i18n::static_text("확인 전").into(),
+        |n| crate::i18n::format("{0}% 남음", &[n.to_string()]),
+    )
+}
+
+/// Gauge columns for one-line limits, shared by every line of a row so the
+/// gauges align. None keeps text above the gauge: the option is off, or the
+/// gauge would be narrower than 48 px (long labels, English, large reset text).
+fn inline_limits(usage: &v2::Usage, p: &Presentation) -> Option<(f32, f32)> {
+    if !p.limits_inline || usage.lines.is_empty() {
+        return None;
+    }
+    let widest = |f: &dyn Fn(&v2::UsageLine) -> f32| usage.lines.iter().map(f).fold(0., f32::max);
+    let label = widest(&|l| advance(p, &l.window.label, 12, false));
+    let rest = widest(&|l| advance(p, &remaining_text(&l.window), 12, true));
+    let reset = widest(&|l| {
+        l.window
+            .reset_text
+            .as_deref()
+            .map_or(0., |s| advance(p, s, 12, false))
+    });
+    let left = 16. + label + 4. + rest + 8.;
+    let right = 344. - if reset > 0. { reset + 8. } else { 0. };
+    (right - left >= 48.).then_some((left, right))
+}
+
+/// Vertical space of a row's limit lines: 26 px per line with text above the
+/// gauge, 22 px per line when they fit on one line.
+fn usage_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
+    row.usage.as_ref().map_or(0., |u| {
+        let extra = u.lines.len().saturating_sub(1) as f32;
+        if inline_limits(u, p).is_some() {
+            22. + extra * 22.
+        } else {
+            30. + extra * 26.
+        }
+    })
+}
+
 fn advance(p: &Presentation, text: &str, size: u8, bold: bool) -> f32 {
     p.text_widths
         .get(&text_key(text, size, bold))
@@ -1065,10 +1112,7 @@ pub fn row_height(row: &v2::AccountRow, disabled_slot: bool) -> f32 {
         + outside_note_height(row, &Presentation::default())
         + reset_credit_height(row, &Presentation::default())
         + forecast_height(row, &Presentation::default())
-        + row
-            .usage
-            .as_ref()
-            .map_or(0., |u| 30. + u.lines.len().saturating_sub(1) as f32 * 26.)
+        + usage_height(row, &Presentation::default())
         + if row.credits.is_some() {
             6. + if matches!(
                 action,
@@ -1143,6 +1187,13 @@ fn forecast_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
         .first()
         .map_or(0., |text| 6. + paragraph_height(p, text, 328.))
 }
+/// Name width that still tells similar accounts apart (about 20 characters).
+const NAME_KEEP: f32 = 150.;
+/// The plan gives way when it would cut the name below NAME_KEEP; the row menu
+/// always lists it. Up to 2 px of shortfall is measuring slack.
+fn plan_beside_name(name: f32, plan: Option<f32>, room: f32) -> Option<f32> {
+    plan.filter(|plan| room - plan - 6. >= name.min(NAME_KEEP) - 2.)
+}
 fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) -> RowBox {
     let disabled_slot = disabled_slot && row.paid.is_none();
     if let Some(reason) = row.excluded_reason
@@ -1150,12 +1201,15 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
     {
         // Allocate reason space first; long identities trim instead of displacing the menu.
         let visible_reason = v2::compact_reason(row);
-        let plan_width = row
-            .plan
-            .as_deref()
-            .map(|plan| advance(p, plan, 12, false).min(60.));
-        let reason_width =
-            advance(p, visible_reason, 12, false).min(304. - 48. - 14. - plan_width.unwrap_or(0.));
+        let reason_full = advance(p, visible_reason, 12, false);
+        let plan_width = plan_beside_name(
+            advance(p, &row.name, 13, false),
+            row.plan
+                .as_deref()
+                .map(|plan| advance(p, plan, 12, false).min(60.)),
+            304. - 8. - reason_full,
+        );
+        let reason_width = reason_full.min(304. - 48. - 14. - plan_width.unwrap_or(0.));
         let reason_left = 320. - reason_width;
         let name_right = (reason_left - 8. - plan_width.map_or(0., |w| w + 6.)).max(16.);
         let plan = plan_width.map(|w| r(name_right + 6., y + 14., name_right + 6. + w, y + 30.));
@@ -1203,6 +1257,8 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
             forecast_height(row, p) - forecast_height(row, &Presentation::default())
                 + reset_credit_height(row, p)
                 - reset_credit_height(row, &Presentation::default())
+                + usage_height(row, p)
+                - usage_height(row, &Presentation::default())
         };
     let rect = r(0., y, WIDTH, y + height);
     let line1 = r(16., y + 10., 352., y + 34.);
@@ -1243,8 +1299,17 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
             rect
         })
     };
-    let plan_width = row.plan.as_deref().map(|s| advance(p, s, 12, false));
     let key_space = if row.paid.is_some() { 17. } else { 0. };
+    let plan_width = row.plan.as_deref().map(|s| advance(p, s, 12, false));
+    let plan_width = if row.paid.is_some() {
+        plan_width
+    } else {
+        plan_beside_name(
+            advance(p, &row.name, 13, !disabled_slot),
+            plan_width,
+            right - 16.,
+        )
+    };
     let name_width = advance(p, &row.name, 13, !disabled_slot)
         .min((right - 16. - key_space - plan_width.map(|w| w + 6.).unwrap_or(0.)).max(0.));
     let name = r(16., line1.top + 3., 16. + name_width, line1.top + 21.);
@@ -1311,9 +1376,10 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
             }
         } else if let Some(u) = &row.usage {
             next += 6.;
-            let lines = u.lines.len().max(1);
+            let inline = inline_limits(u, p);
+            let pitch = if inline.is_some() { 22. } else { 26. };
             for (index, item) in u.lines.iter().enumerate() {
-                let top = next + index as f32 * 26.;
+                let top = next + index as f32 * pitch;
                 let reset_width = item
                     .window
                     .reset_text
@@ -1332,15 +1398,21 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                 );
                 let reset_box =
                     (reset_width > 0.).then(|| r(344. - reset_width, top, 344., top + 16.));
-                let bar_top = top + 20.;
-                let track = r(16., bar_top, 344., bar_top + 4.);
-                let fill = item.window.remaining.filter(|n| *n > 0).map(|n| {
-                    r(
-                        16.,
-                        bar_top,
-                        16. + (328. * f32::from(n) / 100.).round().max(4.),
-                        bar_top + 4.,
-                    )
+                // One line: label and remaining on the left, the gauge centred on
+                // the text line between them and the reset time at the right.
+                let (text, track) = match inline {
+                    Some((left, right)) => (
+                        r(16., top, left - 8., top + 16.),
+                        r(left, top + 6., right, top + 10.),
+                    ),
+                    None => (text, r(16., top + 20., 344., top + 24.)),
+                };
+                let fill = item.window.remaining.filter(|n| *n > 0).map(|n| Rect {
+                    right: track.left
+                        + ((track.right - track.left) * f32::from(n) / 100.)
+                            .round()
+                            .max(4.),
+                    ..track
                 });
                 if index == 0 {
                     usage = Some(text);
@@ -1376,7 +1448,8 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                     fill: None,
                 });
             }
-            next += 24. + lines.saturating_sub(1) as f32 * 26.;
+            // Later lines follow the height these limits really use, 6 px of it above.
+            next += usage_height(row, p) - 6.;
         }
         if let Some(text) = row.forecast_lines.first() {
             next += 6.;
@@ -3260,6 +3333,108 @@ mod tests {
         assert_eq!(
             row.usage_lines[0].fill.unwrap().right - 16.,
             (328_f32 * 75. / 100.).round().max(4.)
+        );
+    }
+    #[test]
+    fn one_line_limits_share_aligned_gauges_and_fall_back_when_narrow() {
+        let mut a = account("a");
+        a["windows"] = json!([
+            {"name":"7d","used_pct":99,"reset_at":"2026-10-26T00:00:00Z"},
+            {"name":"5h","used_pct":25,"reset_at":"2026-10-21T20:00:00Z"}
+        ]);
+        let v = view(vec![a], 1);
+        let above = Scene::build(&v, Presentation::default(), 1000.);
+        let inline = Scene::build(
+            &v,
+            Presentation {
+                limits_inline: true,
+                ..Presentation::default()
+            },
+            1000.,
+        );
+        let (above, row) = (above.row("a").unwrap(), inline.row("a").unwrap());
+        // Two lines: 30 + 26 above the gauge become 22 + 22 on one line.
+        assert_eq!(h(above.rect) - h(row.rect), 12.);
+        let [first, second] = [&row.usage_lines[0], &row.usage_lines[1]];
+        assert_eq!(second.line.top - first.line.top, 22.);
+        for line in [first, second] {
+            // The gauge sits on the text line, after the text and before the reset time.
+            assert_eq!(line.bar.top, line.line.top + 6.);
+            assert_eq!(h(line.bar), 4.);
+            assert!(line.bar.left >= line.line.right + 8.);
+            let reset = line.reset.unwrap();
+            assert!(line.bar.right + 8. <= reset.left + 0.5);
+            assert_eq!(reset.right, 344.);
+            assert!(line.bar.right - line.bar.left >= 48.);
+        }
+        assert_eq!(
+            (first.bar.left, first.bar.right),
+            (second.bar.left, second.bar.right)
+        );
+        // Fill keeps the remaining share of the shorter gauge (75% left on 5h).
+        let width = second.bar.right - second.bar.left;
+        assert_eq!(
+            first.fill.unwrap().right - first.bar.left,
+            (width * 75. / 100.).round().max(4.)
+        );
+        // Text too wide for a 48 px gauge keeps the text-above layout for the row.
+        let mut wide = Presentation {
+            limits_inline: true,
+            ..Presentation::default()
+        };
+        for line in &find_row(&v, "a").unwrap().usage.as_ref().unwrap().lines {
+            wide.text_widths
+                .insert(text_key(&line.window.label, 12, false), 200.);
+        }
+        let fallback = Scene::build(&v, wide, 1000.);
+        let fallback = fallback.row("a").unwrap();
+        assert_eq!(h(fallback.rect), h(above.rect));
+        assert_eq!(
+            fallback.usage_lines[0].bar.top,
+            fallback.usage_lines[0].line.top + 20.
+        );
+    }
+    #[test]
+    fn lines_below_one_line_limits_move_up_with_them() {
+        let mut spent = account("a");
+        spent["windows"] = json!([
+            {"name":"7d","used_pct":100,"reset_at":"2099-01-01T00:00:00Z"},
+            {"name":"5h","used_pct":100,"reset_at":"2099-01-01T00:00:00Z"}
+        ]);
+        let mut seen = [false; 4];
+        for v in [ready_view(), view(vec![credits()], 0), view(vec![spent], 0)] {
+            let one_line = Presentation {
+                limits_inline: true,
+                ..Presentation::default()
+            };
+            let above = Scene::build(&v, Presentation::default(), 1000.);
+            let inline = Scene::build(&v, one_line, 1000.);
+            let (above, inline) = (above.row("a").unwrap(), inline.row("a").unwrap());
+            let saved = h(above.rect) - h(inline.rect);
+            let parts = |row: &RowBox| {
+                [
+                    row.forecast,
+                    row.credits,
+                    row.reset_credit_action.as_ref().map(|b| b.visual),
+                    row.reason,
+                ]
+            };
+            for (index, (a, b)) in parts(above).into_iter().zip(parts(inline)).enumerate() {
+                assert_eq!(a.is_some(), b.is_some());
+                if let (Some(a), Some(b)) = (a, b) {
+                    seen[index] = true;
+                    // The row shrinks by `saved`, so every later line rises by it.
+                    assert_eq!(a.top - b.top, saved);
+                    assert_eq!(h(a), h(b));
+                    assert!(inside(b, inline.rect));
+                    let limits = inline.usage_lines.last().map_or(0., |l| l.line.bottom);
+                    assert!(b.top >= limits + 6.);
+                }
+            }
+        }
+        assert!(
+            seen.iter().filter(|s| **s).count() >= 3,
+            "covered: {seen:?}"
         );
     }
     #[test]
