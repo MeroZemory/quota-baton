@@ -135,6 +135,17 @@ pub(crate) fn catalog_assignable(account: &Account) -> bool {
     account.provider != Provider::Claude || account.plan.as_deref() != Some("free")
 }
 
+/// A draining account takes no new conversation but keeps its own (C7), so
+/// its catalog must stay readable for them, also after a core restart.
+fn catalog_fetchable(account: &Account, existing: bool) -> bool {
+    if existing && account.drain {
+        let mut bound = account.clone();
+        bound.drain = false;
+        return catalog_assignable(&bound);
+    }
+    catalog_assignable(account)
+}
+
 fn model_limited_launch(
     runtime: &crate::account_runtime::AccountRuntime,
     candidates: &[crate::bindings::Candidate],
@@ -1069,6 +1080,56 @@ mod tests {
             assert_eq!(current.account, f.id);
             assert_eq!(current.current_model.as_deref(), Some("common"));
         }
+    }
+
+    /// A restarted core has no catalog in memory. Draining keeps the account's
+    /// own conversations, so they must still be admitted after the restart.
+    #[tokio::test]
+    async fn draining_account_serves_its_own_conversations_after_a_restart() {
+        let (f, info) = model_admission_fixture(false).await;
+        // The conversation has been answered on this account.
+        f.relay
+            .bindings
+            .begin_request(Some(&info.canonical_key), &f.id)
+            .dispatched();
+        f.relay
+            .store
+            .update_metadata(&f.id, |a| a.drain = true)
+            .unwrap();
+        f.relay.catalogs.remove(&f.id).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // A new placement never reads a draining account's catalog.
+        let requests = f.upstream.state.requests().len();
+        assert!(f.relay.launch_catalog(&f.id, false, false).await.is_err());
+        assert_eq!(f.upstream.state.requests().len(), requests);
+        f.relay.catalogs.remove(&f.id).unwrap();
+        f.reply(StatusCode::OK, json!({"models":[{"slug":"common"}]}));
+        assert_eq!(
+            f.relay
+                .admit_data_model(&info, None, deadline)
+                .await
+                .expect("a draining owner must keep serving its conversation")
+                .as_deref(),
+            Some("common")
+        );
+        assert_eq!(f.upstream.state.requests().len(), requests + 1);
+        assert_eq!(
+            f.relay
+                .bindings
+                .current(Some(&info.canonical_key))
+                .as_deref(),
+            Some(f.id.as_str())
+        );
+        // Pause and disable still stop the read, drained or not.
+        for state in [UserState::Paused, UserState::Disabled] {
+            f.relay
+                .store
+                .update_metadata(&f.id, |a| a.user_state = state)
+                .unwrap();
+            f.relay.catalogs.remove(&f.id).unwrap();
+            assert!(f.relay.launch_catalog(&f.id, false, true).await.is_err());
+        }
+        assert_eq!(f.upstream.state.requests().len(), requests + 1);
     }
 
     async fn second_issue_account(f: &Fixture) -> String {
@@ -3222,10 +3283,12 @@ impl RelayState {
             ) {
                 Ok(Some(guard)) => {
                     let owner = CatalogRefreshOwner::new(guard, &self.catalog_changed);
-                    let result =
-                        tokio::time::timeout_at(deadline, self.fetch_launch_catalog(id, version))
-                            .await
-                            .unwrap_or(Err(RefreshFailure::Transport));
+                    let result = tokio::time::timeout_at(
+                        deadline,
+                        self.fetch_launch_catalog(id, version, existing),
+                    )
+                    .await
+                    .unwrap_or(Err(RefreshFailure::Transport));
                     let _ =
                         owner.finish_with_client_version(result, version.map(|v| v.to_string()));
                 }
@@ -3270,6 +3333,7 @@ impl RelayState {
         &self,
         id: &str,
         client_version: Option<super::catalog_client_version::Version>,
+        existing: bool,
     ) -> Result<serde_json::Value, RefreshFailure> {
         let _slot = self
             .catalog_slots
@@ -3286,7 +3350,7 @@ impl RelayState {
             .await
             .map_err(|_| RefreshFailure::Cancelled)?
             .map_err(|_| RefreshFailure::Unauthorized)?;
-        if !catalog_assignable(&before) {
+        if !catalog_fetchable(&before, existing) {
             return Err(RefreshFailure::Cancelled);
         }
         let (mut account, mut tokens) = self
@@ -3298,7 +3362,7 @@ impl RelayState {
             )
             .await
             .map_err(|_| RefreshFailure::Unauthorized)?;
-        if !catalog_assignable(&account) {
+        if !catalog_fetchable(&account, existing) {
             return Err(RefreshFailure::Cancelled);
         }
         let base = match account.provider {
@@ -3313,7 +3377,7 @@ impl RelayState {
             if self.is_draining() {
                 return Err(RefreshFailure::Cancelled);
             }
-            if !catalog_assignable(&account) {
+            if !catalog_fetchable(&account, existing) {
                 return Err(RefreshFailure::Cancelled);
             }
             let mut source_headers = HeaderMap::new();
