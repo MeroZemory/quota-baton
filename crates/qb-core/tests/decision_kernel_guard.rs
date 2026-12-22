@@ -2084,6 +2084,7 @@ const RESERVE_SEAMS: &[(&str, &str)] = &[
         r#"pub(crate) fn movable(
     &self,
     strict: bool,
+    hold_possible: bool,
     hold_secs: u64,
     refreshed: bool,
     now: DateTime<Utc>,
@@ -2091,10 +2092,13 @@ const RESERVE_SEAMS: &[(&str, &str)] = &[
     if strict {
         return false;
     }
+    let beyond_hold = || {
+        self.reset_at
+            .is_none_or(|reset| (reset - now).num_seconds().unsigned_abs() > hold_secs)
+    };
     match self.cause {
-        ReserveCause::Crossed | ReserveCause::Expired => self
-            .reset_at
-            .is_none_or(|reset| (reset - now).num_seconds().unsigned_abs() > hold_secs),
+        ReserveCause::Crossed => !hold_possible || beyond_hold(),
+        ReserveCause::Expired => beyond_hold(),
         ReserveCause::Full => true,
         ReserveCause::Stale => refreshed,
         ReserveCause::Missing => refreshed && self.observed,

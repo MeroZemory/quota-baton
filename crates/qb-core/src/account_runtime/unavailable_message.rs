@@ -60,8 +60,186 @@ pub(crate) struct ClaudeRefusal {
     details: String,
 }
 
+/// Facts behind one local data-plane refusal, logged once (C6.5, D44).
+/// Never holds labels, prompts, session or resume IDs or provider text.
 #[derive(Clone)]
-struct ClaudeRefusalLog(String);
+pub(crate) struct RefusalLog {
+    provider: Provider,
+    answer: &'static str,
+    account: Option<String>,
+    cause: Option<&'static str>,
+    window: Option<&'static str>,
+    reserve: Option<u8>,
+    remaining: Option<f64>,
+    retry_at: Option<DateTime<Utc>>,
+    promo: bool,
+    reasons: String,
+}
+
+impl RefusalLog {
+    /// A Codex refusal. `quota` marks a genuine usage limit as the cause when
+    /// no reserve block applies.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn codex(
+        answer: &'static str,
+        account: Option<&str>,
+        block: Option<&ReserveBlock>,
+        quota: bool,
+        retry_at: Option<DateTime<Utc>>,
+        promo: bool,
+        reasons: String,
+    ) -> Self {
+        Self {
+            provider: Provider::Codex,
+            answer,
+            account: account.map(|id| safe_id(id).to_owned()),
+            cause: block.map(|b| b.cause.as_str()).or(quota.then_some("quota")),
+            window: block.map(ReserveBlock::window),
+            reserve: block.map(|b| b.reserve),
+            remaining: block.and_then(|b| b.remaining),
+            retry_at,
+            promo,
+            reasons,
+        }
+    }
+
+    /// Names a non-reserve cause (`quota`, `auth`) when the caller knows it;
+    /// a reserve block's own cause always wins.
+    pub(crate) fn with_cause(mut self, cause: Option<&'static str>) -> Self {
+        if self.window.is_none() {
+            self.cause = cause.or(self.cause);
+        }
+        self
+    }
+
+    pub(crate) fn attach(self, response: &mut Response) {
+        response.extensions_mut().insert(self);
+    }
+
+    fn take(response: &mut Response, provider: Provider) -> Option<Self> {
+        if response
+            .extensions()
+            .get::<Self>()
+            .is_some_and(|log| log.provider == provider)
+        {
+            response.extensions_mut().remove::<Self>()
+        } else {
+            None
+        }
+    }
+
+    /// The single Codex log point (`RelayState::unavailable`).
+    pub(crate) fn log_codex(response: &mut Response, websocket: bool) {
+        let Some(log) = Self::take(response, Provider::Codex) else {
+            return;
+        };
+        let dash = |value: Option<String>| value.unwrap_or_else(|| "-".into());
+        tracing::warn!(
+            provider = "codex",
+            transport = if websocket { "ws_upgrade" } else { "http" },
+            status = response.status().as_u16(),
+            answer = log.answer,
+            account = %dash(log.account),
+            cause = log.cause.unwrap_or("-"),
+            window = log.window.unwrap_or("-"),
+            reserve = %dash(log.reserve.map(|r| r.to_string())),
+            remaining = %dash(log.remaining.map(|r| format!("{r:.0}"))),
+            retry_at = %dash(log.retry_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))),
+            promo = log.promo,
+            reasons = %log.reasons,
+            "Quota Baton refused request"
+        );
+    }
+}
+
+/// Test helper (D44): the value parses exactly as Codex parses it
+/// (`HeaderValue::to_str`), is bounded and has no trailing punctuation.
+/// Returns the line Codex would render.
+#[cfg(test)]
+pub(crate) fn codex_render(headers: &axum::http::HeaderMap) -> String {
+    let value = headers
+        .get("x-codex-promo-message")
+        .expect("x-codex-promo-message present");
+    let promo = value
+        .to_str()
+        .expect("Codex parses the promo as visible ASCII");
+    assert!(!promo.trim().is_empty());
+    assert!(promo.len() <= 400, "{} bytes", promo.len());
+    assert!(!promo.ends_with(['.', ',']), "{promo}");
+    assert!(promo.starts_with("quota-baton: "), "{promo}");
+    format!("You\u{2019}ve hit your usage limit. {promo}, or try again at \u{2026}")
+}
+
+/// What a Codex in-client explanation says caused the refusal (C6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromoKind {
+    Reserve,
+    MoveGuard,
+    Strict,
+    Limit,
+}
+
+/// Codex renders `x-codex-promo-message` verbatim as
+/// "You've hit your usage limit. {promo}, or try again at {time}." but drops
+/// any value that is not visible ASCII (Codex 0.179.0). English only, at most
+/// 400 bytes, no trailing punctuation (D44).
+pub(crate) fn codex_promo(
+    kind: PromoKind,
+    account: &str,
+    block: Option<&ReserveBlock>,
+) -> Option<String> {
+    let id = safe_id(account);
+    let promo = if kind == PromoKind::Limit {
+        format!(
+            "quota-baton: account {id} reached its usage limit and no other Codex account can take this conversation"
+        )
+    } else {
+        let block = block?;
+        let window = if block.weekly { "weekly" } else { "5-hour" };
+        let reserve = block.reserve;
+        let action = format!(
+            "To use it now, lower its {window} reserve in quota-baton Settings > Subscriptions"
+        );
+        let evidence = match (block.cause, block.remaining) {
+            (ReserveCause::Crossed, Some(_)) => None,
+            (ReserveCause::Full, _) => None,
+            (ReserveCause::Stale, _) => Some("its usage reading is out of date"),
+            (ReserveCause::Expired, _) => Some("it has no usage reading since its reset"),
+            (ReserveCause::Missing | ReserveCause::Crossed, _) => {
+                Some("it has no usage reading yet")
+            }
+        };
+        let clause = match (block.cause, evidence, block.remaining) {
+            (ReserveCause::Full, _, _) => {
+                format!("keeps its whole {window} quota ({reserve}%) in reserve")
+            }
+            (_, Some(evidence), _) => format!(
+                "keeps a {reserve}% {window} reserve and {evidence}, so quota-baton is checking its usage again"
+            ),
+            (_, None, remaining) => format!(
+                "has {:.0}% of its {window} quota left, at or below the {reserve}% you reserved",
+                remaining.unwrap_or_default()
+            ),
+        };
+        let joiner = if evidence.is_some() { ";" } else { ", and" };
+        match kind {
+            PromoKind::Reserve => format!(
+                "quota-baton: account {id} {clause}{joiner} no other Codex account can take this conversation. {action}"
+            ),
+            PromoKind::MoveGuard => format!(
+                "quota-baton: account {id} {clause}; another account is available, but move protection keeps this conversation here for now. {action}"
+            ),
+            PromoKind::Strict => format!(
+                "quota-baton: this conversation is locked to account {id} (strict routing), which {clause}. {action} or change this conversation's routing"
+            ),
+            PromoKind::Limit => unreachable!(),
+        }
+    };
+    (promo.len() <= 400
+        && promo.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && !promo.ends_with(['.', ',']))
+    .then_some(promo)
+}
 
 impl ClaudeRefusal {
     pub(super) fn new(
@@ -95,16 +273,23 @@ impl ClaudeRefusal {
     }
 
     pub(crate) fn attach(self, response: &mut Response) {
-        response
-            .extensions_mut()
-            .insert(ClaudeRefusalLog(self.details));
+        response.extensions_mut().insert(RefusalLog {
+            provider: Provider::Claude,
+            answer: "",
+            account: None,
+            cause: None,
+            window: None,
+            reserve: None,
+            remaining: None,
+            retry_at: None,
+            promo: false,
+            reasons: self.details,
+        });
     }
 
     pub(crate) fn log(response: &mut Response) {
-        if let Some(ClaudeRefusalLog(details)) =
-            response.extensions_mut().remove::<ClaudeRefusalLog>()
-        {
-            tracing::warn!(provider = "claude", status = response.status().as_u16(), reasons = %details, "Quota Baton refused request");
+        if let Some(log) = RefusalLog::take(response, Provider::Claude) {
+            tracing::warn!(provider = "claude", status = response.status().as_u16(), reasons = %log.reasons, "Quota Baton refused request");
         }
     }
 }
@@ -343,7 +528,7 @@ pub(crate) fn reserve_sentence(
         _ => format!("usage is checked again; retry after {}", until.to_rfc3339()),
     };
     format!(
-        "{message}; {account} keeps its {setting} reserve of {}% ({}), so it takes no new requests: {when}. To release it sooner, lower {setting} for this account in config.toml",
+        "{message}; {account} keeps its {setting} reserve of {}% ({}), so it takes no new requests: {when}. To release it sooner, lower {setting} for this account in quota-baton Settings > Subscriptions (or config.toml)",
         block.reserve,
         block.detail()
     )
@@ -645,6 +830,105 @@ mod tests {
         );
         assert!(refusal.message.contains("synthetic-model"));
         assert!(!refusal.details.contains("synthetic-model"));
+    }
+
+    /// D44 T7: every cause, window and kind gives a promo Codex keeps:
+    /// visible ASCII, at most 400 bytes, no trailing `.` or `,`, independent
+    /// of the PC language, and an unsafe id is never echoed.
+    #[test]
+    fn d44_codex_promo_is_ascii_bounded_for_every_cause() {
+        let long = "x".repeat(64);
+        let reset = Utc::now() + Duration::hours(2);
+        for cause in [
+            ReserveCause::Crossed,
+            ReserveCause::Stale,
+            ReserveCause::Missing,
+            ReserveCause::Expired,
+        ] {
+            for weekly in [false, true] {
+                let block = ReserveBlock {
+                    weekly,
+                    cause,
+                    remaining: (cause != ReserveCause::Missing).then_some(99.6),
+                    reserve: 100,
+                    reset_at: Some(reset),
+                    observed: cause != ReserveCause::Missing,
+                };
+                for kind in [
+                    PromoKind::Reserve,
+                    PromoKind::MoveGuard,
+                    PromoKind::Strict,
+                    PromoKind::Limit,
+                ] {
+                    let label = format!("{cause:?} weekly={weekly} {kind:?}");
+                    // The builder has no language input (its signature takes
+                    // none), so a Korean PC gives the same bytes; the second
+                    // call checks it is deterministic.
+                    assert_eq!(
+                        codex_promo(kind, &long, Some(&block)),
+                        codex_promo(kind, &long, Some(&block))
+                    );
+                    {
+                        let promo = codex_promo(kind, &long, Some(&block)).expect(&label);
+                        assert!(promo.len() <= 400, "{label}: {}", promo.len());
+                        assert!(promo.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{label}");
+                        assert!(!promo.ends_with(['.', ',']), "{label}");
+                        assert!(promo.starts_with("quota-baton: "), "{label}");
+                        assert!(promo.contains(&long), "{label}");
+                        let mut headers = axum::http::HeaderMap::new();
+                        headers.insert(
+                            "x-codex-promo-message",
+                            axum::http::HeaderValue::from_str(&promo).unwrap(),
+                        );
+                        codex_render(&headers);
+                        if kind != PromoKind::Limit {
+                            let window = if weekly { "weekly" } else { "5-hour" };
+                            assert!(promo.contains(window), "{label}: {promo}");
+                            assert!(promo.contains("Settings > Subscriptions"), "{label}");
+                        }
+                        match cause {
+                            ReserveCause::Crossed if kind != PromoKind::Limit => assert!(
+                                promo.contains("100% of its")
+                                    && promo.contains("100% you reserved"),
+                                "{label}: {promo}"
+                            ),
+                            ReserveCause::Stale if kind != PromoKind::Limit => {
+                                assert!(promo.contains("usage reading is out of date"))
+                            }
+                            ReserveCause::Missing if kind != PromoKind::Limit => {
+                                assert!(promo.contains("no usage reading yet"))
+                            }
+                            ReserveCause::Expired if kind != PromoKind::Limit => {
+                                assert!(promo.contains("no usage reading since its reset"))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for kind in [PromoKind::Reserve, PromoKind::Strict] {
+                    let promo = codex_promo(kind, "bad id\n\u{d55c}", Some(&block)).unwrap();
+                    assert!(promo.contains("<invalid-id>"), "{promo}");
+                }
+            }
+        }
+        // The rendered incident line (cx-39db1e, weekly 70% left, reserve 70%).
+        let block = ReserveBlock {
+            weekly: true,
+            cause: ReserveCause::Crossed,
+            remaining: Some(70.0),
+            reserve: 70,
+            reset_at: Some(reset),
+            observed: true,
+        };
+        assert_eq!(
+            codex_promo(PromoKind::Reserve, "cx-39db1e", Some(&block)).unwrap(),
+            "quota-baton: account cx-39db1e has 70% of its weekly quota left, at or below the 70% you reserved, and no other Codex account can take this conversation. To use it now, lower its weekly reserve in quota-baton Settings > Subscriptions"
+        );
+        assert!(codex_promo(PromoKind::Reserve, "cx-39db1e", None).is_none());
+        assert_eq!(
+            codex_promo(PromoKind::Limit, "cx-39db1e", None).unwrap(),
+            "quota-baton: account cx-39db1e reached its usage limit and no other Codex account can take this conversation"
+        );
     }
 
     #[test]

@@ -761,7 +761,8 @@ fn d41_reserve_crossing_moves_a_recently_moved_group_back() {
 }
 
 /// D41/A' and E'(3): a crossing whose window resets within the hold bound
-/// holds like a genuine limit, and never moves when the hold is not allowed.
+/// holds like a genuine limit. D44 (F2/F3) replaced "never moves when the
+/// hold is not allowed": a request that cannot wait moves like a far crossing.
 #[test]
 fn d41_reserve_crossing_near_its_reset_holds_instead_of_moving() {
     for weekly in [false, true] {
@@ -778,8 +779,8 @@ fn d41_reserve_crossing_near_its_reset_holds_instead_of_moving() {
             other => panic!("near-reset reserve must hold: {other:?}"),
         }
         assert!(
-            !matches!(d41_next(&table, key, &cs, false, now), Decision::Selected { ref account, .. } if account == "cl-b8da25"),
-            "a near-reset reserve block must not move"
+            matches!(d41_next(&table, key, &cs, false, now), Decision::Selected { ref account, .. } if account == "cl-b8da25"),
+            "D44: a near-reset reserve block that cannot hold moves"
         );
     }
 }

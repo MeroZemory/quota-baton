@@ -604,3 +604,617 @@ async fn r32a_selector_reports_the_actual_catalog_and_strict_anchor_gates() {
     assert!(f.upstream.state.requests().is_empty());
     f.finish().await;
 }
+
+/// D44 T2 (promoted wsdiag `managed_reserve_70_ws_reconnect_moves_to_96_percent_used`):
+/// the incident as it happened moves silently to the eligible account.
+#[tokio::test]
+async fn d44_ws_reserve_with_eligible_alternative_moves_silently() {
+    let (log, _guard) = capture_warnings();
+    let f = Fixture::new(true, true, false).await;
+    let mut original = f.connect().await;
+    assert_eq!(f.current_upstream_identity(), "synthetic-r30-ws-a");
+    let now = chrono::Utc::now();
+    for (a, used, floor) in [(&f.accounts[0], 30, 70), (&f.accounts[1], 96, 0)] {
+        f.relay
+            .store
+            .update_metadata(&a.id, |acct| acct.reserve_7d = floor)
+            .unwrap();
+        f.relay.observability.observe_poll(&a.id,json!({
+      "observed_at":now,"source":"poll","windows":[
+      {"name":"primary","used_pct":10,"observed_at":now,"reset_at":now+chrono::Duration::hours(3)},
+      {"name":"secondary","used_pct":used,"observed_at":now,"reset_at":now+chrono::Duration::days(6)}
+      ]}),true).unwrap();
+    }
+    let create = Message::text(CREATE.replace(MODEL, OLD));
+    require(bounded(original.send(create.clone())).await);
+    assert!(
+        matches!(next(&mut original).await,Message::Close(Some(frame)) if frame.code==1000.into())
+    );
+    assert!(
+        f.upstream
+            .state
+            .messages()
+            .iter()
+            .all(|m| !matches!(m, Message::Text(_) | Message::Binary(_)))
+    );
+    let _ = original.close(None).await;
+    drop(original);
+    bounded(async {
+        while f.relay.inflight_requests.load(Ordering::Acquire) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let mut new = f.connect().await;
+    assert_eq!(f.current_upstream_identity(), "synthetic-r30-ws-b");
+    assert_eq!(
+        f.relay.bindings.current(Some(ROOT)),
+        Some(f.accounts[1].id.clone())
+    );
+    const DONE: &str = r#"{"type":"response.completed","response":{"id":"r30-retry","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}"#;
+    f.upstream.state.push_reply([Message::text(DONE)]);
+    require(bounded(new.send(create.clone())).await);
+    assert_eq!(next(&mut new).await, Message::text(DONE));
+    let frames: Vec<_> = f
+        .upstream
+        .state
+        .messages()
+        .into_iter()
+        .filter(|m| matches!(m, Message::Text(_) | Message::Binary(_)))
+        .collect();
+    assert_eq!(frames, vec![create]);
+    let _ = new.close(None).await;
+    assert!(f.ledger().contains("\"reserve_blocked\""));
+    assert_eq!(refusals(&log).len(), 0, "{}", log.text());
+    f.finish().await;
+}
+
+// ---- D44: in-session reserve refusal (isolated mocks only) ----
+
+#[derive(Clone, Default)]
+struct TestLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for TestLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl TestLog {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Current-thread test runtime: the server tasks log on this thread.
+fn capture_warnings() -> (TestLog, tracing::subscriber::DefaultGuard) {
+    let log = TestLog::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || sink.clone())
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+fn refusals(log: &TestLog) -> Vec<String> {
+    log.text()
+        .lines()
+        .filter(|line| line.contains("Quota Baton refused request"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[track_caller]
+fn field(line: &str, key: &str, value: &str) {
+    assert!(
+        line.contains(&format!("{key}={value}")) || line.contains(&format!("{key}=\"{value}\"")),
+        "{key}={value} missing: {line}"
+    );
+}
+
+impl Fixture {
+    /// Weekly reserve `floor` on account `i`, read `age` ago at `used` percent.
+    fn weekly(
+        &self,
+        i: usize,
+        used: u32,
+        floor: u8,
+        reset: chrono::DateTime<chrono::Utc>,
+        age: chrono::Duration,
+    ) {
+        let id = &self.accounts[i].id;
+        self.relay
+            .store
+            .update_metadata(id, |a| a.reserve_7d = floor)
+            .unwrap();
+        let now = chrono::Utc::now();
+        let at = now - age;
+        self.relay
+            .observability
+            .observe_poll(id, json!({
+                "observed_at":at,"source":"poll","windows":[
+                {"name":"primary","used_pct":10,"observed_at":at,"reset_at":now+chrono::Duration::hours(3)},
+                {"name":"secondary","used_pct":used,"observed_at":at,"reset_at":reset}
+            ]}), true)
+            .unwrap();
+    }
+
+    fn relogin(&self, i: usize) {
+        self.relay
+            .store
+            .update_metadata(&self.accounts[i].id, |a| {
+                a.health = crate::accounts::Health::NeedsRelogin {
+                    reason: "token_revoked".into(),
+                    since: chrono::Utc::now(),
+                };
+            })
+            .unwrap();
+    }
+
+    fn private_labels(&self) {
+        for (i, a) in self.accounts.iter().enumerate() {
+            self.relay
+                .store
+                .update_metadata(&a.id, |a| a.label = format!("private-label-{i}"))
+                .unwrap();
+        }
+    }
+
+    fn ledger(&self) -> String {
+        self.relay.observability.flush().unwrap();
+        std::fs::read_dir(self._home.path().join("ledger"))
+            .map(|dir| {
+                dir.map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A refused upgrade: status, headers and JSON body.
+    async fn refused(&self) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let path = self.token.as_ref().map_or_else(
+            || "/v1/responses".to_owned(),
+            |token| format!("/l/{}/v1/responses", token.expose_secret()),
+        );
+        let mut request =
+            require(format!("ws://{}{path}", self.servers.data_addr).into_client_request());
+        request.headers_mut().insert(
+            "authorization",
+            "Bearer synthetic-r30-ws-client".parse().unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert("session-id", THREAD.parse().unwrap());
+        match bounded_stage("refused upgrade", connect_async(request)).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                let body = response
+                    .body()
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice(b).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                (response.status(), response.headers().clone(), body)
+            }
+            Ok(_) => panic!("upgrade unexpectedly accepted"),
+            Err(_) => panic!("refused upgrade transport failed"),
+        }
+    }
+
+    fn http_completion(&self) -> (session::Session, Completion) {
+        let mut headers = HeaderMap::new();
+        headers.insert("session-id", HeaderValue::from_static(THREAD));
+        let session = session::classify(Provider::Codex, "/v1/responses", &headers, &[]);
+        assert_eq!(session.key.as_deref(), Some(ROOT));
+        let completion = Completion::new(
+            self.relay.observability.clone(),
+            &Method::POST,
+            "/v1/responses",
+            Provider::Codex,
+            &headers,
+        );
+        (session, completion)
+    }
+
+    /// The HTTP request boundary: select, and on refusal the single exit.
+    async fn http_refusal(&self) -> Response {
+        let (session, mut completion) = self.http_completion();
+        let selected = require(
+            self.relay
+                .select_request(
+                    Provider::Codex,
+                    &session,
+                    &mut completion,
+                    Some(OLD),
+                    &BTreeSet::new(),
+                )
+                .await,
+        );
+        assert!(selected.is_none(), "unexpectedly served");
+        self.relay
+            .unavailable(&mut completion, Provider::Codex, false, Some(OLD))
+            .await
+    }
+}
+
+async fn json_body(response: Response) -> serde_json::Value {
+    let body = require(axum::body::to_bytes(response.into_body(), 64 * 1024).await);
+    require(serde_json::from_slice(&body))
+}
+
+async fn wait_idle(f: &Fixture) {
+    bounded(async {
+        while f.relay.inflight_requests.load(Ordering::Acquire) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+/// D44 T1: today's case with nothing else usable. The open socket closes
+/// with 1000 and forwards nothing; the reconnect gets row 14 with the
+/// in-client explanation, and one refusal warning is logged.
+#[tokio::test]
+async fn d44_ws_reserve_without_alternative_explains_reserve_in_codex() {
+    let (log, _guard) = capture_warnings();
+    let f = Fixture::new(true, true, false).await;
+    let mut original = f.connect().await;
+    let reset = chrono::Utc::now() + chrono::Duration::days(6);
+    f.weekly(0, 30, 70, reset, chrono::Duration::zero());
+    f.relogin(1);
+    let create = Message::text(CREATE.replace(MODEL, OLD));
+    require(bounded(original.send(create)).await);
+    assert!(
+        matches!(next(&mut original).await, Message::Close(Some(frame)) if frame.code == 1000.into())
+    );
+    assert!(
+        f.upstream
+            .state
+            .messages()
+            .iter()
+            .all(|m| !matches!(m, Message::Text(_) | Message::Binary(_)))
+    );
+    let _ = original.close(None).await;
+    drop(original);
+    wait_idle(&f).await;
+    let (status, headers, body) = f.refused().await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["type"], "usage_limit_reached", "{body}");
+    assert_eq!(body["error"]["resets_at"], reset.timestamp(), "{body}");
+    let line = crate::account_runtime::codex_render(&headers);
+    for expected in [
+        f.accounts[0].id.as_str(),
+        "70% of its weekly quota left",
+        "70% you reserved",
+        "no other Codex account",
+        "Settings > Subscriptions",
+    ] {
+        assert!(line.contains(expected), "{expected}: {line}");
+    }
+    let retry: i64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!(retry > 0);
+    let lines = refusals(&log);
+    assert_eq!(lines.len(), 1, "{}", log.text());
+    field(&lines[0], "provider", "codex");
+    field(&lines[0], "transport", "ws_upgrade");
+    field(&lines[0], "answer", "reserve");
+    field(&lines[0], "cause", "crossed");
+    field(&lines[0], "window", "7d");
+    field(&lines[0], "reserve", "70");
+    field(&lines[0], "remaining", "70");
+    field(&lines[0], "promo", "true");
+    assert!(
+        f.upstream
+            .state
+            .messages()
+            .iter()
+            .all(|m| !matches!(m, Message::Text(_)))
+    );
+    f.finish().await;
+}
+
+/// D44 T3: the same refusal at the HTTP request boundary.
+#[tokio::test]
+async fn d44_http_reserve_without_alternative_carries_promo() {
+    let (log, _guard) = capture_warnings();
+    let f = Fixture::new(false, true, false).await;
+    let reset = chrono::Utc::now() + chrono::Duration::days(6);
+    f.weekly(0, 30, 70, reset, chrono::Duration::zero());
+    f.relogin(1);
+    let response = f.http_refusal().await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let line = crate::account_runtime::codex_render(response.headers());
+    assert!(
+        line.contains(&f.accounts[0].id) && line.contains("70% you reserved"),
+        "{line}"
+    );
+    assert!(response.headers().get("retry-after").is_some());
+    let body = json_body(response).await;
+    assert_eq!(body["error"]["type"], "usage_limit_reached");
+    assert_eq!(body["error"]["resets_at"], reset.timestamp());
+    let lines = refusals(&log);
+    assert_eq!(lines.len(), 1, "{}", log.text());
+    field(&lines[0], "transport", "http");
+    field(&lines[0], "answer", "reserve");
+    f.finish().await;
+}
+
+/// D44 T4: a refused move off a reserve-blocked source names move
+/// protection; the retry is the earlier of the reset and the guard's end.
+/// The guard state is set on the request as the selector records it.
+#[tokio::test]
+async fn d44_move_guard_refusal_names_move_protection() {
+    let (log, _guard) = capture_warnings();
+    let f = Fixture::new(false, true, false).await;
+    let now = chrono::Utc::now();
+    f.weekly(
+        0,
+        30,
+        70,
+        now + chrono::Duration::days(6),
+        chrono::Duration::zero(),
+    );
+    let guard_end = now + chrono::Duration::minutes(10);
+    let (_, mut completion) = f.http_completion();
+    completion.record.outcome = "move_guard_hold".into();
+    completion.move_guard_source = Some((f.accounts[0].id.clone(), guard_end));
+    let response = f
+        .relay
+        .unavailable(&mut completion, Provider::Codex, false, Some(OLD))
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let line = crate::account_runtime::codex_render(response.headers());
+    assert!(
+        line.contains("move protection") && line.contains(&f.accounts[0].id),
+        "{line}"
+    );
+    let body = json_body(response).await;
+    let resets = body["error"]["resets_at"].as_i64().unwrap();
+    assert!((resets - guard_end.timestamp()).abs() <= 2, "{body}");
+    let lines = refusals(&log);
+    assert_eq!(lines.len(), 1, "{}", log.text());
+    field(&lines[0], "answer", "move_guard");
+    f.finish().await;
+}
+
+/// D44 T5: a strict anchor blocked by its reserve never moves and says so.
+#[tokio::test]
+async fn d44_strict_reserve_refusal_names_strict_routing() {
+    let (log, _guard) = capture_warnings();
+    let f = Fixture::new(false, true, true).await;
+    f.weekly(
+        0,
+        30,
+        70,
+        chrono::Utc::now() + chrono::Duration::days(6),
+        chrono::Duration::zero(),
+    );
+    let response = f.http_refusal().await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let line = crate::account_runtime::codex_render(response.headers());
+    assert!(
+        line.contains("locked to account") && line.contains("strict routing"),
+        "{line}"
+    );
+    assert!(line.contains(&f.accounts[0].id), "{line}");
+    assert_eq!(
+        f.relay.bindings.current(Some(ROOT)),
+        Some(f.accounts[0].id.clone())
+    );
+    let lines = refusals(&log);
+    assert_eq!(lines.len(), 1, "{}", log.text());
+    field(&lines[0], "answer", "strict");
+    f.finish().await;
+}
+
+/// D44 T6: only an out-of-date reading blocks and the usage poll fails
+/// (the fake upstream serves no usage): a short retry that says why.
+#[tokio::test]
+async fn d44_stale_reserve_refusal_says_reading_out_of_date() {
+    let (log, _guard) = capture_warnings();
+    let f = Fixture::new(false, true, false).await;
+    f.weekly(
+        0,
+        20,
+        70,
+        chrono::Utc::now() + chrono::Duration::days(6),
+        chrono::Duration::hours(2),
+    );
+    f.relogin(1);
+    let response = f.http_refusal().await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let line = crate::account_runtime::codex_render(response.headers());
+    assert!(line.contains("usage reading is out of date"), "{line}");
+    let body = json_body(response).await;
+    let seconds = body["error"]["resets_in_seconds"].as_i64().unwrap();
+    assert!((5..=60).contains(&seconds), "{body}");
+    let lines = refusals(&log);
+    assert_eq!(lines.len(), 1, "{}", log.text());
+    field(&lines[0], "cause", "stale");
+    f.finish().await;
+}
+
+/// D44 T9: one warning per Codex refusal, with per-account reasons and no
+/// session id, resume id or account label.
+#[tokio::test]
+async fn d44_every_codex_refusal_logs_reasons_without_identities() {
+    let now = chrono::Utc::now();
+    for case in ["reserve", "move_guard", "no_usable"] {
+        let (log, _guard) = capture_warnings();
+        let f = Fixture::new(false, true, false).await;
+        f.private_labels();
+        let response = match case {
+            "reserve" => {
+                f.weekly(
+                    0,
+                    30,
+                    70,
+                    now + chrono::Duration::days(6),
+                    chrono::Duration::zero(),
+                );
+                f.relogin(1);
+                f.http_refusal().await
+            }
+            "move_guard" => {
+                f.weekly(
+                    0,
+                    30,
+                    70,
+                    now + chrono::Duration::days(6),
+                    chrono::Duration::zero(),
+                );
+                let (_, mut completion) = f.http_completion();
+                completion.record.outcome = "move_guard_hold".into();
+                completion.move_guard_source = Some((
+                    f.accounts[0].id.clone(),
+                    now + chrono::Duration::minutes(10),
+                ));
+                f.relay
+                    .unavailable(&mut completion, Provider::Codex, false, Some(OLD))
+                    .await
+            }
+            _ => {
+                f.relogin(0);
+                f.relogin(1);
+                f.http_refusal().await
+            }
+        };
+        let status = response.status();
+        assert_eq!(
+            status,
+            if case == "no_usable" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            },
+            "{case}"
+        );
+        // A caller's Claude log hook is a no-op for Codex: still one line.
+        let mut response = response;
+        crate::account_runtime::ClaudeRefusal::log(&mut response);
+        let lines = refusals(&log);
+        assert_eq!(lines.len(), 1, "{case}: {}", log.text());
+        let line = &lines[0];
+        field(line, "provider", "codex");
+        field(line, "transport", "http");
+        field(line, "status", &status.as_u16().to_string());
+        field(line, "answer", case);
+        if case == "no_usable" {
+            field(line, "account", "-");
+            field(line, "retry_at", "-");
+            field(line, "promo", "false");
+        } else {
+            field(line, "account", &f.accounts[0].id);
+            field(line, "promo", "true");
+            assert!(line.contains("retry_at=20"), "{line}");
+        }
+        for account in &f.accounts {
+            assert!(
+                line.contains(&format!("{} ", account.id))
+                    || line.contains(&format!("{}:", account.id)),
+                "{line}"
+            );
+        }
+        assert!(line.contains("[gate="), "{line}");
+        assert!(!line.contains(THREAD), "{line}");
+        assert!(!line.contains("private-label"), "{line}");
+        f.finish().await;
+    }
+}
+
+/// D44 T10 (F2): a crossed reserve whose reset is 30 s away cannot be held
+/// within the 10 s upgrade budget, so the upgrade moves instead of refusing.
+#[tokio::test]
+async fn d44_ws_reserve_reset_in_30s_moves_instead_of_refusing() {
+    let (log, _guard) = capture_warnings();
+    let f = Fixture::new(true, true, false).await;
+    let now = chrono::Utc::now();
+    f.weekly(
+        0,
+        30,
+        70,
+        now + chrono::Duration::seconds(30),
+        chrono::Duration::zero(),
+    );
+    f.weekly(
+        1,
+        96,
+        0,
+        now + chrono::Duration::days(6),
+        chrono::Duration::zero(),
+    );
+    let mut socket = f.connect().await;
+    assert_eq!(f.current_upstream_identity(), "synthetic-r30-ws-b");
+    assert_eq!(
+        f.relay.bindings.current(Some(ROOT)),
+        Some(f.accounts[1].id.clone())
+    );
+    assert!(f.ledger().contains("\"reserve_blocked\""));
+    assert_eq!(refusals(&log).len(), 0, "{}", log.text());
+    let _ = socket.close(None).await;
+    f.finish().await;
+}
+
+/// D44 T10b (control): over HTTP the same crossing still holds for the
+/// reset; the reset takes effect during the hold and the owner serves.
+#[tokio::test]
+async fn d44_http_reserve_reset_in_30s_still_holds() {
+    let f = Fixture::new(false, true, false).await;
+    let now = chrono::Utc::now();
+    f.weekly(
+        0,
+        30,
+        70,
+        now + chrono::Duration::seconds(3),
+        chrono::Duration::zero(),
+    );
+    f.weekly(
+        1,
+        96,
+        0,
+        now + chrono::Duration::days(6),
+        chrono::Duration::zero(),
+    );
+    let relay = f.relay.clone();
+    let owner = f.accounts[0].id.clone();
+    let reset = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Scripted usage after the reset: a new window at 0% used.
+        let now = chrono::Utc::now();
+        relay
+            .observability
+            .observe_poll(&owner, json!({
+                "observed_at":now,"source":"poll","windows":[
+                {"name":"primary","used_pct":0,"observed_at":now,"reset_at":now+chrono::Duration::hours(5)},
+                {"name":"secondary","used_pct":0,"observed_at":now,"reset_at":now+chrono::Duration::days(7)}
+            ]}), true)
+            .unwrap();
+    });
+    let (session, mut completion) = f.http_completion();
+    let selected = tokio::time::timeout(
+        Duration::from_secs(20),
+        f.relay.select_request(
+            Provider::Codex,
+            &session,
+            &mut completion,
+            Some(OLD),
+            &BTreeSet::new(),
+        ),
+    )
+    .await
+    .expect("hold ends within its bound");
+    require(reset.await);
+    let selected = require(selected).expect("the owner serves after its reset");
+    assert_eq!(selected.id, f.accounts[0].id);
+    assert_eq!(
+        f.relay.bindings.current(Some(ROOT)),
+        Some(f.accounts[0].id.clone())
+    );
+    assert!(!f.ledger().contains("\"reserve_blocked\""));
+    f.finish().await;
+}

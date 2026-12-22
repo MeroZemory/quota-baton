@@ -10,7 +10,9 @@ mod selection;
 pub(crate) use selection::RuntimeUnavailableEvidence;
 mod model_catalog;
 mod unavailable_message;
-pub(crate) use unavailable_message::ClaudeRefusal;
+#[cfg(test)]
+pub(crate) use unavailable_message::codex_render;
+pub(crate) use unavailable_message::{ClaudeRefusal, RefusalLog};
 mod wait_admission;
 mod wait_owner;
 mod wait_proof;
@@ -3762,7 +3764,8 @@ impl AccountRuntime {
                     Some((&account, "reserve", Some(&block), until)),
                 )
                 .await;
-            let mut response = reserve_limit_response(provider, websocket, &refusal.message, until);
+            let mut response =
+                reserve_limit_response(provider, websocket, &refusal.message, until, None);
             refusal.attach(&mut response);
             return Some(response);
         }
@@ -3772,7 +3775,30 @@ impl AccountRuntime {
             until,
             &format!("quota-baton: no usable {} account now", provider.as_str()),
         );
-        Some(reserve_limit_response(provider, websocket, &message, until))
+        let promo = unavailable_message::codex_promo(
+            unavailable_message::PromoKind::MoveGuard,
+            &account.id,
+            Some(&block),
+        );
+        let mut response =
+            reserve_limit_response(provider, websocket, &message, until, promo.as_deref());
+        let reasons = unavailable_message::reserve_sentence(
+            &account.id,
+            &block,
+            until,
+            &self.unavailable_message(provider, model, rejections).await,
+        );
+        RefusalLog::codex(
+            "move_guard",
+            Some(&account.id),
+            Some(&block),
+            false,
+            Some(until),
+            promo.is_some(),
+            reasons,
+        )
+        .attach(&mut response);
+        Some(response)
     }
 
     /// Only the authorized strict anchor can supply this limit response.
@@ -3829,7 +3855,7 @@ impl AccountRuntime {
                     )
                     .await;
                 let mut response =
-                    reserve_limit_response(provider, websocket, &refusal.message, until);
+                    reserve_limit_response(provider, websocket, &refusal.message, until, None);
                 refusal.attach(&mut response);
                 return Some(response);
             }
@@ -3839,7 +3865,30 @@ impl AccountRuntime {
                 until,
                 &format!("quota-baton: strict account {} is not serving", account.id),
             );
-            return Some(reserve_limit_response(provider, websocket, &message, until));
+            let promo = unavailable_message::codex_promo(
+                unavailable_message::PromoKind::Strict,
+                &account.id,
+                Some(&block),
+            );
+            let mut response =
+                reserve_limit_response(provider, websocket, &message, until, promo.as_deref());
+            let reasons = unavailable_message::reserve_sentence(
+                &account.id,
+                &block,
+                until,
+                &self.unavailable_message(provider, model, rejections).await,
+            );
+            RefusalLog::codex(
+                "strict",
+                Some(&account.id),
+                Some(&block),
+                false,
+                Some(until),
+                promo.is_some(),
+                reasons,
+            )
+            .attach(&mut response);
+            return Some(response);
         }
         let Health::Cooling {
             reason: HealthReason::Quota,
@@ -3870,6 +3919,18 @@ impl AccountRuntime {
             let mut response = Response::new(Body::from(cache.body));
             *response.status_mut() = cache.status;
             *response.headers_mut() = cache.headers;
+            if provider == Provider::Codex {
+                RefusalLog::codex(
+                    "strict",
+                    Some(&account.id),
+                    None,
+                    true,
+                    Some(*until),
+                    false,
+                    self.unavailable_message(provider, model, rejections).await,
+                )
+                .attach(&mut response);
+            }
             response
         } else {
             let mut error = if provider == Provider::Codex {
@@ -3889,6 +3950,23 @@ impl AccountRuntime {
             let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
             if let Some(refusal) = refusal {
                 refusal.attach(&mut response);
+            } else if provider == Provider::Codex {
+                let promo = unavailable_message::codex_promo(
+                    unavailable_message::PromoKind::Limit,
+                    &account.id,
+                    None,
+                );
+                insert_promo(&mut response, provider, promo.as_deref());
+                RefusalLog::codex(
+                    "strict",
+                    Some(&account.id),
+                    None,
+                    true,
+                    Some(*until),
+                    promo.is_some(),
+                    self.unavailable_message(provider, model, rejections).await,
+                )
+                .attach(&mut response);
             }
             response
         };
@@ -3946,22 +4024,38 @@ impl AccountRuntime {
                 // A cached, exact-model exhausted window can block an otherwise
                 // Ready row too. Combine concurrent holds per account before
                 // taking the earliest recovery across entitled accounts.
-                let replay = std::iter::once(&a.health).chain(volatile.get(&a.id)).any(|health| {
-                    matches!(health, Health::Cooling { reason: HealthReason::Quota | HealthReason::Auth, until, scope }
-                        if *until > now && (scope == "account" || model.is_some_and(|m| scope == &format!("model:{m}"))))
-                });
-                let priority = replay || quota.is_some();
-                cooling.push((*a, until, replay, priority));
+                let cooling_for = |reason: HealthReason| {
+                    std::iter::once(&a.health).chain(volatile.get(&a.id)).any(|health| {
+                        matches!(health, Health::Cooling { reason: r, until, scope }
+                            if *r == reason && *until > now && (scope == "account" || model.is_some_and(|m| scope == &format!("model:{m}"))))
+                    })
+                };
+                let genuine = cooling_for(HealthReason::Quota);
+                let auth = cooling_for(HealthReason::Auth);
+                let replay = genuine || auth;
+                // Auth cooling keeps its place in the earliest-retry order
+                // (row 14), but C6.5 explains only a genuine usage limit
+                // (native or reconstructed) as one.
+                let limit = genuine || quota.is_some();
+                let priority = replay || limit;
+                let cause = if limit {
+                    Some("quota")
+                } else if auth {
+                    Some("auth")
+                } else {
+                    None
+                };
+                cooling.push((*a, until, replay, priority, limit, cause));
             }
             if self.probing(&a.id)
                 || ((a.auth_probe_pending || a.auth_failures > 0) && a.health == Health::Ready)
             {
-                cooling.push((*a, now + Duration::seconds(1), false, false));
+                cooling.push((*a, now + Duration::seconds(1), false, false, false, None));
             }
             // D41/B': a reserve block ends by itself like a genuine limit, so it
             // is answered as row 14, but never with a cached genuine body.
             if let Some((until, block)) = self.reserve_until(a, model, now) {
-                cooling.push((*a, until, false, true));
+                cooling.push((*a, until, false, true, false, None));
                 reserve_blocks.insert(a.id.clone(), (until, block));
             } else if provider == Provider::Claude
                 && rejections.get(&a.id) == Some(&"reserve")
@@ -3974,7 +4068,7 @@ impl AccountRuntime {
         // Display metadata comes from this branch's existing operational holds,
         // never a second eligibility or gate evaluation by the formatter.
         let mut until_by_account = BTreeMap::new();
-        for (account, until, _, _) in &cooling {
+        for (account, until, _, _, _, _) in &cooling {
             until_by_account
                 .entry(account.id.clone())
                 .and_modify(|value: &mut DateTime<Utc>| *value = (*value).max(*until))
@@ -4002,16 +4096,26 @@ impl AccountRuntime {
             |refusal| refusal.message.clone(),
         );
         if !cooling.is_empty() {
-            // Genuine native or reconstructed quota limits precede non-quota
-            // fallback cooling. Within that group, use the earliest entitled
-            // recovery; only a native selected account can replay its body.
-            cooling.sort_by_key(|(_, until, replay, priority)| (!*priority, *until, !*replay));
-            let (a, until, replay, _) = cooling[0];
+            // Genuine native or reconstructed quota limits, auth cooling and
+            // reserves precede other fallback cooling. Within that group, use
+            // the earliest entitled recovery; only a native selected account
+            // can replay its body.
+            cooling
+                .sort_by_key(|(_, until, replay, priority, _, _)| (!*priority, *until, !*replay));
+            let (a, until, replay, _, limit, cause) = cooling[0];
+            let reserve_block = reserve_blocks.get(&a.id).map(|(_, block)| block);
             if provider != Provider::Claude
-                && let Some((_, block)) = reserve_blocks.get(&a.id)
+                && let Some(block) = reserve_block
             {
                 message = unavailable_message::reserve_sentence(&a.id, block, until, &message);
             }
+            // C6.5: a reserve or a genuine limit explains itself in Codex; an
+            // auth-probe or other non-limit hold carries no promo.
+            let kind = match (reserve_block, limit) {
+                (Some(_), _) => Some(unavailable_message::PromoKind::Reserve),
+                (None, true) => Some(unavailable_message::PromoKind::Limit),
+                (None, false) => None,
+            };
             let seconds = (until - Utc::now()).num_seconds().max(1);
             let mut result = if !websocket
                 && replay
@@ -4020,11 +4124,43 @@ impl AccountRuntime {
                 let mut r = Response::new(Body::from(cache.body));
                 *r.status_mut() = cache.status;
                 *r.headers_mut() = cache.headers;
+                if provider == Provider::Codex {
+                    RefusalLog::codex(
+                        if limit { "limit" } else { "hold" },
+                        Some(&a.id),
+                        None,
+                        false,
+                        Some(until),
+                        false,
+                        message.clone(),
+                    )
+                    .with_cause(cause)
+                    .attach(&mut r);
+                }
                 r
             } else {
-                let mut response = synthesized_limit(provider, &message, until, seconds);
+                let promo = kind
+                    .and_then(|kind| unavailable_message::codex_promo(kind, &a.id, reserve_block));
+                let mut response =
+                    synthesized_limit(provider, &message, until, seconds, promo.as_deref());
                 if let Some(refusal) = refusal {
                     refusal.attach(&mut response);
+                } else if provider == Provider::Codex {
+                    RefusalLog::codex(
+                        match kind {
+                            Some(unavailable_message::PromoKind::Reserve) => "reserve",
+                            Some(_) => "limit",
+                            None => "hold",
+                        },
+                        Some(&a.id),
+                        reserve_block,
+                        false,
+                        Some(until),
+                        promo.is_some(),
+                        message.clone(),
+                    )
+                    .with_cause(if reserve_block.is_some() { None } else { cause })
+                    .attach(&mut response);
                 }
                 response
             };
@@ -4054,6 +4190,9 @@ impl AccountRuntime {
             let mut response = (StatusCode::BAD_REQUEST, Json(error)).into_response();
             if let Some(refusal) = refusal {
                 refusal.attach(&mut response);
+            } else if provider == Provider::Codex {
+                RefusalLog::codex("no_usable", None, None, false, None, false, message)
+                    .attach(&mut response);
             }
             response
         }
@@ -4070,13 +4209,28 @@ fn synthesized_limit(
     message: &str,
     until: DateTime<Utc>,
     seconds: i64,
+    promo: Option<&str>,
 ) -> Response {
     let error = if provider == Provider::Codex {
         json!({"error":{"type":"usage_limit_reached","message":message,"resets_at":until.timestamp(),"resets_in_seconds":seconds}})
     } else {
         json!({"type":"error","error":{"type":"rate_limit_error","message":message}})
     };
-    (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+    insert_promo(&mut response, provider, promo);
+    response
+}
+
+/// C6.5: the one server text Codex shows for `usage_limit_reached`. Codex
+/// only; the builder already guarantees a visible-ASCII value.
+fn insert_promo(response: &mut Response, provider: Provider, promo: Option<&str>) {
+    if provider == Provider::Codex
+        && let Some(value) = promo.and_then(|p| HeaderValue::from_str(p).ok())
+    {
+        response
+            .headers_mut()
+            .insert("x-codex-promo-message", value);
+    }
 }
 
 /// The synthesized C6.2 limit shape; a reserve block never replays a body.
@@ -4085,9 +4239,10 @@ fn reserve_limit_response(
     _websocket: bool,
     message: &str,
     until: DateTime<Utc>,
+    promo: Option<&str>,
 ) -> Response {
     let seconds = (until - Utc::now()).num_seconds().max(1);
-    let mut result = synthesized_limit(provider, message, until, seconds);
+    let mut result = synthesized_limit(provider, message, until, seconds, promo);
     result.headers_mut().insert(
         "retry-after",
         HeaderValue::from_str(&seconds.to_string()).unwrap(),

@@ -1157,6 +1157,8 @@ impl BindingTable {
                 pinned: None,
                 request_bytes: 0,
                 hold_timed_out: false,
+                // A launch never waits for a reset (D44).
+                hold_allowed: false,
                 // A launch has no request pre-poll; keep its earlier rule.
                 refreshed: true,
                 now,

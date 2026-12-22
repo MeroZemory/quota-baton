@@ -766,11 +766,39 @@ impl RelayState {
                 .accounts
                 .unavailable_message(provider, model, rejections)
                 .await;
-            native_error(status, provider, error_type, &message)
+            let mut response = native_error(status, provider, error_type, &message);
+            let answer = if error_type == "account_move_guard" {
+                "move_guard_policy"
+            } else {
+                "policy"
+            };
+            crate::account_runtime::RefusalLog::codex(
+                answer, None, None, false, None, false, message,
+            )
+            .attach(&mut response);
+            response
         }
     }
 
+    /// Every local data-plane refusal; Codex logs here once (C6.5, D44),
+    /// Claude keeps its call-site `ClaudeRefusal::log`.
     async fn unavailable(
+        &self,
+        completion: &mut Completion,
+        provider: Provider,
+        websocket: bool,
+        model: Option<&str>,
+    ) -> Response {
+        let mut response = self
+            .unavailable_inner(completion, provider, websocket, model)
+            .await;
+        if provider == Provider::Codex {
+            crate::account_runtime::RefusalLog::log_codex(&mut response, websocket);
+        }
+        response
+    }
+
+    async fn unavailable_inner(
         &self,
         completion: &mut Completion,
         provider: Provider,

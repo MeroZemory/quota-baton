@@ -36,6 +36,9 @@ pub(super) struct RebindContext<'a> {
     pub pinned: Option<&'a str>,
     pub request_bytes: u64,
     pub hold_timed_out: bool,
+    /// The request can still wait for a reset (C7 reset hold). False on a
+    /// launch and after a hold was refused or ended (D44).
+    pub hold_allowed: bool,
     /// This request already refreshed usage (see `Observations::refreshed`).
     pub refreshed: bool,
     pub now: DateTime<Utc>,
@@ -284,6 +287,7 @@ impl BindingTable {
                     .filter(|proof| {
                         proof.block().movable(
                             plan.settings.mode == crate::routing::Mode::Strict,
+                            cx.hold_allowed,
                             plan.settings.reset_wait_secs,
                             cx.refreshed,
                             cx.now,
@@ -1069,6 +1073,7 @@ mod tests {
             pinned: None,
             request_bytes: 0,
             hold_timed_out: false,
+            hold_allowed: true,
             refreshed: false,
             now,
             label: "forced",
@@ -1175,6 +1180,7 @@ mod tests {
                 pinned: None,
                 request_bytes: 0,
                 hold_timed_out: false,
+                hold_allowed: true,
                 refreshed: false,
                 now,
                 label: caller_label,

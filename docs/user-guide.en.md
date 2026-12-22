@@ -221,6 +221,8 @@ For file-based configuration, under `[accounts."<account-id>"]` in `config.toml`
 
 If you set a reserve, the proxy checks that limit before routing requests. The proxy stops using the account at the reserve or if it can’t verify the current balance. It treats an idle window as full when the last known reset has passed or a fresh snapshot shows no active window. In-flight requests, delayed usage reports and usage outside quota-baton can still reduce the balance below the reserve.
 
+If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (quota-baton Settings > Subscriptions in the tray).
+
 ## Optional Claude API fallback on Windows
 
 If you want Claude Code to keep working after subscriptions run out, choose **Add Claude API key** in the tray. The key appears under Claude with its own status and estimated daily spend. It starts off. Enter a daily limit in USD and confirm paid use to enable it. This permission covers existing and new conversations. A long conversation can be expensive to send again. Each new request tries subscriptions first. Sessions pinned to an account and sessions in `strict` mode cannot switch to a paid key.

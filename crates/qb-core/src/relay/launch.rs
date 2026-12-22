@@ -617,6 +617,15 @@ mod tests {
     }
     impl Fixture {
         async fn new() -> Self {
+            Self::build(false).await
+        }
+
+        /// D44: usage polls also go to the scripted upstream.
+        async fn with_usage_fake() -> Self {
+            Self::build(true).await
+        }
+
+        async fn build(usage: bool) -> Self {
             let base = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .unwrap()
@@ -645,6 +654,9 @@ mod tests {
             let upstream = ScriptedUpstream::start().await.unwrap();
             let mut config = Config::default();
             config.upstream.codex_base = upstream.url.clone();
+            if usage {
+                config.upstream.codex_usage_base = upstream.url.clone();
+            }
             let obs = Arc::new(Observability::new(&home, None).unwrap());
             let relay = Arc::new(
                 RelayState::new(store, &config, obs, Arc::new(DebugPins::default())).unwrap(),
@@ -1757,6 +1769,140 @@ mod tests {
             .expect("a reserved owner must not strand an implicit resume");
         assert_eq!(resumed.account, second);
         assert_eq!(resumed.model.as_deref(), Some("common"));
+    }
+
+    /// D44 T11 (F3): a launch cannot wait for a reset, so a crossed reserve
+    /// 30 s before its reset moves a resume instead of refusing it.
+    #[tokio::test]
+    async fn d44_resume_within_reserve_reset_window_moves() {
+        let f = Fixture::new().await;
+        let second = second_issue_account(&f).await;
+        for id in [&f.id, &second] {
+            warm_issue_catalog(&f, id, &["common"]).await;
+        }
+        let first = f
+            .relay
+            .issue_launch(
+                LaunchRequest {
+                    account_pref: Some(f.id.clone()),
+                    ..issue_request(Some("common"))
+                },
+                10200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.account, f.id);
+        let pin = f
+            .relay
+            .launch_tokens
+            .get_or_pin(issued_handle(&first))
+            .unwrap();
+        let now = chrono::Utc::now();
+        f.relay
+            .bindings
+            .resolve_launch(
+                Some(&pin.metadata().binding_anchor_key),
+                Some("codex:d44-near-reset"),
+                now,
+            )
+            .unwrap();
+        drop(pin);
+        for (id, used, floor, reset) in [
+            (&f.id, 30, 70, now + chrono::Duration::seconds(30)),
+            (&second, 50, 0, now + chrono::Duration::days(4)),
+        ] {
+            f.relay
+                .store
+                .update_metadata(id, |a| a.reserve_7d = floor)
+                .unwrap();
+            f.relay.observability.observe_poll(id, json!({
+                "observed_at":now, "source":"poll", "windows":[
+                    {"name":"primary","used_pct":12,"observed_at":now,"reset_at":now+chrono::Duration::hours(4)},
+                    {"name":"secondary","used_pct":used,"observed_at":now,"reset_at":reset}
+                ]
+            }),true).unwrap();
+        }
+        let resumed = f
+            .relay
+            .issue_launch(
+                LaunchRequest {
+                    resume_id: Some("d44-near-reset".into()),
+                    ..issue_request(None)
+                },
+                10200,
+            )
+            .await
+            .expect("a near-reset reserve must not refuse a resume (not PolicyBlocked)");
+        assert_eq!(resumed.account, second);
+    }
+
+    /// D44 T12 (settles F5): the only owner keeps a 70% weekly reserve and
+    /// its last reading is 2 h old (20% used). By intent the resume reads
+    /// usage once and stays on the owner. If launch has no usage pre-poll
+    /// the resume is refused and F5 is confirmed.
+    #[tokio::test]
+    #[ignore = "F5 confirmed: launch has no usage pre-poll"]
+    async fn f5_resume_with_stale_reserve_owner_and_no_alternative() {
+        let f = Fixture::with_usage_fake().await;
+        warm_issue_catalog(&f, &f.id, &["common"]).await;
+        let first = f
+            .relay
+            .issue_launch(issue_request(Some("common")), 10200)
+            .await
+            .unwrap();
+        let pin = f
+            .relay
+            .launch_tokens
+            .get_or_pin(issued_handle(&first))
+            .unwrap();
+        let now = chrono::Utc::now();
+        f.relay
+            .bindings
+            .resolve_launch(
+                Some(&pin.metadata().binding_anchor_key),
+                Some("codex:f5-stale-owner"),
+                now,
+            )
+            .unwrap();
+        drop(pin);
+        f.relay
+            .store
+            .update_metadata(&f.id, |a| a.reserve_7d = 70)
+            .unwrap();
+        let at = now - chrono::Duration::hours(2);
+        f.relay.observability.observe_poll(&f.id, json!({
+            "observed_at":at, "source":"poll", "windows":[
+                {"name":"primary","used_pct":12,"observed_at":at,"reset_at":now+chrono::Duration::hours(4)},
+                {"name":"secondary","used_pct":20,"observed_at":at,"reset_at":now+chrono::Duration::days(4)}
+            ]
+        }),true).unwrap();
+        let reset = now.timestamp();
+        f.reply(
+            StatusCode::OK,
+            json!({"rate_limit": {
+                "primary_window": {"used_percent": 12, "limit_window_seconds": 18000,
+                    "reset_at": reset + 4 * 3600},
+                "secondary_window": {"used_percent": 20, "limit_window_seconds": 604800,
+                    "reset_at": reset + 4 * 86400}
+            }}),
+        );
+        let before = f.upstream.state.requests().len();
+        let resumed = f
+            .relay
+            .issue_launch(
+                LaunchRequest {
+                    resume_id: Some("f5-stale-owner".into()),
+                    ..issue_request(None)
+                },
+                10200,
+            )
+            .await;
+        let polls = f.upstream.state.requests().len() - before;
+        let resumed = resumed.unwrap_or_else(|error| {
+            panic!("F5: resume refused ({error:?}) after {polls} upstream calls")
+        });
+        assert_eq!(resumed.account, f.id);
+        assert_eq!(polls, 1, "one usage GET");
     }
 
     #[tokio::test]

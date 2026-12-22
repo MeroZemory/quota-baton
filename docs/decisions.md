@@ -1114,3 +1114,16 @@ The weekly placement threshold ranks destinations. A reserve protects capacity f
 Check the owner's reserve before reusing its model catalog or taking the resume shortcut. Keep its session metadata for model selection. Use ordinary C7 destination selection and final admission, including catalog, consent, strict policy and move protection. A refusal must not trigger automatic retries or release a reserve.
 
 Let users change the ordinary weekly threshold in Conversation routing. Save it with the settings revision and publish the validated pair of ordinary and near-reset values to the next placement. Leave existing sessions alone. Use the actual refusal evidence for the local explanation and log. Never forward a provider error body as a launch diagnostic.
+
+<a id="d44"></a>
+## D44. Explain an in-session refusal inside the client (2026-12-22)
+
+Incident 2026-12-21: a running codex-qb conversation on cx-39db1e (weekly 70% left, reserve 70%) got "You've hit your usage limit. Try again at Dec 27th 11:20 AM" for every turn. QB had sent row 14 with a reserve sentence in `error.message`, but Codex never shows that field for `usage_limit_reached`. The user could not tell that their own reserve was the cause and closed the conversation. User direction (2026-12-22): build and release the in-session explanation, simple and true to the intent.
+
+Decisions:
+- Move first. A crossed reserve holds only when the request can wait for its reset. On a WebSocket upgrade beyond the 10-second budget, on launch or resume, and after a hold that ended early, it moves under the ordinary move guard. Before this, a reset 10–60 s away refused a WebSocket turn or gave a resume "check the routing policy".
+- When nothing can take the conversation because of a reserve or a genuine usage limit, the Codex row 14 answer that QB synthesizes carries `x-codex-promo-message`, the one server text Codex 0.179.0 renders for a usage limit. It names the account, the cause and the action. Other row 14 holds (an auth probe, or auth, payment or rate cooling) carry no header and are logged as `answer=hold`, so an auth problem is never described as a usage limit. The status, error type, reset time and replay rules are unchanged. A 400 or a spend-limit code would show the text too, but each relabels a quota stop. The 400 also lets queued turns fail at once.
+- The in-Codex text is English: Codex drops a header value that is not visible ASCII. QB-rendered surfaces (launch output, Claude refusals, the tray) keep the PC language.
+- Every local data-plane refusal is logged with per-account reasons, for Codex as for Claude.
+
+Not changed (user decisions pending): the move guard may still keep a conversation on a reserve-blocked account while another is eligible (F1), and a reserve on an account that was never read never moves it (F4). Evidence: `.sandbox/research/launch-refusal-explain/formal-check.md`, `in-session-design.md`.

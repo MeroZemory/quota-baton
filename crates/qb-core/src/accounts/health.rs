@@ -772,9 +772,13 @@ impl ReserveBlock {
     /// hold, and stale or missing evidence moves only after this request has
     /// refreshed usage and the evidence is still insufficient (`refreshed`);
     /// missing evidence also needs a quota reading to exist at all.
+    /// D44: a crossing near its reset holds only when the request can wait
+    /// for it (`hold_possible`); otherwise it moves like a far crossing.
+    /// The post-reset reporting lag (`Expired`) still never moves near reset.
     pub(crate) fn movable(
         &self,
         strict: bool,
+        hold_possible: bool,
         hold_secs: u64,
         refreshed: bool,
         now: DateTime<Utc>,
@@ -782,10 +786,13 @@ impl ReserveBlock {
         if strict {
             return false;
         }
+        let beyond_hold = || {
+            self.reset_at
+                .is_none_or(|reset| (reset - now).num_seconds().unsigned_abs() > hold_secs)
+        };
         match self.cause {
-            ReserveCause::Crossed | ReserveCause::Expired => self
-                .reset_at
-                .is_none_or(|reset| (reset - now).num_seconds().unsigned_abs() > hold_secs),
+            ReserveCause::Crossed => !hold_possible || beyond_hold(),
+            ReserveCause::Expired => beyond_hold(),
             ReserveCause::Full => true,
             ReserveCause::Stale => refreshed,
             ReserveCause::Missing => refreshed && self.observed,
@@ -2160,7 +2167,7 @@ pub(crate) mod tests {
             observed,
         };
         for refreshed in [false, true] {
-            let movable = |b: ReserveBlock, strict| b.movable(strict, 60, refreshed, now);
+            let movable = |b: ReserveBlock, strict| b.movable(strict, true, 60, refreshed, now);
             assert!(movable(
                 block(ReserveCause::Crossed, Some(3600), true),
                 false
@@ -2183,6 +2190,15 @@ pub(crate) mod tests {
             ));
             assert!(movable(block(ReserveCause::Full, None, true), false));
             assert!(!movable(block(ReserveCause::Full, None, true), true));
+            // D44 (F2/F3): a near crossing that cannot wait moves; strict and
+            // the post-reset reporting lag still never move near the reset.
+            let no_hold = |b: ReserveBlock, strict| b.movable(strict, false, 60, refreshed, now);
+            assert!(no_hold(block(ReserveCause::Crossed, Some(30), true), false));
+            assert!(!no_hold(block(ReserveCause::Crossed, Some(30), true), true));
+            assert!(!no_hold(
+                block(ReserveCause::Expired, Some(-30), true),
+                false
+            ));
             // M1: stale or missing evidence moves only after this request's
             // usage refresh left it insufficient.
             assert_eq!(
