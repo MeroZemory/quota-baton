@@ -5,11 +5,11 @@
 
 **[한국어 사용자 안내서](docs/user-guide.md)** · [English user guide](docs/user-guide.en.md)
 
-**Keep coding in the same conversation.** When you hit a limit, this local proxy for Codex CLI and Claude Code can automatically switch accounts without changing providers or models.
+**Keep coding in the same conversation.** This local proxy for Codex CLI and Claude Code normally keeps each conversation on one account, preserving its prompt cache. When you hit a limit, it can switch to another of your accounts without changing providers or models.
 
 Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install)
 
-Double-click the Windows tray icon for **Overview**. Here, `dana` hits its five-hour limit. `test-harness` continues on `team`. Click screenshots to enlarge.
+Double-click the Windows tray icon for **Overview**. Here, `dana` hits its five-hour limit and `test-harness` continues on `team`.
 
 <a href="docs/assets/ui-overview-light.png?raw=1">
   <picture>
@@ -18,12 +18,12 @@ Double-click the Windows tray icon for **Overview**. Here, `dana` hits its five-
   </picture>
 </a>
 
-Click once to check remaining quota.
+Click the tray icon once to check remaining quota.
 
 <p align="center">
   <a href="docs/assets/ui-flyout-light.png?raw=1"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-flyout-dark.png">
-    <img width="380" src="docs/assets/ui-flyout-light.png" alt="Windows tray with five-hour and weekly balances, reset times, account menus and Settings.">
+    <img width="380" src="docs/assets/ui-flyout-light.png" alt="Windows tray. Each account shows its five-hour and weekly limits on one line each, with remaining quota, a gauge and the reset time.">
   </picture></a>
 </p>
 
@@ -50,7 +50,21 @@ This **Usage** chart shows 19 hours of anonymized activity.
 
 </details>
 
-- Switching can cost extra tokens on a cache miss. quota-baton [limits repeat switches](docs/user-guide.en.md#how-repeated-switches-are-limited). Interrupted replies may require a retry.
+<details>
+<summary>See the settings</summary>
+
+<a href="docs/assets/ui-settings-light.png?raw=1">
+  <picture>
+    <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="docs/assets/ui-settings-narrow-dark.png">
+    <source media="(max-width: 767px)" srcset="docs/assets/ui-settings-narrow-light.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-settings-dark.png">
+    <img src="docs/assets/ui-settings-light.png" alt="Settings lists one setting per line with its current value: tray layout, language, reserves, conversation spreading, account sign-in, costs, reset credits and emergency stop.">
+  </picture>
+</a>
+
+</details>
+
+- Switching can cost extra tokens, so quota-baton [limits repeat switches](docs/user-guide.en.md#how-repeated-switches-are-limited). Interrupted replies may need a retry.
 - [Reserve quota](docs/user-guide.en.md#leave-quota-for-other-work) per account. [Claude API fallback](docs/user-guide.en.md#optional-claude-api-fallback-on-windows) and paid Codex credits are off by default. [Codex can still spend credits](docs/user-guide.en.md#paid-credits-in-codex).
 
 <details>
