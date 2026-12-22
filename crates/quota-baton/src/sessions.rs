@@ -451,12 +451,34 @@ impl Store {
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         self.probes_with_recorded_homes(source, threads, initial, &[])
     }
+    /// Reopening a completed share changes no file, so other homes are asked
+    /// only about these conversations.
+    fn resume_probes(
+        &self,
+        source: &Path,
+        threads: &[String],
+        initial: &[PathBuf],
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        self.probes_using(source, threads, initial, &[], |home| {
+            discovery::conversation_catalog(home, threads)
+        })
+    }
     fn probes_with_recorded_homes(
         &self,
         source: &Path,
         threads: &[String],
         initial: &[PathBuf],
         recorded: &[PathBuf],
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        self.probes_using(source, threads, initial, recorded, discovery::catalog)
+    }
+    fn probes_using(
+        &self,
+        source: &Path,
+        threads: &[String],
+        initial: &[PathBuf],
+        recorded: &[PathBuf],
+        catalog_of: impl Fn(&Path) -> Result<discovery::Catalog>,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         let mut homes = vec![source.to_owned(), self.target.clone()];
         // Recovery may have removed active rows before moving paginated names.
@@ -468,7 +490,7 @@ impl Store {
             if homes.contains(&canonical) {
                 continue;
             }
-            let catalog = discovery::catalog(&canonical)?;
+            let catalog = catalog_of(&canonical)?;
             let mut found = false;
             for id in threads {
                 if catalog.threads.contains_key(id) {
@@ -691,9 +713,17 @@ fn stale_plan(store: &Store, catalog: &discovery::Catalog, id: &str) -> Result<V
 }
 
 fn ensure_readable_inventory(homes: &[PathBuf], seeds: &BTreeSet<String>) -> Result<()> {
+    ensure_readable_inventory_using(homes, seeds, discovery::catalog)
+}
+
+fn ensure_readable_inventory_using(
+    homes: &[PathBuf],
+    seeds: &BTreeSet<String>,
+    catalog_of: impl Fn(&Path) -> Result<discovery::Catalog>,
+) -> Result<()> {
     let catalogs = homes
         .iter()
-        .map(|h| discovery::catalog(h))
+        .map(|h| catalog_of(h))
         .collect::<Result<Vec<_>>>()?;
     let mut related = seeds.clone();
     loop {
@@ -1002,6 +1032,14 @@ fn check_new_link(
 }
 
 fn verify_links(entry: &Import, growth: bool) -> Result<()> {
+    verify_links_using(entry, growth, discovery::catalog)
+}
+
+fn verify_links_using(
+    entry: &Import,
+    growth: bool,
+    catalog_of: impl Fn(&Path) -> Result<discovery::Catalog>,
+) -> Result<()> {
     for link in &entry.files {
         guard::safe_path(&entry.source_home, &link.source)?;
         guard::safe_path(&entry.target_home, &link.target)?;
@@ -1021,9 +1059,10 @@ fn verify_links(entry: &Import, growth: bool) -> Result<()> {
             );
         }
     }
-    ensure_readable_inventory(
+    ensure_readable_inventory_using(
         &[entry.source_home.clone(), entry.target_home.clone()],
         &entry.threads.iter().cloned().collect(),
+        catalog_of,
     )?;
     for id in &entry.threads {
         ensure!(
@@ -2140,13 +2179,17 @@ fn resume_in_target(store: &Store, id: &str, previous_owner: Option<&Path>) -> R
             .flat_map(|f| [f.source.clone(), f.target.clone()])
             .filter(|p| p.exists())
             .collect::<Vec<_>>();
-        let (homes, names) = store.probes(&entry.source_home, &entry.threads, &names)?;
+        let (homes, names) = store.resume_probes(&entry.source_home, &entry.threads, &names)?;
         let _guards = guard::probe_decoded(&homes, &entry.threads, &names)?;
-        verify_links(entry, false)?;
+        verify_links_using(entry, false, |home| {
+            discovery::conversation_catalog(home, &entry.threads)
+        })?;
         return Ok(true);
     }
     if db::thread_path(&store.target, id)?.is_some() {
-        let mut catalog = discovery::catalog(&store.target)?;
+        // Only this conversation's files matter here. The home can hold
+        // thousands of others, and reading them delayed every resume.
+        let mut catalog = discovery::conversation_catalog(&store.target, &[id.to_owned()])?;
         // Q already owns this row. Bypass only import provider eligibility in
         // this disposable catalog; retain chain/path validation and writer probes.
         // Historical CPA ancestors are valid local history, not new imports.

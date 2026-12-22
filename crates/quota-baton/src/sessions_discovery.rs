@@ -336,12 +336,21 @@ fn physical_id(path: &Path) -> Option<String> {
     valid_id(id).then(|| id.to_ascii_lowercase())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rollout headers opened on this thread. Scans of 32 or more names read on
+    /// worker threads and are not counted here.
+    pub(crate) static HEADERS_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_meta(
     directory: &crate::sessions_guard::HeaderDirectory,
     path: &Path,
     relative: PathBuf,
     physical: String,
 ) -> Result<Rollout> {
+    #[cfg(test)]
+    HEADERS_OPENED.with(|count| count.set(count.get() + 1));
     let opened = crate::sessions_guard::open_header(directory, path)?;
     crate::sessions_progress::phase(
         crate::sessions_progress::Phase::Header,
@@ -497,8 +506,8 @@ struct HeaderJob {
     compressed: bool,
 }
 
-fn read_jobs(jobs: &[HeaderJob]) -> Result<Vec<Result<Rollout>>> {
-    let read = |job: &HeaderJob| {
+fn read_jobs(jobs: &[&HeaderJob]) -> Result<Vec<Result<Rollout>>> {
+    let read = |job: &&HeaderJob| {
         read_meta(
             &job.directory,
             &job.path,
@@ -536,6 +545,96 @@ fn read_jobs(jobs: &[HeaderJob]) -> Result<Vec<Result<Rollout>>> {
 }
 
 fn scan_catalog(home: PathBuf) -> Result<Catalog> {
+    let (mut result, jobs) = list_rollouts(home)?;
+    read_headers(&mut result, &jobs.iter().collect::<Vec<_>>())?;
+    Ok(result)
+}
+
+/// The conversations in `ids` with every history and fork ancestor, opening
+/// only their own rollouts. The state database names each conversation's active
+/// file; file names locate history segments and extra copies of the same record,
+/// so alias and conflict checks see what the full catalog would. Falls back to
+/// the full catalog when the database cannot place a conversation of the graph.
+pub(crate) fn conversation_catalog(home: &Path, ids: &[String]) -> Result<Catalog> {
+    crate::sessions_progress::check()?;
+    ensure!(ordinary(home)?.is_dir(), "원본 홈이 폴더가 아닙니다");
+    let home = fs::canonicalize(home)?;
+    match located_catalog(&home, ids)? {
+        Some(found) => Ok(found),
+        None => catalog(&home),
+    }
+}
+
+fn located_catalog(home: &Path, ids: &[String]) -> Result<Option<Catalog>> {
+    // An unreadable or absent database locates nothing; only then do we scan.
+    if !crate::sessions_db::has_threads(home).unwrap_or(false) {
+        return Ok(None);
+    }
+    let (mut result, jobs) = list_rollouts(home.to_owned())?;
+    let mut threads: Vec<(String, bool)> = ids
+        .iter()
+        .map(|id| (id.to_ascii_lowercase(), true))
+        .collect();
+    let mut known = BTreeSet::new();
+    let mut read = BTreeSet::new();
+    let mut segments = BTreeSet::new();
+    while !threads.is_empty() || !segments.is_empty() {
+        let mut active = Vec::new();
+        for (thread, requested) in std::mem::take(&mut threads) {
+            if !known.insert(thread.clone()) {
+                continue;
+            }
+            let Ok(row) = crate::sessions_db::thread_path(home, &thread) else {
+                return Ok(None);
+            };
+            let Some(row) = row else {
+                // Neither a row nor a file name: this home does not hold it.
+                if requested && jobs.iter().all(|job| job.physical != thread) {
+                    continue;
+                }
+                return Ok(None);
+            };
+            let Some(physical) = resolve_rollout_path(home, &row)
+                .ok()
+                .and_then(|path| physical_id(&path))
+            else {
+                return Ok(None);
+            };
+            segments.insert(physical.clone());
+            active.push((thread, physical));
+        }
+        let wanted: BTreeSet<String> = std::mem::take(&mut segments)
+            .into_iter()
+            .filter(|physical| read.insert(physical.clone()))
+            .collect();
+        let batch: Vec<_> = jobs
+            .iter()
+            .filter(|job| wanted.contains(&job.physical))
+            .collect();
+        read_headers(&mut result, &batch)?;
+        // A row whose file belongs to another conversation places nothing.
+        if active.iter().any(|(thread, physical)| {
+            !result
+                .all()
+                .any(|item| item.thread == *thread && item.physical == *physical)
+        }) {
+            return Ok(None);
+        }
+        for item in result.all().filter(|item| wanted.contains(&item.physical)) {
+            segments.extend(item.history_base.clone());
+            if let Some(parent) = &item.forked_from
+                && parent != &item.thread
+            {
+                threads.push((parent.clone(), false));
+            }
+        }
+        segments.retain(|physical| !read.contains(physical));
+    }
+    Ok(Some(result))
+}
+
+/// Every rollout name in the home, without opening any of the files.
+fn list_rollouts(home: PathBuf) -> Result<(Catalog, Vec<HeaderJob>)> {
     let mut result = Catalog {
         home: home.clone(),
         rollouts: BTreeMap::new(),
@@ -598,7 +697,11 @@ fn scan_catalog(home: PathBuf) -> Result<Catalog> {
             }
         }
     }
-    for (job, parsed) in jobs.iter().zip(read_jobs(&jobs)?) {
+    Ok((result, jobs))
+}
+
+fn read_headers(result: &mut Catalog, jobs: &[&HeaderJob]) -> Result<()> {
+    for (job, parsed) in jobs.iter().zip(read_jobs(jobs)?) {
         let physical = job.physical.clone();
         let item = match parsed {
             Ok(item) => item,
@@ -628,7 +731,7 @@ fn scan_catalog(home: PathBuf) -> Result<Catalog> {
         }
         result.rollouts.insert(physical, item);
     }
-    Ok(result)
+    Ok(())
 }
 
 impl Catalog {

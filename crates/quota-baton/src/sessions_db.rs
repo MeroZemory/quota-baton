@@ -726,6 +726,14 @@ pub(crate) fn threads(home: &Path) -> Result<Vec<ThreadInfo>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// True when this home's database can say whether it holds a conversation.
+pub(crate) fn has_threads(home: &Path) -> Result<bool> {
+    let Some(db) = readonly(&home.join(STATE))? else {
+        return Ok(false);
+    };
+    Ok(schema(&db, "threads")?.is_some())
+}
+
 pub(crate) fn thread_path(home: &Path, id: &str) -> Result<Option<PathBuf>> {
     let Some(db) = readonly(&home.join(STATE))? else {
         return Ok(None);

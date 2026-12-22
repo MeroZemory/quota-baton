@@ -146,10 +146,13 @@ fn catalog_fetchable(account: &Account, existing: bool) -> bool {
     catalog_assignable(account)
 }
 
+/// `owner` is the bound account of a resume when only a limit blocks it for
+/// this model. It is outside `entitlements`, because it is no destination.
 fn model_limited_launch(
     runtime: &crate::account_runtime::AccountRuntime,
     candidates: &[crate::bindings::Candidate],
     entitlements: &crate::bindings::LaunchEntitlements,
+    owner: Option<&str>,
     model: Option<&str>,
 ) -> Option<LaunchError> {
     let model = model?;
@@ -157,10 +160,11 @@ fn model_limited_launch(
     let entitled: Vec<_> = candidates
         .iter()
         .filter(|c| {
-            catalog_assignable(&c.account)
-                && entitlements
-                    .get(&c.account.id)
-                    .is_some_and(|models| models.contains(model))
+            owner == Some(c.account.id.as_str())
+                || (catalog_assignable(&c.account)
+                    && entitlements
+                        .get(&c.account.id)
+                        .is_some_and(|models| models.contains(model)))
         })
         .collect();
     if entitled.is_empty() {
@@ -569,6 +573,7 @@ mod tests {
     use std::{fs, path::Path};
 
     mod handover_tests;
+    mod limited_owner;
     mod r30_acceptance;
     mod scoped_issue_tests;
 
@@ -1237,17 +1242,30 @@ mod tests {
         ];
         let entitlements = BTreeMap::from([(f.id.clone(), BTreeSet::from(["special".into()]))]);
         assert!(
-            matches!(model_limited_launch(&f.relay.accounts, &rows, &entitlements, Some("special")),
+            matches!(model_limited_launch(&f.relay.accounts, &rows, &entitlements, None, Some("special")),
             Some(LaunchError::ModelLimited { reset_at, .. }) if reset_at == reset)
         );
         // An applicable hold is required; a different model cannot block this one.
         quota_hold(&mut rows[0].account, Some("different"), reset);
         assert!(
-            model_limited_launch(&f.relay.accounts, &rows, &entitlements, Some("special"))
-                .is_none()
+            model_limited_launch(
+                &f.relay.accounts,
+                &rows,
+                &entitlements,
+                None,
+                Some("special")
+            )
+            .is_none()
         );
         assert!(
-            model_limited_launch(&f.relay.accounts, &rows, &entitlements, Some("absent")).is_none()
+            model_limited_launch(
+                &f.relay.accounts,
+                &rows,
+                &entitlements,
+                None,
+                Some("absent")
+            )
+            .is_none()
         );
     }
 
@@ -1897,12 +1915,11 @@ mod tests {
         assert_eq!(resumed.account, second);
     }
 
-    /// D44 T12 (settles F5): the only owner keeps a 70% weekly reserve and
-    /// its last reading is 2 h old (20% used). By intent the resume reads
-    /// usage once and stays on the owner. If launch has no usage pre-poll
-    /// the resume is refused and F5 is confirmed.
+    /// D44 T12 (F5), settled by D45: the only owner keeps a 70% weekly reserve
+    /// and its last reading is 2 h old (20% used). Launch has no usage
+    /// pre-poll; the conversation reopens on its owner, and its first request
+    /// refreshes the reading under the ordinary request rules.
     #[tokio::test]
-    #[ignore = "F5 confirmed: launch has no usage pre-poll"]
     async fn f5_resume_with_stale_reserve_owner_and_no_alternative() {
         let f = Fixture::with_usage_fake().await;
         warm_issue_catalog(&f, &f.id, &["common"]).await;
@@ -1937,16 +1954,6 @@ mod tests {
                 {"name":"secondary","used_pct":20,"observed_at":at,"reset_at":now+chrono::Duration::days(4)}
             ]
         }),true).unwrap();
-        let reset = now.timestamp();
-        f.reply(
-            StatusCode::OK,
-            json!({"rate_limit": {
-                "primary_window": {"used_percent": 12, "limit_window_seconds": 18000,
-                    "reset_at": reset + 4 * 3600},
-                "secondary_window": {"used_percent": 20, "limit_window_seconds": 604800,
-                    "reset_at": reset + 4 * 86400}
-            }}),
-        );
         let before = f.upstream.state.requests().len();
         let resumed = f
             .relay
@@ -1963,7 +1970,7 @@ mod tests {
             panic!("F5: resume refused ({error:?}) after {polls} upstream calls")
         });
         assert_eq!(resumed.account, f.id);
-        assert_eq!(polls, 1, "one usage GET");
+        assert_eq!(polls, 0, "launch reads no usage");
     }
 
     #[tokio::test]
@@ -2987,33 +2994,63 @@ impl RelayState {
                 .map(|info| info.account.as_str()),
             deadline,
             |id, existing| async move {
-                let mut catalog = self
-                    .launch_catalog(&id, false, existing)
-                    .await
-                    .map_err(|_| ())?;
-                // A cached menu predating a new model is not a current denial.
-                // Refresh only a missing explicit pick, inside the SAME issue
-                // budget; this never bypasses destination admission or D30.
-                if refresh_missing_catalog
-                    && explicit_model.is_some_and(|model| {
-                        !catalog.supported().contains(model)
-                            && !self.catalogs.is_model_denied(&id, model).unwrap_or(true)
-                    })
-                {
-                    catalog = self
-                        .launch_catalog(&id, true, existing)
-                        .await
-                        .map_err(|_| ())?;
-                }
-                let mut supported = catalog.supported().clone();
-                supported
-                    .retain(|model| !self.catalogs.is_model_denied(&id, model).unwrap_or(true));
-                Ok(supported)
+                let wanted = explicit_model.filter(|_| refresh_missing_catalog);
+                self.issue_menu(&id, existing, wanted).await
             },
         )
         .await?
         .into_iter()
         .collect();
+        // D45: when only a limit blocks the bound owner, the conversation may
+        // reopen on it. The owner stays out of `entitlements`, so selection of a
+        // destination is unchanged; its menu is requested only without one.
+        let limited_owner = prior.as_ref().filter(|info| {
+            !bound_usable
+                && candidates.iter().any(|c| {
+                    c.account.id == info.account
+                        && c.account.only_quota_can_block(
+                            effective.as_deref(),
+                            self.bindings
+                                .existing_placement(Some(&info.canonical_key), &info.account),
+                            chrono::Utc::now(),
+                        )
+                })
+        });
+        let owner_menu = if let Some(info) = limited_owner {
+            let pinned = self
+                .bindings
+                .routing_plan(Some(&info.canonical_key))
+                .settings
+                .mode
+                == crate::routing::Mode::Strict;
+            let destination = !pinned
+                && candidates.iter().any(|c| {
+                    c.account.id != info.account
+                        && entitlements.get(&c.account.id).is_some_and(|menu| {
+                            effective.as_ref().is_none_or(|model| menu.contains(model))
+                        })
+                        && self
+                            .bindings
+                            .account_dispatch_eligible(c, effective.as_deref())
+                });
+            // Keep half of what is left for placement and the reply.
+            let now = tokio::time::Instant::now();
+            let fetch_until =
+                (!destination).then(|| now + deadline.saturating_duration_since(now) / 2);
+            self.limited_owner_menu(&info.account, explicit_model, fetch_until)
+                .await
+        } else {
+            None
+        };
+        // Without any menu, the model this conversation already runs on is
+        // still the owner's; it can explain a limit but not reopen anything.
+        let limited_owner = limited_owner
+            .filter(|info| match (&owner_menu, effective.as_ref()) {
+                (Some(menu), Some(model)) => menu.contains(model),
+                (None, Some(model)) => info.current_model.as_ref() == Some(model),
+                (_, None) => false,
+            })
+            .map(|info| info.account.clone());
         let (refreshed, sources, observed, store_evidence, runtime_evidence, excluded) = self
             .candidates_with_evidence(
                 Provider::Codex,
@@ -3033,6 +3070,18 @@ impl RelayState {
         );
         *operation.report() = Some(report);
         candidates = refreshed;
+        // A usable account whose menu could not be read. Its failure, not the
+        // owner's limit, is what a retry can fix.
+        let unverified = prior.as_ref().is_some_and(|info| {
+            candidates.iter().any(|c| {
+                c.account.id != info.account
+                    && catalog_assignable(&c.account)
+                    && !entitlements.contains_key(&c.account.id)
+                    && self
+                        .bindings
+                        .account_dispatch_eligible(c, effective.as_deref())
+            })
+        });
         // Even a model-less selection must have a known catalog. Keep the bound
         // account for authoritative resume handling, never silently force it away.
         candidates.retain(|c| {
@@ -3056,6 +3105,7 @@ impl RelayState {
             &self.accounts,
             &candidates,
             &entitlements,
+            limited_owner.as_deref(),
             admission_model.as_deref(),
         );
         let box_scope = box_authority
@@ -3116,7 +3166,22 @@ impl RelayState {
                             None => PendingIssue::new(registry, &anchor)?,
                         };
                         let check = |id: &str, existing: bool, model: Option<&str>| {
-                            let allowed = eligible(id, existing, model);
+                            // D45 dispatches nothing: the owner's fresh row, read
+                            // above in this transaction, must show only a limit.
+                            let reopens = || {
+                                !store.writes_stopped()
+                                    && (owner_menu.is_some() || entitlements.contains_key(id))
+                                    && prior.as_ref().is_some_and(|info| info.account == id)
+                                    && candidates.iter().any(|c| {
+                                        c.account.id == id
+                                            && c.account.only_quota_can_block(
+                                                model,
+                                                existing,
+                                                chrono::Utc::now(),
+                                            )
+                                    })
+                            };
+                            let allowed = eligible(id, existing, model) || reopens();
                             if !allowed {
                                 operation.failure(Cause::Admission);
                                 if let Some(report) = operation.report().as_mut() {
@@ -3142,6 +3207,7 @@ impl RelayState {
                                     store_evidence,
                                     runtime_evidence,
                                     &entitlements,
+                                    owner_menu.as_ref(),
                                     chrono::Utc::now(),
                                     Some(&operation),
                                     Some(&check),
@@ -3164,12 +3230,17 @@ impl RelayState {
                                     B::MoveGuard => report.fail(Cause::Guard),
                                     B::PolicyBlocked => report.fail(Cause::Policy),
                                     B::EntitlementsUnknown => report.fail(Cause::Catalog),
+                                    B::NoEligibleAccount if unverified => {
+                                        report.fail(Cause::Catalog);
+                                    }
                                     B::BindingChanged => report.fail(Cause::Changed),
                                     B::UnknownLaunch => report.fail(Cause::Unknown),
                                     _ => {}
                                 }
                             }
-                            if matches!(error, crate::bindings::LaunchError::NoEligibleAccount) {
+                            if matches!(error, crate::bindings::LaunchError::NoEligibleAccount)
+                                && !unverified
+                            {
                                 limited
                                     .clone()
                                     .unwrap_or_else(|| issue_binding_error(error))
@@ -3231,6 +3302,53 @@ impl RelayState {
             pending.published = true;
         }
         Ok(reply)
+    }
+
+    /// One account's menu for an issuance, without its currently denied models.
+    async fn issue_menu(
+        &self,
+        id: &str,
+        existing: bool,
+        wanted: Option<&str>,
+    ) -> Result<BTreeSet<String>, ()> {
+        let mut catalog = self.launch_catalog(id, false, existing).await?;
+        // A cached menu predating a new model is not a current denial.
+        // Refresh only a missing explicit pick, inside the SAME issue
+        // budget; this never bypasses destination admission or D30.
+        if wanted.is_some_and(|model| {
+            !catalog.supported().contains(model)
+                && !self.catalogs.is_model_denied(id, model).unwrap_or(true)
+        }) {
+            catalog = self.launch_catalog(id, true, existing).await?;
+        }
+        Ok(self.permitted_models(id, &catalog))
+    }
+
+    fn permitted_models(&self, id: &str, catalog: &KnownCatalog) -> BTreeSet<String> {
+        let mut supported = catalog.supported().clone();
+        supported.retain(|model| !self.catalogs.is_model_denied(id, model).unwrap_or(true));
+        supported
+    }
+
+    /// D45: the menu of a bound owner that only a limit blocks. Without
+    /// `fetch_until` nothing is requested. Otherwise a failed or slow lookup
+    /// leaves the last known menu, bounded like every existing launch's.
+    async fn limited_owner_menu(
+        &self,
+        id: &str,
+        wanted: Option<&str>,
+        fetch_until: Option<tokio::time::Instant>,
+    ) -> Option<BTreeSet<String>> {
+        if let Some(deadline) = fetch_until
+            && let Ok(Ok(menu)) =
+                tokio::time::timeout_at(deadline, self.issue_menu(id, true, wanted)).await
+        {
+            return Some(menu);
+        }
+        let view = self.catalogs.view(id).ok()?;
+        let known = view.observation.last_known()?;
+        (known.observed_at().elapsed() < BOUND_STALE_LIMIT)
+            .then(|| self.permitted_models(id, known))
     }
 
     /// Failed refreshes never manufacture an empty entitlement set. Existing

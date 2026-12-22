@@ -962,6 +962,128 @@ fn r12_9_q_owned_resume_skips_cpa_ancestor_import_validation() {
     assert!(!f.store.map_path.exists());
 }
 
+fn headers_opened(operation: impl FnOnce()) -> usize {
+    let before = discovery::HEADERS_OPENED.with(std::cell::Cell::get);
+    operation();
+    discovery::HEADERS_OPENED.with(std::cell::Cell::get) - before
+}
+
+fn numbered(n: usize) -> String {
+    format!("aaaaaaaa-aaaa-aaaa-aaaa-{n:012}")
+}
+
+#[test]
+fn d45_resume_opens_only_the_requested_chain_in_its_home() {
+    let (f, paths) = r12_9_q_owned_cpa_history();
+    for n in 0..12 {
+        f.add(&numbered(n), None, n % 2 == 0, "active");
+    }
+    // A descendant is not needed to reopen its parent either.
+    f.add(&numbered(90), Some(C), false, "active");
+    // Somebody else's damaged header cannot stop this conversation.
+    let damaged = f.add(&numbered(91), None, false, "active");
+    fs::write(&damaged, "not a header").unwrap();
+    let opened = headers_opened(|| {
+        assert!(resume_in_target(&f.store, C, None).unwrap());
+    });
+    assert_eq!(opened, 3, "requested conversation and its two ancestors");
+
+    fs::remove_file(damaged).unwrap();
+
+    // Those three are still all validated.
+    for (path, id) in paths.iter().zip([A, B, C]) {
+        let bytes = fs::read(path).unwrap();
+        let mut meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        meta["payload"]["id"] = numbered(92).into();
+        fs::write(path, format!("{meta}\n")).unwrap();
+        assert!(
+            resume_in_target(&f.store, C, None).is_err(),
+            "mismatched {id}"
+        );
+        fs::write(path, &bytes).unwrap();
+        // Another file claiming the same record is a conflict, not a choice.
+        let copy = f
+            .source
+            .join("archived_sessions")
+            .join(path.file_name().unwrap());
+        fs::write(&copy, &bytes).unwrap();
+        let error = resume_in_target(&f.store, C, None).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<discovery::PhysicalConflict>()
+                .is_some(),
+            "conflicting copy of {id}: {error}"
+        );
+        fs::remove_file(&copy).unwrap();
+        let hidden = path.with_extension("hidden");
+        fs::rename(path, &hidden).unwrap();
+        assert!(resume_in_target(&f.store, C, None).is_err(), "missing {id}");
+        fs::rename(&hidden, path).unwrap();
+        assert!(
+            resume_in_target(&f.store, C, None).unwrap(),
+            "restored {id}"
+        );
+    }
+}
+
+#[test]
+fn d45_resume_falls_back_to_the_full_catalog_for_an_unlisted_ancestor() {
+    let (f, paths) = r12_9_q_owned_cpa_history();
+    for n in 0..5 {
+        f.add(&numbered(n), None, false, "active");
+    }
+    let db = Connection::open(f.source.join("state_5.sqlite")).unwrap();
+    db.execute("DELETE FROM threads WHERE id=?1", [B]).unwrap();
+    // The row is gone, so only the headers can say which file holds B.
+    let opened = headers_opened(|| {
+        assert!(resume_in_target(&f.store, C, None).unwrap());
+    });
+    assert!(opened >= 8, "every header is read: {opened}");
+    fs::remove_file(&paths[1]).unwrap();
+    assert!(resume_in_target(&f.store, C, None).is_err());
+}
+
+#[test]
+fn d45_shared_resume_asks_other_homes_only_about_its_conversations() {
+    let mut f = Fixture::new();
+    f.add(A, None, false, "active");
+    f.import(A, true).unwrap();
+    let other = Fixture::new();
+    for n in 0..6 {
+        other.add(&numbered(n), None, false, "active");
+    }
+    f.store.search_homes.push(other.source.clone());
+    for n in 0..4 {
+        f.add(&numbered(10 + n), None, false, "active");
+    }
+    // Its own record under both linked names, and nothing else.
+    assert_eq!(
+        headers_opened(|| assert!(resume_in_target(&f.store, A, None).unwrap())),
+        2
+    );
+    // A copy there still joins the live-writer probe.
+    let copy = other.add(A, None, false, "active");
+    assert_eq!(
+        headers_opened(|| assert!(resume_in_target(&f.store, A, None).unwrap())),
+        3
+    );
+    let (homes, names) = f
+        .store
+        .resume_probes(&f.source, &[A.to_owned()], &[])
+        .unwrap();
+    assert!(homes.contains(&other.source) && names.contains(&copy));
+    // Its row alone may be missing; the file name still finds the copy.
+    Connection::open(other.source.join("state_5.sqlite"))
+        .unwrap()
+        .execute("DELETE FROM threads WHERE id=?1", [A])
+        .unwrap();
+    let (homes, names) = f
+        .store
+        .resume_probes(&f.source, &[A.to_owned()], &[])
+        .unwrap();
+    assert!(homes.contains(&other.source) && names.contains(&copy));
+}
+
 #[cfg(windows)]
 #[test]
 fn r12_9_q_owned_resume_refuses_writer_through_hardlink() {

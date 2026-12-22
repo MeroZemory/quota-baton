@@ -758,6 +758,7 @@ impl BindingTable {
             Vec::new(),
             Vec::new(),
             entitlements,
+            None,
             now,
             operation,
             admit,
@@ -765,6 +766,9 @@ impl BindingTable {
         )
     }
 
+    /// `owner_menu` is the bound owner's menu when a limit keeps that owner out
+    /// of `entitlements`. It never makes the owner a destination; it only lets
+    /// an existing conversation reopen where it already is (D45).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn place_launch_for_issue_evidence(
         &self,
@@ -775,6 +779,7 @@ impl BindingTable {
         store_evidence: Vec<crate::accounts::StoreUnavailableEvidence>,
         runtime_evidence: Vec<crate::account_runtime::RuntimeUnavailableEvidence>,
         entitlements: &LaunchEntitlements,
+        owner_menu: Option<&BTreeSet<String>>,
         now: DateTime<Utc>,
         operation: Option<&crate::issue_operation::IssueOperation>,
         admit: Option<&LaunchAdmission<'_>>,
@@ -1008,6 +1013,24 @@ impl BindingTable {
                 })
                 .map(|c| c.account.id.clone())
                 .collect();
+            let limited_owner_menu = current
+                .filter(|c| {
+                    request.resume_key.is_some()
+                        && !usable
+                        && d.groups
+                            .get(&key)
+                            .is_some_and(|g| g.account == c.account.id)
+                        && c.account.only_quota_can_block(
+                            model.as_deref(),
+                            Self::accepted_in(&d, Some(&key), &c.account.id),
+                            now,
+                        )
+                })
+                .and_then(|c| entitlements.get(&c.account.id).or(owner_menu))
+                .filter(|menu| {
+                    !request.model_is_explicit
+                        || model.as_ref().is_some_and(|model| menu.contains(model))
+                });
             let mut sole_target = None;
             let (account, reason) = if usable && !model_move {
                 (previous.clone().unwrap(), "launch_resume")
@@ -1039,12 +1062,30 @@ impl BindingTable {
                             "launch_model"
                         },
                     ),
+                    // D45: nothing can take the conversation over and only a
+                    // limit stops its owner. Reopen it there; its requests then
+                    // get the normal limit answer. This is not a placement.
+                    _ if limited_owner_menu.is_some() => {
+                        if old_model.is_none()
+                            && !request.model_is_explicit
+                            && model
+                                .as_ref()
+                                .zip(limited_owner_menu)
+                                .is_some_and(|(model, menu)| !menu.contains(model))
+                        {
+                            model = None;
+                        }
+                        (previous.clone().unwrap(), "launch_resume")
+                    }
                     _ if plan.settings.mode == crate::routing::Mode::Strict && !model_move => {
                         return Err(LaunchError::PolicyBlocked);
                     }
                     _ if model.is_some()
                         && candidates.iter().any(|c| {
+                            // An unusable owner's menu was not needed and says
+                            // nothing about why no account is left.
                             c.account.provider == Provider::Codex
+                                && previous.as_deref() != Some(c.account.id.as_str())
                                 && !entitlements.contains_key(&c.account.id)
                         }) =>
                     {

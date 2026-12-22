@@ -1080,6 +1080,30 @@ impl Account {
             }
     }
 
+    /// D45: only a usage limit or this account's own reserve can be keeping it
+    /// from serving `model`. `accepted` is the existing-session drain exemption.
+    /// The caller has already found the account unusable; a reserve block or a
+    /// limit read from the quota snapshot leaves the stored health untouched.
+    pub(crate) fn only_quota_can_block(
+        &self,
+        model: Option<&str>,
+        accepted: bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.user_state == UserState::Active
+            && (!self.drain || accepted)
+            && !self.claude_free_plan()
+            && self.payment_until.is_none_or(|until| until <= now)
+            && (self.eligible_at(model, now)
+                || matches!(
+                    self.health,
+                    Health::Cooling {
+                        reason: HealthReason::Quota,
+                        ..
+                    }
+                ))
+    }
+
     fn claude_free_plan(&self) -> bool {
         self.provider == Provider::Claude && self.plan.as_deref() == Some("free")
     }

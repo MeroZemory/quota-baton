@@ -1127,3 +1127,18 @@ Decisions:
 - Every local data-plane refusal is logged with per-account reasons, for Codex as for Claude.
 
 Not changed (user decisions pending): the move guard may still keep a conversation on a reserve-blocked account while another is eligible (F1), and a reserve on an account that was never read never moves it (F4). Evidence: `.sandbox/research/launch-refusal-explain/formal-check.md`, `in-session-design.md`.
+
+<a id="d45"></a>
+## D45. Reopen a conversation on its limited owner (2026-12-22)
+
+Incident 2026-12-22: after a PC restart, 11 of 15 `codex-qb resume` launches were refused. Their owner account had reached its weekly limit, six days before its reset; the other accounts were draining or disabled. Conversations on the same owner that had stayed open remained readable, but a closed one could not be opened until the reset. The refusal said "Model verification did not complete. Retry after the model list refreshes", which no retry could fix, and it came only after the launcher had read every rollout header in the home (up to 17 minutes under that morning's load).
+
+Decisions:
+- Opening is not dispatching. When no eligible destination exists and only a usage limit or its own reserve blocks the bound owner, the resume opens there. The binding does not move and no placement is charged. Request-time selection is unchanged: the first request moves if an account has become eligible, or gets the limit answer with its reset time (D44).
+- An eligible destination still takes the conversation as before, and the owner's catalog is then not requested. A move held by the move guard counts as no destination for the launch.
+- The owner needs a menu, because the client reads it at start. Fetch it with at most half of the remaining issue budget, else use the last known one within the 24-hour bound for existing launches. With no menu, refuse with the limit and its reset.
+- Refuse as before when the owner is disabled, paused, waiting for a login, on a stale link or in a payment hold, when an auth or rate hold blocks it, when an explicit model is not in its menu, and for every fresh launch.
+- Name the real reason. An unusable owner's missing catalog is not a catalog failure. A failed catalog on another usable account is.
+- Read only the conversation. Resume opens the requested rollout and its ancestors, not the whole home.
+
+Alternative considered: keep refusing and only correct the message. Rejected because the user could then not even read a conversation until the reset, while an identical one that was never closed stays usable.
