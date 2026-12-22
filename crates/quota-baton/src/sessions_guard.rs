@@ -111,6 +111,30 @@ impl std::fmt::Display for LiveWriter {
 
 impl std::error::Error for LiveWriter {}
 
+/// The home-wide Codex coordination lock stayed busy past the bounded wait.
+/// It says nothing about whether the requested conversation is running.
+pub(crate) struct CoordinationBusy {
+    home: PathBuf,
+}
+
+impl std::fmt::Debug for CoordinationBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CoordinationBusy")
+    }
+}
+
+impl std::fmt::Display for CoordinationBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "다른 Codex가 이 홈의 대화 잠금을 놓지 않아 확인하지 못했습니다 ({})",
+            self.home.display()
+        )
+    }
+}
+
+impl std::error::Error for CoordinationBusy {}
+
 pub(crate) use platform::PublicationGuard;
 
 /// Mutating namespace guard. Keep alive around directory preparation and the
@@ -137,6 +161,7 @@ mod platform {
             io::AsRawHandle,
         },
         path::Component,
+        time::{Duration, Instant},
     };
     use windows::Win32::{
         Foundation::HANDLE,
@@ -1016,6 +1041,51 @@ mod platform {
         }))
     }
 
+    // Every Codex start and every qb launch check holds the home-wide lock for a
+    // moment. Refusing on the first miss blamed a running conversation when
+    // several panes resumed at once, so wait as long as Codex itself does.
+    pub(super) const COORDINATION_WAIT: Duration = Duration::from_secs(30);
+
+    #[cfg(not(test))]
+    fn coordination_wait() -> Duration {
+        COORDINATION_WAIT
+    }
+    #[cfg(test)]
+    thread_local! {
+        /// Short by default so tests of a stuck lock stay quick.
+        pub(super) static TEST_WAIT: std::cell::Cell<Duration> =
+            const { std::cell::Cell::new(Duration::from_secs(1)) };
+    }
+    #[cfg(test)]
+    fn coordination_wait() -> Duration {
+        TEST_WAIT.get()
+    }
+
+    fn take_coordination(mut pending: Vec<PendingLock>) -> Result<Vec<File>> {
+        // Same alias-independent order as thread locks, so two qb checks that
+        // cover several homes cannot wait on each other.
+        pending.sort_by_key(|lock| lock.identity);
+        pending.dedup_by_key(|lock| lock.identity);
+        let deadline = Instant::now() + coordination_wait();
+        let mut held = Vec::new();
+        for lock in pending {
+            loop {
+                match lock.file.try_lock() {
+                    Ok(()) => break,
+                    Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        return Err(anyhow!(CoordinationBusy { home: lock.home }));
+                    }
+                    Err(TryLockError::Error(error)) => return Err(inspection_error(error)),
+                }
+            }
+            held.push(lock.file);
+        }
+        Ok(held)
+    }
+
     fn take_locks(mut pending: Vec<PendingLock>) -> Result<Vec<File>> {
         // Numeric, alias-independent order. Dedup hardlinked/shared lock names so
         // we never contend with ourselves, even with repeated homes or ids.
@@ -1236,7 +1306,7 @@ mod platform {
                 locks.push(lock);
             }
         }
-        guards._coordination = take_locks(locks)?;
+        guards._coordination = take_coordination(locks)?;
         let mut locks = Vec::new();
         for home in &homes {
             for id in ids {
@@ -1751,6 +1821,7 @@ mod tests {
         let temp = fixture();
         let home = home(temp.path(), "home");
         for name in [".coordination.lock".to_owned(), format!("{ID}.lock")] {
+            let shared = name == ".coordination.lock";
             let path = lock_path(&home, &name);
             let lock = OpenOptions::new()
                 .read(true)
@@ -1758,21 +1829,68 @@ mod tests {
                 .open(path)
                 .unwrap();
             lock.try_lock().unwrap();
-            assert_live(
+            for result in [
                 probe_all(std::slice::from_ref(&home), &[ID.into()], &[]),
-                &home,
-            );
-            assert_live(
                 probe_cleanup(std::slice::from_ref(&home), &[ID.into()], &[]),
-                &home,
-            );
-            assert_live(
                 reserve_commit_exclusive(std::slice::from_ref(&home), &[ID.into()], &[]),
-                &home,
-            );
+            ] {
+                if shared {
+                    // A stuck home-wide lock is not evidence of a running conversation.
+                    let error = result.err().expect("held coordination must refuse");
+                    assert!(error.is::<CoordinationBusy>());
+                    assert!(!error.is::<LiveWriter>());
+                } else {
+                    assert_live(result, &home);
+                }
+            }
             drop(lock);
             assert!(probe_all(std::slice::from_ref(&home), &[ID.into()], &[]).is_ok());
         }
+    }
+
+    #[test]
+    fn briefly_held_coordination_is_waited_for() {
+        let temp = fixture();
+        let home = home(temp.path(), "home");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path(&home, ".coordination.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        platform::TEST_WAIT.set(platform::COORDINATION_WAIT);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(lock);
+        });
+        assert!(probe_all(std::slice::from_ref(&home), &[ID.into()], &[]).is_ok());
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn parallel_checks_of_different_conversations_all_pass() {
+        let temp = fixture();
+        let home = home(temp.path(), "home");
+        lock_path(&home, ".coordination.lock");
+        let start = std::sync::Barrier::new(15);
+        std::thread::scope(|scope| {
+            let checks: Vec<_> = (0..15)
+                .map(|index| {
+                    let (home, start) = (&home, &start);
+                    scope.spawn(move || {
+                        let id = format!("00000000-0000-4000-8000-{index:012}");
+                        platform::TEST_WAIT.set(platform::COORDINATION_WAIT);
+                        start.wait();
+                        let guards = probe_all(std::slice::from_ref(home), &[id], &[]);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        guards.map(drop)
+                    })
+                })
+                .collect();
+            for check in checks {
+                check.join().unwrap().unwrap();
+            }
+        });
     }
 
     #[test]
@@ -2467,7 +2585,8 @@ mod tests {
         let homes = std::slice::from_ref(&home);
         let ids = [ID.to_owned()];
         let held = reserve_commit(homes, &ids, &[]).unwrap();
-        assert_live(probe_all(homes, &ids, &[]), &home);
+        let error = probe_all(homes, &ids, &[]).err().expect("contended lock");
+        assert!(error.is::<CoordinationBusy>());
         assert_eq!(crate::fixture_support::native_acl_snapshot(&locks), before);
         drop(held);
         drop(reserve_commit(homes, &ids, &[]).unwrap());

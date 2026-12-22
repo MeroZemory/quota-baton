@@ -22,6 +22,11 @@ pub(crate) fn friendly_error(error: &anyhow::Error) -> Option<String> {
             "{live}\n먼저 해당 홈의 대화를 종료하세요. 종료 후에도 잠겨 있으면 그 홈의 app-server-daemon/daemon.pid에서 PID를 확인하세요. 다른 대화를 제공하지 않는 데몬만 해당 PID로 종료한 뒤 다시 시도하세요. qb는 데몬을 자동 종료하지 않습니다."
         ));
     }
+    if let Some(busy) = error.downcast_ref::<guard::CoordinationBusy>() {
+        return Some(format!(
+            "{busy}\n잠시 후 다시 시도하세요. 계속되면 그 홈에서 멈춰 있는 Codex를 종료하세요."
+        ));
+    }
     const FIXED: &[&str] = &[
         discovery::ROLLOUT_PATH_ERROR,
         PREVIEW_CHANGED,
@@ -1126,6 +1131,7 @@ fn known_homes(user: &Path) -> Vec<PathBuf> {
 fn import_refusal_class(error: &anyhow::Error) -> usize {
     let message = error.to_string();
     if error.is::<guard::LiveWriter>()
+        || error.is::<guard::CoordinationBusy>()
         || message == "최근에 사용한 대화입니다. 먼저 대화를 종료하고 120초 후 다시 시도하세요"
     {
         0
