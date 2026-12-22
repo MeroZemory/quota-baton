@@ -1084,6 +1084,135 @@ fn d45_shared_resume_asks_other_homes_only_about_its_conversations() {
     assert!(homes.contains(&other.source) && names.contains(&copy));
 }
 
+/// A revert inside qb: a new file of the same conversation that continues from
+/// a point in `base`, held only by the qb home, becomes the active one.
+fn revert_in(home: &Path, thread: &str, physical: &str, base: &str) -> PathBuf {
+    let path = home.join("sessions/2026/10/22").join(format!(
+        "rollout-2026-10-22T00-00-00-{thread}_{physical}.jsonl"
+    ));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let meta = serde_json::json!({"type":"session_meta","payload":{"id":thread,"model_provider":"openai",
+        "history_base":{"thread_id":base,"end_ordinal_exclusive":5,"end_byte_offset":100}}});
+    fs::write(&path, format!("{meta}\n")).unwrap();
+    Connection::open(home.join("state_5.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE threads SET rollout_path=?1 WHERE id=?2",
+            rusqlite::params![path.to_str().unwrap(), thread],
+        )
+        .unwrap();
+    path
+}
+
+#[test]
+fn imported_conversation_reverted_in_qb_resumes_and_is_not_unimported() {
+    let f = Fixture::new();
+    f.add(A, None, false, "complete");
+    f.import(A, true).unwrap();
+    let journal = fs::read(f.store.path()).unwrap();
+    let first = revert_in(&f.store.target, A, B, A);
+    assert!(resume_in_target(&f.store, A, None).unwrap());
+    // A second revert continues from the first.
+    let second = revert_in(&f.store.target, A, C, B);
+    assert!(resume_in_target(&f.store, A, None).unwrap());
+    // Resuming records nothing, and unimport keeps the history only qb has.
+    assert_eq!(fs::read(f.store.path()).unwrap(), journal);
+    for force in [false, true] {
+        for apply in [false, true] {
+            let error = unimport(&f.store, A, apply, force).unwrap_err();
+            assert_eq!(error.to_string(), REVERTED_ONLY_HERE);
+        }
+    }
+    assert!(first.exists() && second.exists());
+    assert_eq!(fs::read(f.store.path()).unwrap(), journal);
+    assert!(resume_in_target(&f.store, A, None).unwrap());
+}
+
+/// A moved conversation goes back whole, with the file a revert started as the
+/// active one in the original home.
+#[test]
+fn moved_conversation_reverted_in_qb_can_be_returned() {
+    let f = Fixture::new();
+    f.add(A, None, false, "complete");
+    import_one(
+        &f.store,
+        &discovery::catalog(&f.source).unwrap(),
+        A,
+        ImportOptions {
+            apply: true,
+            skip_existing: false,
+            announce: false,
+            keep_source: false,
+            clean_stale: false,
+        },
+    )
+    .unwrap();
+    let reverted = revert_in(&f.store.target, A, B, A);
+    let body = fs::read(&reverted).unwrap();
+    File::options()
+        .write(true)
+        .open(&reverted)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(300)))
+        .unwrap();
+    staged::return_current(&f.store, A, None, true, true).unwrap();
+    let active = db::thread_path(&f.source, A).unwrap().unwrap();
+    assert_eq!(active.file_name(), reverted.file_name());
+    assert_eq!(fs::read(&active).unwrap(), body);
+    assert!(discovery::catalog(&f.source).unwrap().chain(A).is_ok());
+    assert!(db::threads(&f.store.target).unwrap().is_empty());
+}
+
+#[test]
+fn unrelated_or_doubly_reverted_active_file_still_refuses() {
+    // The chain does not reach an imported record.
+    let f = Fixture::new();
+    f.add(A, None, false, "complete");
+    f.import(A, true).unwrap();
+    let path = revert_in(&f.store.target, A, B, C);
+    assert!(resume_in_target(&f.store, A, None).is_err());
+    // It reaches one, but the file has no base at all.
+    let bare =
+        serde_json::json!({"type":"session_meta","payload":{"id":A,"model_provider":"openai"}});
+    fs::write(&path, format!("{bare}\n")).unwrap();
+    assert!(resume_in_target(&f.store, A, None).is_err());
+    // Both homes moved on separately.
+    let f = Fixture::new();
+    f.add(A, None, false, "complete");
+    f.import(A, true).unwrap();
+    revert_in(&f.store.target, A, B, A);
+    assert!(resume_in_target(&f.store, A, None).unwrap());
+    revert_in(&f.source, A, C, A);
+    assert!(resume_in_target(&f.store, A, None).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn resume_refuses_a_writer_of_the_file_a_revert_started() {
+    let f = Fixture::new();
+    f.add(A, None, false, "complete");
+    f.import(A, true).unwrap();
+    let path = revert_in(&f.store.target, A, B, A);
+    let writer = OpenOptions::new().append(true).open(&path).unwrap();
+    let error = resume_in_target(&f.store, A, None).unwrap_err();
+    assert!(error.is::<guard::LiveWriter>());
+    drop(writer);
+    assert!(resume_in_target(&f.store, A, None).unwrap());
+}
+
+/// Opt-in: the same read-only check on a real home. Prints only pass or the
+/// fixed refusal. The default and full suites never read a real home.
+#[test]
+#[ignore = "explicit authorization and a real conversation ID required"]
+fn authorized_readonly_resume_check() {
+    let id = std::env::var("QB_READONLY_RESUME_ID").expect("explicit ID");
+    let store = Store::open(&qb_core::home().unwrap()).unwrap();
+    println!(
+        "{:?}",
+        resume_in_target(&store, &id, None).map_err(|e| e.to_string())
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn r12_9_q_owned_resume_refuses_writer_through_hardlink() {

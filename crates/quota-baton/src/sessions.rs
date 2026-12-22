@@ -30,6 +30,7 @@ pub(crate) fn friendly_error(error: &anyhow::Error) -> Option<String> {
     const FIXED: &[&str] = &[
         discovery::ROLLOUT_PATH_ERROR,
         PREVIEW_CHANGED,
+        REVERTED_ONLY_HERE,
         "연결하는 동안 원본 기록 파일이 바뀌었습니다. sessions unimport 후 다시 시도하세요",
         "대화 상태와 기록 경로가 다릅니다",
         "전용 Codex 홈 연결이 없습니다. 먼저 wire를 실행하세요",
@@ -1036,6 +1037,65 @@ fn check_new_link(
     Ok(())
 }
 
+const REVERTED_ONLY_HERE: &str = "가져온 뒤 qb에서 되돌린 대화입니다. 그 뒤의 기록은 qb에만 있어 가져오기를 취소하면 이어서 열 수 없게 됩니다. 취소하지 않았으니 qb에서 계속 쓰세요";
+
+/// Reverting a conversation makes Codex start a new file that continues from a
+/// point in the old one. After an import only this home holds that file. Returns
+/// such files from the active one back to the imported record they continue;
+/// empty when the active file is itself an imported record.
+fn reverted_segments(
+    entry: &Import,
+    catalog: &discovery::Catalog,
+    id: &str,
+    active: &Path,
+) -> Result<Vec<PathBuf>> {
+    let active = fs::canonicalize(active)?;
+    let mut item = catalog
+        .all()
+        .find(|item| item.path == active && item.thread == id)
+        .context("활성 대화 기록이 분기되었습니다. sessions unimport 후 다시 가져오세요")?;
+    let mut segments = Vec::new();
+    loop {
+        let recorded = entry
+            .files
+            .iter()
+            .filter(|link| link.target.file_name() == item.path.file_name());
+        for link in recorded {
+            if fs::canonicalize(&link.target)? == item.path {
+                return Ok(segments);
+            }
+        }
+        // Only this conversation's own files may stand between the active one and
+        // the import, and a cycle never reaches it.
+        ensure!(
+            item.thread == id && segments.len() < 256,
+            "활성 대화 기록이 분기되었습니다. sessions unimport 후 다시 가져오세요"
+        );
+        segments.push(item.path.clone());
+        item = item
+            .history_base
+            .as_ref()
+            .and_then(|base| catalog.rollouts.get(base))
+            .context("활성 대화 기록이 분기되었습니다. sessions unimport 후 다시 가져오세요")?;
+    }
+}
+
+/// The active file of `id` in the importing home, unless an imported record.
+fn unrecorded_active(entry: &Import, id: &str) -> Result<Option<PathBuf>> {
+    let Some(path) = db::thread_path(&entry.target_home, id)? else {
+        return Ok(None);
+    };
+    // A row naming no usable file holds nothing here; link checks judge it.
+    let Ok(path) = discovery::resolve_rollout_path(&entry.target_home, &path) else {
+        return Ok(None);
+    };
+    Ok((!entry
+        .files
+        .iter()
+        .any(|link| link.target.file_name() == path.file_name()))
+    .then_some(path))
+}
+
 fn verify_links(entry: &Import, growth: bool) -> Result<()> {
     verify_links_using(entry, growth, discovery::catalog)
 }
@@ -1067,7 +1127,7 @@ fn verify_links_using(
     ensure_readable_inventory_using(
         &[entry.source_home.clone(), entry.target_home.clone()],
         &entry.threads.iter().cloned().collect(),
-        catalog_of,
+        &catalog_of,
     )?;
     for id in &entry.threads {
         ensure!(
@@ -1083,19 +1143,32 @@ fn verify_links_using(
             None => bail!("가져온 대화의 메타데이터가 없습니다"),
         };
         guard::safe_path(&entry.target_home, &target)?;
-        let expected = entry
-            .files
-            .iter()
-            .find(|l| l.thread == *id && l.target.file_name() == target.file_name())
-            .context("활성 대화 기록이 분기되었습니다. sessions unimport 후 다시 가져오세요")?;
-        ensure!(
-            fs::canonicalize(&target)? == fs::canonicalize(&expected.target)?,
-            "활성 대화 기록이 분기되었습니다. sessions unimport 후 다시 가져오세요"
-        );
+        let recorded = |path: &Path| {
+            entry
+                .files
+                .iter()
+                .find(|l| l.thread == *id && l.target.file_name() == path.file_name())
+        };
+        let reverted = match recorded(&target) {
+            Some(expected) => {
+                ensure!(
+                    fs::canonicalize(&target)? == fs::canonicalize(&expected.target)?,
+                    "활성 대화 기록이 분기되었습니다. sessions unimport 후 다시 가져오세요"
+                );
+                false
+            }
+            None => {
+                reverted_segments(entry, &catalog_of(&entry.target_home)?, id, &target)?;
+                true
+            }
+        };
         if let Some(source) = source {
             let source = discovery::resolve_rollout_path(&entry.source_home, &source)?;
+            // After a revert here, the other home still names an imported record.
+            // Its own newer file means both homes moved on separately.
             ensure!(
-                source.file_name() == target.file_name(),
+                source.file_name() == target.file_name()
+                    || (reverted && recorded(&source).is_some()),
                 "활성 대화 기록이 분기되었습니다. sessions unimport 후 다시 가져오세요"
             );
         }
@@ -1808,6 +1881,14 @@ fn unimport(store: &Store, id: &str, apply: bool, force: bool) -> Result<()> {
         .get(id)
         .context("가져온 대화가 아닙니다")?
         .clone();
+    // A finished import only: an interrupted one may still have no usable row.
+    if entry.complete {
+        for thread in &entry.threads {
+            if let Some(path) = unrecorded_active(&entry, thread)? {
+                ensure!(!path.exists(), REVERTED_ONLY_HERE);
+            }
+        }
+    }
     let mut names: Vec<_> = entry
         .files
         .iter()
@@ -2179,12 +2260,17 @@ fn resume_in_target(store: &Store, id: &str, previous_owner: Option<&Path>) -> R
         && (entry.root == id || db::thread_path(&store.target, id)?.is_some())
     {
         ensure!(entry.complete, "대화 가져오기가 완료되지 않았습니다");
-        let names = entry
+        let mut names = entry
             .files
             .iter()
             .flat_map(|f| [f.source.clone(), f.target.clone()])
             .filter(|p| p.exists())
             .collect::<Vec<_>>();
+        // The file a running conversation writes to may be one a revert started
+        // after the import; the live-writer check must cover it too.
+        for thread in &entry.threads {
+            names.extend(unrecorded_active(entry, thread)?);
+        }
         let (homes, names) = store.resume_probes(&entry.source_home, &entry.threads, &names)?;
         let _guards = guard::probe_decoded(&homes, &entry.threads, &names)?;
         verify_links_using(entry, false, |home| {
