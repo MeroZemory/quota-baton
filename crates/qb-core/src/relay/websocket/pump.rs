@@ -3490,13 +3490,17 @@ async fn run_with_read_timeout(
     let (frame, reason) = ending.unwrap_or((None, "closed"));
     let code = frame.as_ref().map(|frame| frame.code.into());
     // 종료 handshake도 느린 상대 때문에 무기한 소켓을 붙잡지 않는다.
+    // Close 프레임을 보낸 sink는 아래의 남은 읽기를 위해 돌려받는다.
     let close_client = async {
-        if let Some(mut sink) = client_sink {
-            if reason == "client_close" {
-                let _ = sink.flush().await;
-            } else {
-                let _ = sink.send(Message::Close(frame.clone())).await;
-            }
+        let mut sink = client_sink?;
+        if reason == "client_close" {
+            let _ = sink.flush().await;
+            None
+        } else {
+            sink.send(Message::Close(frame.clone()))
+                .await
+                .ok()
+                .map(|()| sink)
         }
     };
     let close_upstream = async {
@@ -3508,10 +3512,12 @@ async fn run_with_read_timeout(
             }
         }
     };
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
-        tokio::join!(close_client, close_upstream);
+    let lingering = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        tokio::join!(close_client, close_upstream).0
     })
-    .await;
+    .await
+    .ok()
+    .flatten();
     drop(current);
     context
         .observability
@@ -3523,6 +3529,23 @@ async fn run_with_read_timeout(
         code,
         reason,
     );
+    // 서버가 먼저 닫았으면 클라이언트의 Close 응답까지 읽은 뒤 소켓을 놓는다.
+    // 읽지 않은 클라이언트 프레임이 남거나 뒤늦게 도착한 채 소켓을 닫으면 TCP가
+    // RST로 끝나고, Windows 클라이언트는 이미 받은 Close 프레임까지 버린 채
+    // 10054를 본다. 기록과 정리는 위에서 끝났으므로 이 읽기는 종료를 늦추지 않는다.
+    if let Some(sink) = lingering {
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+                while let Some(Ok(message)) = client_read.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+            drop(sink);
+        });
+    }
 }
 
 async fn note_client_rate(context: &Context) {
