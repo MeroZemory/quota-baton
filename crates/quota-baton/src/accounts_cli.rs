@@ -109,10 +109,11 @@ pub async fn run(command: AccountsCommand, home: &Path, config: &Config) -> anyh
         AccountsCommand::Pause { id } => action(home, config, &id, "pause").await?,
         AccountsCommand::Resume { id } => action(home, config, &id, "resume").await?,
         AccountsCommand::List { detail } => {
-            let accounts = AccountStore::list_metadata(home)?
+            let mut accounts = AccountStore::list_metadata(home)?
                 .into_iter()
                 .map(serde_json::to_value)
                 .collect::<Result<Vec<_>, _>>()?;
+            hide_saved_names(home, config, &mut accounts);
             let state = live_account_state(home, config).await?;
             let english = config.ui.language == qb_core::config::UiLanguage::En;
             let now = chrono::Utc::now();
@@ -702,17 +703,17 @@ pub async fn status(home: &Path, config: &Config) -> anyhow::Result<()> {
     {
         (true, cli_account_rows(&state.accounts)?, worker)
     } else {
-        let home = home.to_owned();
-        let accounts =
+        let source = home.to_owned();
+        let mut accounts =
             tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<serde_json::Value>> {
-                let quota: serde_json::Value = match std::fs::read(home.join("state/quota.json")) {
+                let quota: serde_json::Value = match std::fs::read(source.join("state/quota.json")) {
                     Ok(bytes) => serde_json::from_slice(&bytes)?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         serde_json::json!({})
                     }
                     Err(error) => return Err(error.into()),
                 };
-                Ok(AccountStore::list_metadata(&home)?.into_iter().map(|account| {
+                Ok(AccountStore::list_metadata(&source)?.into_iter().map(|account| {
                 let snapshot = &quota["accounts"][&account.id];
                 let probe_pending = account.auth_probe_pending
                     || (matches!(account.health, qb_core::accounts::Health::Ready)
@@ -726,6 +727,7 @@ pub async fn status(home: &Path, config: &Config) -> anyhow::Result<()> {
             }).collect())
             })
             .await??;
+        hide_saved_names(home, config, &mut accounts);
         (false, accounts, None)
     };
     for line in status_heading(home, running)? {
@@ -965,7 +967,38 @@ pub(crate) type CliAccountState<Account = qb_proto::AdminAccount> = qb_proto::Ad
 pub(crate) fn cli_account_rows<Account: serde::Serialize>(
     accounts: &[Account],
 ) -> serde_json::Result<Vec<serde_json::Value>> {
-    accounts.iter().map(serde_json::to_value).collect()
+    accounts
+        .iter()
+        .map(|account| {
+            let mut row = serde_json::to_value(account)?;
+            if let Some(name) = row["private_name"].as_str().map(str::to_owned) {
+                hide_name(&mut row, name);
+            }
+            Ok(row)
+        })
+        .collect()
+}
+
+fn hide_name(row: &mut serde_json::Value, name: String) {
+    row["label"] = name.clone().into();
+    row["email"] = name.into();
+}
+
+/// Rows read from disk carry no hidden name. The CLI only reads the names the
+/// core has given out; it never chooses one.
+fn hide_saved_names(home: &Path, config: &Config, rows: &mut [serde_json::Value]) {
+    use qb_core::private_names;
+    if !config.tray.private_names {
+        return;
+    }
+    for row in rows {
+        let text = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
+        let (email, label) = (text("email"), text("label"));
+        if let Some(name) = private_names::name_of(&email, &label) {
+            let name = private_names::saved(home, &[name]).swap_remove(0);
+            hide_name(row, name);
+        }
+    }
 }
 
 pub(crate) fn provider_list_name(
@@ -1315,6 +1348,34 @@ pub(crate) fn list_forecast_lines(
         line.push_str(&qb_proto::placement_capacity_label(tokens, english));
     }
     lines
+}
+
+#[cfg(test)]
+mod private_name_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_names_reach_live_and_saved_rows_without_the_address() {
+        let account = serde_json::json!({"id":"cl-00000a","provider":"claude",
+            "email":"sample@example.test","label":"sample@example.test's Organization"});
+        let mut live = account.clone();
+        live["private_name"] = "s***p***".into();
+        let row = cli_account_rows(&[live]).unwrap().remove(0);
+        assert_eq!(
+            (&row["email"], &row["label"]),
+            (&"s***p***".into(), &"s***p***".into())
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let mut rows = [account.clone()];
+        hide_saved_names(home.path(), &config, &mut rows);
+        assert_eq!(rows[0], account, "off by default");
+        config.tray.private_names = true;
+        hide_saved_names(home.path(), &config, &mut rows);
+        assert!(!rows[0].to_string().contains("sample"), "{}", rows[0]);
+        assert_eq!(rows[0]["email"], "***", "the CLI chooses no label itself");
+    }
 }
 
 #[cfg(test)]

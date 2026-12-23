@@ -369,6 +369,7 @@ impl Host {
             }
             op @ (Op::Display(_)
             | Op::TrayLimits(_)
+            | Op::Privacy(_)
             | Op::Notifications(_)
             | Op::Placement(_)
             | Op::AccountSpread(_)) => {
@@ -895,6 +896,7 @@ impl Host {
                 language: word(json!(config.ui.language)),
                 limit_layout: word(json!(config.tray.limit_layout)),
                 limit_text: word(json!(config.tray.limit_text)),
+                private_names: config.tray.private_names,
                 burst_new_sessions: 0,
                 spread_threshold: 0,
                 gate_weekly_pct: None,

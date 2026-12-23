@@ -465,10 +465,24 @@ impl UsagePoller {
         if !same_confirmation_account(&current, &account) {
             return Err(Error::Stale);
         }
+        let store = self.store.clone();
+        let (label, email) = (account.label.clone(), account.email.clone());
+        let (label, email) = crate::boxes::spawn_blocking(move || {
+            use crate::private_names::{name_of, on, saved};
+            match name_of(&email, &label).filter(|_| on(store.home())) {
+                Some(name) => {
+                    let hidden = saved(store.home(), &[name]).remove(0);
+                    (hidden.clone(), hidden)
+                }
+                None => (label, email),
+            }
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?;
         let wire = ResetCreditPreview {
             account: id.into(),
-            label: account.label.clone(),
-            email: account.email.clone(),
+            label,
+            email,
             preview_token: format!("{:032x}", rand::random::<u128>()),
             expires_at: (Utc::now() + chrono::Duration::seconds(PREVIEW_SECONDS)).to_rfc3339(),
             grant,

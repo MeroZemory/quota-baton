@@ -2553,18 +2553,33 @@ impl AccountRuntime {
         use qb_proto::admin_account::*;
 
         let store = self.store.clone();
-        let (accounts, credential_ids, takeover_fenced) = crate::boxes::spawn_blocking(move || {
-            let accounts = store.list().map_err(|_| ())?;
-            let takeover_fenced = store.takeover_fenced_ids().map_err(|_| ())?;
-            let credential_ids: BTreeSet<_> = accounts
-                .iter()
-                .filter(|a| store.tokens(a).is_ok_and(|t| !t.access_token.is_empty()))
-                .map(|a| a.id.clone())
-                .collect();
-            Ok::<_, ()>((accounts, credential_ids, takeover_fenced))
-        })
-        .await
-        .map_err(|_| ())??;
+        let (accounts, credential_ids, takeover_fenced, private_names) =
+            crate::boxes::spawn_blocking(move || {
+                let accounts = store.list().map_err(|_| ())?;
+                let takeover_fenced = store.takeover_fenced_ids().map_err(|_| ())?;
+                let credential_ids: BTreeSet<_> = accounts
+                    .iter()
+                    .filter(|a| store.tokens(a).is_ok_and(|t| !t.access_token.is_empty()))
+                    .map(|a| a.id.clone())
+                    .collect();
+                let private_names: BTreeMap<String, String> =
+                    if crate::private_names::on(store.home()) {
+                        let (ids, names): (Vec<_>, Vec<_>) = accounts
+                            .iter()
+                            .filter_map(|a| {
+                                crate::private_names::name_of(&a.email, &a.label)
+                                    .map(|name| (a.id.clone(), name))
+                            })
+                            .unzip();
+                        let labels = crate::private_names::assign(store.home(), &names);
+                        ids.into_iter().zip(labels).collect()
+                    } else {
+                        BTreeMap::new()
+                    };
+                Ok::<_, ()>((accounts, credential_ids, takeover_fenced, private_names))
+            })
+            .await
+            .map_err(|_| ())??;
         let now = Utc::now();
         let reserve_eligible = |a: &Account| {
             (a.reserve_5h == 0 && a.reserve_7d == 0)
@@ -2802,6 +2817,7 @@ impl AccountRuntime {
                     },
                     label: a.label.clone(),
                     email: a.email.clone(),
+                    private_name: private_names.get(&a.id).cloned(),
                     plan: if a.provider == Provider::Codex {
                         a.plan
                             .clone()
@@ -5241,6 +5257,47 @@ mod r5_view_tests {
                     .all(|a| a.credits_spans.is_empty())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn hidden_names_follow_the_saved_setting_and_never_change() {
+        let home = qb_testkit::fixture::home_in(
+            std::env::current_exe()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .parent()
+                .unwrap(),
+        )
+        .unwrap();
+        let store = Arc::new(AccountStore::acquire(home.path()).unwrap());
+        let obs = Arc::new(Observability::new(home.path(), None).unwrap());
+        let runtime = AccountRuntime::new(store.clone(), obs, 0.0);
+        let account = crate::accounts::health::tests::fixture();
+        let tokens = crate::accounts::Tokens {
+            access_token: "synthetic-access".into(),
+            refresh_token: "synthetic-refresh".into(),
+            id_token: None,
+        };
+        store.save(&account, &tokens, None).unwrap();
+        let config = home.path().join("config.toml");
+        let base = std::fs::read_to_string(&config).unwrap();
+        let save = |tray: &str| std::fs::write(&config, format!("{base}[tray]\n{tray}")).unwrap();
+        let shown = async || {
+            let view = runtime.views().await.unwrap().remove(0);
+            view.get("private_name").cloned()
+        };
+        assert_eq!(shown().await, None);
+        save("private_names = true\n");
+        let first = shown().await.unwrap();
+        assert!(first.as_str().unwrap().contains("***"), "{first}");
+        // Settings that cannot be read keep names hidden.
+        save("private_names = \n");
+        assert_eq!(shown().await.as_ref(), Some(&first));
+        save("private_names = false\n");
+        assert_eq!(shown().await, None);
+        save("private_names = true\n");
+        assert_eq!(shown().await, Some(first));
     }
 
     #[tokio::test]

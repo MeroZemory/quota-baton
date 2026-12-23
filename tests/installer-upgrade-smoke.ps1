@@ -184,9 +184,9 @@ function Invoke-FixtureScript([string]$path, [hashtable]$parameters, [switch]$Pl
                 elseif ($member -eq 'SetEnvironmentVariable') { $replacement='(SetMockUserPath ' + $node.Arguments[1].Extent.Text + ')' }
             }
             if ($expression -eq '[IO.File]' -and $member -eq 'Copy' -and $node.Arguments[0].Extent.Text -eq '$staged') { $replacement='(CopyFixturePayload $staged $destination)' }
-        } elseif ($node.InvocationOperator -eq 'Ampersand' -and $node.CommandElements[0].Extent.Text -in @('$exe','$program')) {
-            # InvokeSettingsScriptCli is the only place either script runs the CLI.
-            if ($node.Extent.Text -ceq '& $program @arguments') { $replacement='MockCli $arguments $program' }
+        } elseif ($node.InvocationOperator -eq 'Ampersand' -and $node.CommandElements[0].Extent.Text -eq '$exe') {
+            if ($node.Extent.Text -match 'unwire --apply') { $replacement="MockCli @('unwire','--apply')" }
+            elseif ($node.Extent.Text -match '@Arguments') { $replacement='MockCli $Arguments $exe' }
             else { throw ('Unexpected direct native invocation: ' + $node.Extent.Text) }
         }
         if ($null -ne $replacement) { $edits.Add([pscustomobject]@{ Start=$node.Extent.StartOffset; End=$node.Extent.EndOffset; Text=$replacement }) }

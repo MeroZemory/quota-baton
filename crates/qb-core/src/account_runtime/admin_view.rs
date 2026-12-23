@@ -175,6 +175,7 @@ mod tests {
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         AdminAccount {
             outside_used: false,
+            private_name: None,
             pool_eligible: false,
             takeover_pending: true,
             quota_cooling: None,

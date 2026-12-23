@@ -50,6 +50,10 @@ pub struct AdminAccount {
     pub provider: AdminProvider,
     pub label: String,
     pub email: String,
+    /// Present while account names are hidden: show this instead of both the
+    /// label and the address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_name: Option<String>,
     #[serde(deserialize_with = "required_nullable")]
     pub plan: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +84,17 @@ pub struct AdminAccount {
     pub refresh_attention: bool,
     pub active_sessions: u64,
     pub spread_threshold: u64,
+}
+
+impl AdminAccount {
+    /// While account names are hidden, puts the hidden form in place of the
+    /// address and the label, so nothing that reads this account later can show them.
+    pub fn hide_name(&mut self) {
+        if let Some(name) = self.private_name.take() {
+            self.email.clone_from(&name);
+            self.label = name;
+        }
+    }
 }
 
 /// Explicit R19 Not Used membership, independent of temporary availability.

@@ -95,7 +95,7 @@ pub fn resolve(mode: qb_core::config::TrayTheme) -> bool {
         qb_core::config::TrayTheme::System => system_dark(),
     }
 }
-pub const COMMENTED_DEFAULTS: &str = "# quota-baton configuration; uncomment values to override defaults.\n# [tray]\n# theme = \"light\" # light | dark | system\n# burst_new_sessions = 30\n# limit_layout = \"stacked\" # stacked | side\n# limit_text = \"inline\" # inline | above\n";
+pub const COMMENTED_DEFAULTS: &str = "# quota-baton configuration; uncomment values to override defaults.\n# [tray]\n# theme = \"light\" # light | dark | system\n# burst_new_sessions = 30\n# limit_layout = \"stacked\" # stacked | side\n# limit_text = \"inline\" # inline | above\n# private_names = false # true hides account names\n";
 
 #[cfg(test)]
 mod configured_theme_tests {

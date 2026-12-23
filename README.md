@@ -9,7 +9,7 @@
 
 Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install)
 
-Double-click the Windows tray icon to open the app window. **Conversations** shows which account handles each one. Here, `dana` has hit its five-hour limit and `test-harness` continues on `team`.
+Double-click the Windows tray icon to open the app. Here, `dana` hit its five-hour limit and `test-harness` continues on `team`.
 
 <a href="docs/assets/ui-overview-light.png?raw=1">
   <picture>
@@ -18,7 +18,7 @@ Double-click the Windows tray icon to open the app window. **Conversations** sho
   </picture>
 </a>
 
-Click the tray icon once to check remaining quota.
+Click once to check remaining quota.
 
 <p align="center">
   <a href="docs/assets/ui-flyout-light.png?raw=1"><picture>
@@ -27,7 +27,7 @@ Click the tray icon once to check remaining quota.
   </picture></a>
 </p>
 
-**Usage** compares what is left with an even pace and shows what you used. This one shows a day of recorded use, with account names and dates changed. The other pictures use sample data.
+**Usage** compares what is left with an even pace. This is a recorded day with names and dates changed. Other pictures use sample data.
 
 <a href="docs/assets/ui-usage-light.png?raw=1">
   <picture>
@@ -35,6 +35,20 @@ Click the tray icon once to check remaining quota.
     <img src="docs/assets/ui-usage-light.png" alt="The Usage page with recorded, anonymized activity: the weekly limits left for Claude and Codex, tokens used in each of the last 24 hours, and a chart for each account with forecasts to the right of Now.">
   </picture>
 </a>
+
+<details>
+<summary>Compare your accounts</summary>
+
+<a href="docs/assets/ui-accounts-light.png?raw=1">
+  <picture>
+    <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="docs/assets/ui-accounts-narrow-dark.png">
+    <source media="(max-width: 767px)" srcset="docs/assets/ui-accounts-narrow-light.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-accounts-dark.png">
+    <img src="docs/assets/ui-accounts-light.png" alt="The Accounts page lists Claude and Codex accounts with the quota left in each five-hour and weekly window. The selected account, team, shows its forecast and its own settings.">
+  </picture>
+</a>
+
+</details>
 
 <details>
 <summary>See why the account switched</summary>
@@ -58,7 +72,7 @@ Click the tray icon once to check remaining quota.
     <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="docs/assets/ui-settings-narrow-dark.png">
     <source media="(max-width: 767px)" srcset="docs/assets/ui-settings-narrow-light.png">
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-settings-dark.png">
-    <img src="docs/assets/ui-settings-light.png" alt="The Settings page holds what applies to every account: placing new conversations, language, theme and tray layout, alerts, stopping paid keys and automatic reset credits, and files and version.">
+    <img src="docs/assets/ui-settings-light.png" alt="The Settings page holds what applies to every account: placing new conversations, language, theme, tray layout and hiding account names, alerts, stopping paid keys and automatic reset credits, and files and version.">
   </picture>
 </a>
 

@@ -528,7 +528,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2666,
+        "line": 2681,
         "rule": "admin-json",
         "snippet": "json!(earliest.as_ref().map(|(_, reset)| *reset))",
         "field": "",
@@ -542,7 +542,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2667,
+        "line": 2682,
         "rule": "admin-json",
         "snippet": "json!(earliest.map(|(id, _)| id))",
         "field": "",
@@ -556,7 +556,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2668,
+        "line": 2683,
         "rule": "admin-json",
         "snippet": "json!(accounts.iter().any(|other| {\n                    other.provider == a.provider\n                        && entitled.contains(&other.id)\n                        && other.user_state == UserState::Active\n                        && !other.drain\n                        && self\n                            .model_quota_status(other, model, now)\n                            .is_some_and(|status| status.model_limited)\n                }))",
         "field": "",
@@ -570,7 +570,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2684,
+        "line": 2699,
         "rule": "admin-json",
         "snippet": "json!(now)",
         "field": "",
@@ -584,7 +584,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3663,
+        "line": 3679,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"quota_updated\",\"data\":{\"id\":id,\"snapshot\":snapshot}})",
         "field": "",
@@ -598,7 +598,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3937,
+        "line": 3953,
         "rule": "admin-json",
         "snippet": "json!({\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"quota-baton: bound account is cooling\",\"resets_at\":until.timestamp(),\"resets_in_seconds\":seconds}})",
         "field": "",
@@ -612,7 +612,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3939,
+        "line": 3955,
         "rule": "admin-json",
         "snippet": "json!({\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"quota-baton: bound account is cooling\"}})",
         "field": "",
@@ -626,7 +626,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 4215,
+        "line": 4231,
         "rule": "admin-json",
         "snippet": "json!({\"error\":{\"type\":\"usage_limit_reached\",\"message\":message,\"resets_at\":until.timestamp(),\"resets_in_seconds\":seconds}})",
         "field": "",
@@ -640,7 +640,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 4217,
+        "line": 4233,
         "rule": "admin-json",
         "snippet": "json!({\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":message}})",
         "field": "",
@@ -654,7 +654,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 4186,
+        "line": 4202,
         "rule": "admin-json",
         "snippet": "json!({\"error\":{\"type\":\"invalid_request_error\",\"message\":message}})",
         "field": "",
@@ -668,7 +668,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 5102,
+        "line": 5118,
         "rule": "admin-json",
         "snippet": "json!(\"quota_notice\")",
         "field": "",
@@ -682,7 +682,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 5103,
+        "line": 5119,
         "rule": "admin-json",
         "snippet": "json!(account.id)",
         "field": "",
@@ -696,7 +696,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 5104,
+        "line": 5120,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"core_warning\",\"data\":data})",
         "field": "",
@@ -710,7 +710,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 5150,
+        "line": 5166,
         "rule": "admin-json",
         "snippet": "json!([\r\n        account.health,\r\n        account.user_state,\r\n        account.drain,\r\n        account.allow_credits,\r\n        account.quota_cooling,\r\n        account.payment_until\r\n    ])",
         "field": "",
@@ -1466,7 +1466,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 190,
+        "line": 205,
         "rule": "serde-default",
         "snippet": "default",
         "field": "organization_uuid",
@@ -1480,7 +1480,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 226,
+        "line": 241,
         "rule": "serde-default",
         "snippet": "default",
         "field": "probe_pending",
@@ -1833,6 +1833,20 @@
         "line": 55,
         "rule": "serde-default",
         "snippet": "default",
+        "field": "private_name",
+        "field_type": "Option<String>",
+        "owner": "struct:AdminAccount",
+        "attribute": "#[serde(default, skip_serializing_if = \"Option::is_none\")]"
+      },
+      "count": 1,
+      "reason": "C12.2 additive hidden account name: absent from earlier cores and while the mode is off; None never stands for a hidden name, and the required label and email members stay unchanged."
+    },
+    {
+      "key": {
+        "file": "crates/qb-proto/src/admin_account.rs",
+        "line": 59,
+        "rule": "serde-default",
+        "snippet": "default",
         "field": "subscription",
         "field_type": "Option<AdminSubscription>",
         "owner": "struct:AdminAccount",
@@ -1844,7 +1858,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3361,
+        "line": 3377,
         "rule": "admin-json",
         "snippet": "json!({\"name\":cause.window,\"observed_at\":cause.started_at})",
         "field": "",
@@ -1858,7 +1872,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3386,
+        "line": 3402,
         "rule": "admin-json",
         "snippet": "json!(report.started_at)",
         "field": "",
@@ -1872,7 +1886,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3649,
+        "line": 3665,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"quota_hold_cleared\",\"data\":{\n                        \"id\":account_id,\"reason\":\"window_gone_after_plan_change\"\n                    }})",
         "field": "",
@@ -1942,7 +1956,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 57,
+        "line": 61,
         "rule": "serde-default",
         "snippet": "default",
         "field": "reset_credits",
@@ -1956,7 +1970,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/quota/reset_credits.rs",
-        "line": 946,
+        "line": 960,
         "rule": "serde-default",
         "snippet": "default",
         "field": "_windows_reset",
@@ -2026,7 +2040,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/quota/reset_credits.rs",
-        "line": 606,
+        "line": 620,
         "rule": "admin-json",
         "snippet": "json!({\"program\":\"cedar_ember\",\"grant_id\":fence.grant,\"request_id\":fence.request})",
         "field": "",
@@ -2152,7 +2166,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 74,
+        "line": 78,
         "rule": "serde-default",
         "snippet": "default",
         "field": "reserve_5h",
@@ -2166,7 +2180,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 76,
+        "line": 80,
         "rule": "serde-default",
         "snippet": "default",
         "field": "reserve_7d",
@@ -2180,7 +2194,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 78,
+        "line": 82,
         "rule": "serde-default",
         "snippet": "default",
         "field": "reserve_blocked",

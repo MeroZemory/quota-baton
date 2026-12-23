@@ -356,9 +356,9 @@ def names_never_look_alike(s):
         rows = s.p.evaluate("""()=>[...document.querySelectorAll('.acct .who .name')].map(e=>{const b=e.querySelector('b');const c=document.createElement('canvas').getContext('2d');const s=getComputedStyle(b);c.font=`${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;let v=b.textContent;if(b.scrollWidth>b.clientWidth){while(v&&c.measureText(v+'…').width>b.clientWidth)v=v.slice(0,-1)}const g=e.querySelector('.tag');const t=g?.getBoundingClientRect();const box=e.closest('.who').getBoundingClientRect();return [e.closest('.acct').dataset.key,v.toLowerCase(),g?.textContent||'',!t||t.right<=box.right+1]})""")
         ids = {a["id"]: a["provider"] for a in s.p.evaluate("QB.state.accounts")}
         rows = [r for r in rows if r[0].removeprefix("acct:") in ids]
-        assert len(rows) == 14, (width, len(rows))
+        assert len(rows) == len(ids) >= 13, (width, len(rows))
         seen = {(ids[r[0].removeprefix("acct:")], r[1], r[2]) for r in rows}
-        assert len(seen) == 14 and all(r[3] for r in rows), (width, rows)
+        assert len(seen) == len(ids) and all(r[3] for r in rows), (width, rows)
     s.p.set_viewport_size({"width": 1260, "height": 900})
 
 
@@ -898,6 +898,45 @@ def settings(s):
         s.until(f"QB.state.settings.{key}==={value}")
     saved = s.api("GET", "/admin/v1/settings")
     assert saved["gate_weekly_pct"] == 80 and saved["spread_threshold"] == 7, saved
+
+
+@test
+def names_can_be_hidden(s):
+    """켜면 화면과 화면이 받은 상태 어디에도 원래 이름이 없고, 껐다 켜도 같은 모양이다."""
+    names = "Object.fromEntries(QB.state.accounts.map(a=>[a.id,[a.provider,a.name.email]]))"
+    was = s.p.evaluate(names)
+
+    def turn(on):
+        s.go(page="settings")
+        s.k("private").click()
+        s.until(f"QB.state.settings.private_names==={json.dumps(on)} && QB.state.accounts.some(a=>a.name.email.includes('***'))==={json.dumps(on)}")
+
+    turn(True)
+    hidden = s.p.evaluate(names)
+    names_never_look_alike(s)
+    places = [{"page": p} for p in ("accounts", "conversations", "usage", "activity", "settings")] + [{"page": "accounts", "account": i} for i in was]
+    secret = {part for _, email in PEOPLE for part in (email.lower(), email.split("@")[0].lower()) if len(part) > 4 or "@" in part}
+    for place in places:
+        s.go(**place)
+        time.sleep(0.5 if place["page"] == "usage" else 0.1)
+        seen = (s.p.evaluate("document.body.outerHTML+JSON.stringify(QB.state)")).lower()
+        assert not (told := [x for x in secret if x in seen]), (place, told)
+    # 리셋권을 쓰기 전에 묻는 창은 코어가 따로 보내는 이름을 쓴다. 누르지는 않는다.
+    s.go(page="accounts", account=next(i for i, (_, email) in was.items() if email == "studio@one.invalid"))
+    if s.k("reset:check").count():
+        s.k("reset:check").click()
+    s.k("reset:use").click()
+    s.p.locator("#dialog .foot button").last.wait_for()
+    seen = s.p.evaluate("document.getElementById('dialog').outerHTML").lower()
+    assert not (told := [x for x in secret if x in seen]), ("reset dialog", told)
+    s.shot("names-hidden-reset")
+    s.go(page="accounts")
+    s.shot("names-hidden")
+    turn(False)
+    assert s.p.evaluate(names) == was
+    turn(True)
+    assert s.p.evaluate(names) == hidden
+    turn(False)
 
 
 @test

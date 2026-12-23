@@ -840,6 +840,7 @@ theme = "light"                  # "light", "dark", "system"; tray-v2.md §1
 burst_new_sessions = 30           # per client per 10 minutes; toast on excess (R8 I-40)
 limit_layout = "stacked"          # "stacked" (default since 2026-12-22) or "side"; rows narrower than the side-by-side threshold stay stacked
 limit_text = "inline"             # "inline" (default since 2026-12-22): label, remaining, gauge and reset on one line; "above": text above each gauge
+private_names = false             # true: the tray, app window, alerts and account lists show hidden account names (C12.2)
 
 [dashboard]
 resolve_claude_project = true     # filename-only Claude project lookup; false disables it
@@ -960,6 +961,16 @@ Subscription dates are optional provider facts, never billing anchors or eligibi
 - Reopening a conversation already in the qb home reads only that conversation and its history and fork ancestors, located through the state database and file names. Those files keep every path, chain, conflict, link and writer check. If the database cannot place one of them, the whole home is read instead of skipping a check.
 - Interactive resume may wait for a closed source to reach 120 seconds of inactivity before taking the store lock. A live writer or intervening change invalidates the attempt. Manual import retains its recent-write refusal.
 - Independent staged moves may prepare concurrently. On store-lock contention, wait cancellably and retry acquisition. No FIFO order is guaranteed. Serialize mutations and revalidate the approved plan under lock, including source files, database state and relevant mappings. Never silently refresh consent onto a changed plan. Preserve live-session, conflicting-journal and recovery checks. This waiting rule does not extend to every share or recovery operation.
+
+### C12.2 Hidden account names
+
+`[tray] private_names = true` hides account names in the tray, the app window, alerts, `accounts list` and `status`. The admin state then carries `private_name` for each account that has an address or a label; it is absent while the mode is off. The admin API itself stays complete, because it serves the owner's token only.
+
+- **One label per name, for good.** The running core gives a name its label the first time it is listed with the mode on, and never chooses again: not when accounts are added, removed or added again, and not when the mode is switched. Choosing again for each set of accounts cannot be safe. For any such rule that keeps accounts apart, a picture with two look-alike accounts exists for every character of a name, so enough pictures spell it.
+- **Hard gate.** A label shows at most a third of the part before `@`, and never more than four characters, whatever the other accounts are. Every hidden run is `***`, whatever its length.
+- **Choice.** The first character (the first two of names with nine or more) always shows. If another present name fits, the fewest further characters are added with which none fits; equally good choices are drawn at random. If none is enough, only the default part shows and the account ID tells the accounts apart.
+- **Storage.** `private-names.json` keeps a random salt and maps the salted hash of a name to its label, also for removed accounts. If the file cannot be read or written, names show as `***`; the file is not replaced, since a new one would give out new labels.
+- **Not covered:** the address in sign-in, import and takeover screens, conversation titles, folder names, logs, and account IDs.
 
 ## C13. Acceptance
 

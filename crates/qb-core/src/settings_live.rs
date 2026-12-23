@@ -113,6 +113,8 @@ pub struct SettingsSnapshot {
     pub limit_layout: LimitLayout,
     #[serde(default)]
     pub limit_text: LimitText,
+    #[serde(default)]
+    pub private_names: bool,
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
     pub gate_weekly_pct: f64,
@@ -144,6 +146,8 @@ pub struct SettingsPatch {
     pub limit_layout: Option<LimitLayout>,
     #[serde(default)]
     pub limit_text: Option<LimitText>,
+    #[serde(default)]
+    pub private_names: Option<bool>,
     pub burst_new_sessions: Option<u32>,
     pub spread_threshold: Option<usize>,
     pub gate_weekly_pct: Option<f64>,
@@ -220,6 +224,7 @@ pub(crate) fn read_snapshot(
         },
         limit_layout: LimitLayout::of(config.tray.limit_layout),
         limit_text: LimitText::of(config.tray.limit_text),
+        private_names: config.tray.private_names,
         burst_new_sessions: config.tray.burst_new_sessions,
         spread_threshold: config.routing.spread_threshold,
         gate_weekly_pct: config.routing.gate_weekly_pct,
@@ -324,6 +329,14 @@ pub(crate) fn prepare_edit(
         );
         snapshot.limit_text = text;
     }
+    if let Some(on) = patch.private_names {
+        put(
+            table(doc.as_table_mut(), "tray")?,
+            "private_names",
+            Value::from(on),
+        );
+        snapshot.private_names = on;
+    }
     if let Some(threshold) = patch.burst_new_sessions {
         put(
             table(doc.as_table_mut(), "tray")?,
@@ -417,6 +430,9 @@ pub(crate) fn prepare_edit(
             .limit_text
             .is_some_and(|text| text != LimitText::of(candidate.tray.limit_text))
         || patch
+            .private_names
+            .is_some_and(|on| on != candidate.tray.private_names)
+        || patch
             .burst_new_sessions
             .is_some_and(|threshold| threshold != candidate.tray.burst_new_sessions)
         || patch
@@ -454,6 +470,7 @@ mod tests {
             language: Language::Ko,
             limit_layout: LimitLayout::Stacked,
             limit_text: LimitText::Inline,
+            private_names: false,
             burst_new_sessions: 30,
             spread_threshold: config.routing.spread_threshold,
             gate_weekly_pct: config.routing.gate_weekly_pct,
@@ -627,6 +644,25 @@ mod tests {
         assert_eq!(config.tray.burst_new_sessions, 32);
         assert_eq!(config.accounts["synthetic"].spread_threshold, None);
         assert_eq!(state.revision, revision(Some(&edited)));
+    }
+
+    #[test]
+    fn private_names_turn_on_and_off_and_are_off_for_older_files() {
+        let original = "[tray]\ntheme = 'dark' # keep\n";
+        assert!(!Config::parse_text(original).unwrap().tray.private_names);
+        let mut text = original.to_owned();
+        for on in [true, false] {
+            let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+                "revision": revision(Some(&text)), "private_names": on
+            }))
+            .unwrap();
+            let (edited, result) =
+                prepare_edit(Some(&text), snapshot(&text), &patch, &BTreeMap::new()).unwrap();
+            assert!(edited.contains("theme = 'dark' # keep"));
+            assert!(result.private_names == on);
+            assert!(Config::parse_text(&edited).unwrap().tray.private_names == on);
+            text = edited;
+        }
     }
 
     #[test]

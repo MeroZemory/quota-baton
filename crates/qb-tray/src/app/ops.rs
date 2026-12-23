@@ -112,6 +112,8 @@ pub struct LiveSettings {
     pub limit_layout: String,
     #[serde(default = "default_limit_text")]
     pub limit_text: String,
+    #[serde(default)]
+    pub private_names: bool,
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
     pub gate_weekly_pct: Option<f64>,
@@ -169,6 +171,7 @@ args! {
     Id { id: String }
     Display { #[serde(default)] language: Option<String>, #[serde(default)] theme: Option<String> }
     TrayLimits { #[serde(default)] limit_layout: Option<String>, #[serde(default)] limit_text: Option<String> }
+    Privacy { private_names: bool }
     Notifications { burst_new_sessions: u32 }
     Placement { #[serde(default)] spread_threshold: Option<usize>, #[serde(default)] gate_weekly_pct: Option<f64> }
     AccountSpread { id: String, spread_threshold: Option<usize> }
@@ -285,6 +288,7 @@ pub enum Op {
     Conversation(Id),
     Display(Display),
     TrayLimits(TrayLimits),
+    Privacy(Privacy),
     Notifications(Notifications),
     Placement(Placement),
     AccountSpread(AccountSpread),
@@ -338,6 +342,7 @@ pub fn decode(body: &[u8]) -> Outcome<Request> {
         "conversation" => Op::Conversation(args(body)?),
         "display" => Op::Display(args(body)?),
         "tray_limits" => Op::TrayLimits(args(body)?),
+        "privacy" => Op::Privacy(args(body)?),
         "notifications" => Op::Notifications(args(body)?),
         "placement" => Op::Placement(args(body)?),
         "account_spread" => Op::AccountSpread(args(body)?),
@@ -432,6 +437,7 @@ pub(super) async fn settings(client: &AdminClient, op: &Op, revision: Option<&st
             ("limit_layout", json!(a.limit_layout)),
             ("limit_text", json!(a.limit_text)),
         ],
+        Op::Privacy(a) => vec![("private_names", json!(a.private_names))],
         Op::Notifications(a) => vec![("burst_new_sessions", json!(a.burst_new_sessions))],
         Op::Placement(a) => vec![
             ("spread_threshold", json!(a.spread_threshold)),

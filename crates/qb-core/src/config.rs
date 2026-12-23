@@ -170,6 +170,8 @@ pub struct TrayConfig {
     pub limit_layout: TrayLimitLayout,
     /// Where each limit's remaining percent and reset time sit.
     pub limit_text: TrayLimitText,
+    /// Hide most of every account name ("m***r***"); see `private_names`.
+    pub private_names: bool,
 }
 
 impl Default for TrayConfig {
@@ -179,6 +181,7 @@ impl Default for TrayConfig {
             burst_new_sessions: 30,
             limit_layout: TrayLimitLayout::Stacked,
             limit_text: TrayLimitText::Inline,
+            private_names: false,
         }
     }
 }

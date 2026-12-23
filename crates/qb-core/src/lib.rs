@@ -24,6 +24,7 @@ pub mod paid;
 pub mod phase0;
 pub(crate) mod placement_capacity;
 pub(crate) mod platform;
+pub mod private_names;
 pub mod provider_forecast;
 pub mod quota;
 pub mod relay;

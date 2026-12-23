@@ -326,3 +326,23 @@ fn live_transport_rejects_unknown_envelope_metrics_but_archives_are_explicitly_c
         assert_eq!(legacy.accounts.len(), 1);
     }
 }
+
+#[test]
+fn a_hidden_name_replaces_address_and_label_in_the_live_state() {
+    let mut payload = wire(json!({"kind":"oauth"}));
+    payload["accounts"][0]["label"] = json!("synthetic-person's Organization");
+    payload["accounts"][0]["email"] = json!("synthetic-person@example.test");
+    let read = |payload: &Value| -> TraySnapshot {
+        serde_json::from_slice(&serde_json::to_vec(payload).unwrap()).unwrap()
+    };
+    assert_eq!(
+        read(&payload).accounts[0].email,
+        "synthetic-person@example.test"
+    );
+    payload["accounts"][0]["private_name"] = json!("sy***");
+    let state = read(&payload);
+    assert_eq!(state.accounts[0].email, "sy***");
+    let shown = serde_json::to_string(&state).unwrap()
+        + &serde_json::to_string(&state.presentation().unwrap()).unwrap();
+    assert!(!shown.contains("synthetic-person"), "{shown}");
+}

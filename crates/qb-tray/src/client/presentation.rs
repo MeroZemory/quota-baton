@@ -25,7 +25,15 @@ impl std::ops::DerefMut for PresentationSnapshot {
 }
 impl<'de> Deserialize<'de> for PresentationSnapshot {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        qb_proto::admin_state::deserialize_legacy(deserializer, false).map(Self)
+        qb_proto::admin_state::deserialize_legacy(deserializer, false).map(
+            |mut state: PresentationState| {
+                state
+                    .accounts
+                    .iter_mut()
+                    .for_each(PresentationAccount::hide_name);
+                Self(state)
+            },
+        )
     }
 }
 
@@ -45,6 +53,9 @@ pub struct PresentationAccount {
     pub label: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
+    /// See [`PresentationAccount::hide_name`]; never passed on.
+    #[serde(default, skip_serializing)]
+    private_name: Option<String>,
     #[serde(default)]
     pub plan: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,4 +171,42 @@ pub struct QuotaWindow {
     pub observed_at: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
+}
+
+impl PresentationAccount {
+    /// While the core hides account names, the hidden form replaces the address
+    /// and the label here, before the tray, its notices or the app window see them.
+    fn hide_name(&mut self) {
+        if let Some(name) = self.private_name.take() {
+            self.email = Some(name.clone());
+            self.label = Some(name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hidden_name_replaces_address_and_label_everywhere() {
+        let snapshot: PresentationSnapshot =
+            serde_json::from_value(serde_json::json!({"accounts":[
+            {"id":"cl-00000a","provider":"claude","email":"sample@example.test",
+             "label":"sample@example.test's Organization","private_name":"s***p***"},
+            {"id":"cx-00000b","provider":"codex","email":"other@example.test","label":"Team"}]}))
+            .unwrap();
+        let out = serde_json::to_string(&snapshot).unwrap();
+        assert!(
+            !out.contains("sample") && !out.contains("private_name"),
+            "{out}"
+        );
+        assert_eq!(snapshot.accounts[0].email.as_deref(), Some("s***p***"));
+        assert_eq!(snapshot.accounts[0].label.as_deref(), Some("s***p***"));
+        assert_eq!(
+            snapshot.accounts[1].email.as_deref(),
+            Some("other@example.test")
+        );
+        assert_eq!(snapshot.accounts[1].label.as_deref(), Some("Team"));
+    }
 }

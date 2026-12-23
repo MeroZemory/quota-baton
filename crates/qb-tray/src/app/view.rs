@@ -106,6 +106,7 @@ pub fn state(input: &Inputs<'_>) -> Value {
         "settings": {
             "limit_layout": settings.limit_layout,
             "limit_text": settings.limit_text,
+            "private_names": settings.private_names,
             "burst_new_sessions": settings.burst_new_sessions,
             "spread_threshold": settings.spread_threshold,
             "gate_weekly_pct": settings.gate_weekly_pct,

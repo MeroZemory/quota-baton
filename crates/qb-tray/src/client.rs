@@ -939,7 +939,13 @@ impl std::ops::DerefMut for TraySnapshot {
 }
 impl<'de> Deserialize<'de> for TraySnapshot {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        qb_proto::admin_state::deserialize_compat(deserializer, false).map(Self)
+        let mut state: qb_proto::AdminState<qb_proto::AdminAccount, StateWarning, StatePools> =
+            qb_proto::admin_state::deserialize_compat(deserializer, false)?;
+        // The one door: the tray, its notices and the app window all read through here.
+        for account in &mut state.accounts {
+            account.hide_name();
+        }
+        Ok(Self(state))
     }
 }
 impl TraySnapshot {
