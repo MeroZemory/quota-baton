@@ -243,13 +243,37 @@ async fn actual_history_routes_roundtrip_empty_populated_sparse_and_nullable_fac
         let spans=account["credits_spans"].as_array().unwrap();
         assert!(spans.iter().any(|span|span[1].is_null()));
         assert!(spans.iter().any(|span|!span[1].is_null()));
+        h.obs.record_request(serde_json::from_value(serde_json::json!({
+            "ts":now.to_rfc3339(),"req":"synthetic","family":"codex","route":"POST /v1/responses",
+            "transport":"http","account":id.as_str(),"session":null,"model":null,"originator":null,"ua":null,
+            "status":200,"upstream_status":200,"ttfb_ms":1,"dur_ms":2,"bytes_in":3,"bytes_out":4,"attempts":1,
+            "outcome":"ok","tool_calls":2,"cache_usage":{"input_tokens":10,"cached_tokens":4,
+            "cache_creation_input_tokens":null,"output_tokens":5},
+        })).unwrap());
+        let consumption=loop {
+            let value=same_response::<qb_proto::consumption::ConsumptionResponse>(&client,&h,"consumption?range=24h").await;
+            // The ledger is written and read beside the server.
+            if value["incomplete"]==false && value["rows"].as_array().unwrap().len()==1 { break value; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let mut row=consumption["rows"][0].clone();
+        assert!(row.as_object_mut().unwrap().remove("at").unwrap().is_string());
+        assert_eq!(row,serde_json::json!({"account":id.as_str(),"model":null,"requests":1,"cached":4,"fresh":6,
+            "written":0,"output":5,"tools":2,"unmeasured":0}));
+        assert_eq!(consumption["step"],"hour");
+        assert_eq!(consumption["metrics"],serde_json::json!(["tokens","requests","tools"]));
+        assert_eq!(consumption.as_object().unwrap().len(),6);
+        for range in ["7d","30d"] {
+            let value=same_response::<qb_proto::consumption::ConsumptionResponse>(&client,&h,&format!("consumption?range={range}")).await;
+            assert_eq!(value["step"],"day");
+        }
         same_client_response(&h).await;
-        for path in ["activity?limit=0","usage-history?hours=0","usage-history?hours=49"] {
+        for path in ["activity?limit=0","usage-history?hours=0","usage-history?hours=49","consumption","consumption?range=48h"] {
             let response=client.get(format!("http://{}/admin/v1/{path}",h.servers.admin_addr))
                 .bearer_auth(ADMIN).send().await.unwrap();
             assert_eq!(response.status(),StatusCode::BAD_REQUEST);
         }
-        for path in ["activity","usage-history"] {
+        for path in ["activity","usage-history","consumption?range=24h"] {
             let response=client.get(format!("http://{}/admin/v1/{path}",h.servers.admin_addr))
                 .send().await.unwrap();
             assert_eq!(response.status(),StatusCode::UNAUTHORIZED);

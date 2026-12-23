@@ -9,7 +9,7 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "Reset credits expiring: {0} · {1}\n{2}h {3}m left\n{4} target used {5}% · current {6}%",
     ),
     ("일부 모델 한도", "Model limit"),
-    ("예약분 도달", "Reserve reached"),
+    ("남겨 둘 양에 도달", "At kept amount"),
     ("모델 주간", "Model weekly"),
     ("{0} 주간", "{0} weekly"),
     (
@@ -32,8 +32,6 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "Check the account status first.",
     ),
     ("리셋권 사용 중…", "Using reset credit…"),
-    ("기록된 만료 {0}", "Recorded expiry {0}"),
-    ("리셋권 · 확인 전", "Reset credits · not observed"),
     ("리셋권을 새로고침해 주세요.", "Refresh reset credits."),
     ("리셋권 · 지원 안 함", "Reset credits · unsupported"),
     ("만료 없음", "Never expires"),
@@ -73,21 +71,8 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "Reset credits remaining after use: unknown",
     ),
     (
-        "리셋권 · 오래된 정보 · 제공자 보고 {0}",
-        "Reset credits · stale · provider reported {0}",
-    ),
-    ("리셋권 0개", "Reset credits: 0"),
-    (
         "리셋권 {0}개 · 가장 빠른 만료 {1}",
         "Reset credits: {0} · earliest expiry {1}",
-    ),
-    (
-        "리셋권 · 제공자 보고 {0} · 상세·만료 확인 필요",
-        "Reset credits · provider reported {0} · details/expiry unverified",
-    ),
-    (
-        "수량·자격·만료를 확인하려면 새로고침하세요.",
-        "Refresh to verify count, eligibility and expiry.",
     ),
     ("확인 시각 {0}", "Observed {0}"),
     (
@@ -116,10 +101,6 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "Reset-credit information is invalid. Refresh it.",
     ),
     (
-        "사용 결과를 확인하지 못했습니다. 상태를 다시 확인해 주세요.",
-        "Could not confirm the outcome. Refresh the status before using another credit.",
-    ),
-    (
         "리셋권을 확인하지 못했습니다. 새로고침하세요.",
         "Could not check reset credits. Refresh the status.",
     ),
@@ -142,9 +123,7 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "No eligible Codex limits to reset.",
     ),
     ("리셋권 확인 중…", "Checking reset credits…"),
-    ("리셋권 새로고침", "Refresh reset credits"),
     ("리셋권 1개 사용", "Use one reset credit"),
-    ("리셋권 · 계정 메뉴…", "Reset credits · account menu…"),
     ("세션 번호가 올바르지 않습니다", "Invalid session ID"),
     (
         "대시보드 세션 응답이 요청과 다릅니다",
@@ -279,10 +258,6 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
         "리셋권 정보가 변경되었습니다. 다시 확인해 주세요.",
         "Reset credit details changed. Check again.",
     ),
-    (
-        "초기화: {0} · {1}회 남음 · {2}",
-        "Clears: {0} · {1} uses left · {2}",
-    ),
     ("{0} {1}개", "{0}: {1}"),
     ("리셋권 · {0}", "Reset credits · {0}"),
     (" · 가장 빠른 만료 {0}", " · Earliest expiry {0}"),
@@ -290,7 +265,6 @@ pub(crate) const STRINGS: &[(&str, &str)] = &[
     ("{0} 리셋권 상세 정보", "{0} reset credit details"),
     ("사용 후 남는 횟수: {0}", "Uses left after reset: {0}"),
     ("초기화했습니다: {0}", "Reset: {0}"),
-    ("남은 횟수: {0}", "Uses left: {0}"),
     ("주간 초기화 시각: {0}", "Weekly reset: {0}"),
     ("사용할 리셋권을 선택하세요.", "Choose a reset credit."),
     (

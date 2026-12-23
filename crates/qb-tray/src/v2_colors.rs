@@ -45,32 +45,32 @@ impl Palette {
         let c = Rgb::hex;
         if dark {
             Self {
-                surface: c(0x202020),
-                footer: c(0x1b1b1b),
-                popup: c(0x2c2c2c),
-                border: c(0x3a3a3a),
-                popup_border: c(0x474747),
-                text: c(0xf3f3f3),
-                secondary: c(0xa8a8a8),
-                disabled: c(0x727272),
-                divider: c(0x313131),
-                track: c(0x3a3a3a),
-                bars: [c(0x5dbb63), c(0xe0a84a), c(0xef6f61), c(0x727272)],
-                dots: [c(0x6ccb8f), c(0xe0a84a), c(0xef6f61), c(0x8a8a8a)],
+                surface: c(0x172928),
+                footer: c(0x10201e),
+                popup: c(0x1d3331),
+                border: c(0x354b5f),
+                popup_border: c(0x4b6276),
+                text: c(0xf0f5fa),
+                secondary: c(0xb2c6d8),
+                disabled: c(0x8096aa),
+                divider: c(0x304459),
+                track: c(0x354b5f),
+                bars: [c(0x4ac7b4), c(0xefb655), c(0xff8076), c(0x8096aa)],
+                dots: [c(0x52d6bd), c(0xefb655), c(0xff8076), c(0x8b9eaf)],
                 chips: [
-                    (c(0x1d3346), c(0x60cdff)),
-                    (c(0x3d2f14), c(0xe8b864)),
-                    (c(0x432020), c(0xf08a80)),
-                    (c(0x2e2e2e), c(0xb5b5b5)),
-                    (c(0xdadce0), c(0x1a1a1a)),
+                    (c(0x20463d), c(0x88dfc2)),
+                    (c(0x493719), c(0xf7c16a)),
+                    (c(0x532c33), c(0xffada6)),
+                    (c(0x2a3b4d), c(0xc3d1df)),
+                    (c(0xd3dfec), c(0x142e29)),
                 ],
-                warning: c(0xe8b864),
-                bad: c(0xf08a80),
-                accent: c(0x60cdff),
+                warning: c(0xf7c16a),
+                bad: c(0xffada6),
+                accent: c(0x88dfc2),
                 on_accent: c(0),
-                button: c(0x2d2d2d),
-                button_border: c(0x3d3d3d),
-                check_border: c(0x9a9a9a),
+                button: c(0x24384a),
+                button_border: c(0x4a6279),
+                check_border: c(0xa4b9cd),
                 focus_outer: c(0xffffff),
                 focus_inner: c(0),
                 dark,
@@ -78,36 +78,56 @@ impl Palette {
         } else {
             Self {
                 surface: c(0xffffff),
-                footer: c(0xf7f7f7),
+                footer: c(0xf3f6f5),
                 popup: c(0xffffff),
-                border: c(0xd9d9d9),
-                popup_border: c(0xd4d4d4),
-                text: c(0x1a1a1a),
-                secondary: c(0x5f6368),
-                disabled: c(0xa3a3a3),
-                divider: c(0xebebeb),
-                track: c(0xe3e6ea),
-                bars: [c(0x2e7d32), c(0xb7791f), c(0xc42b1c), c(0xa3a3a3)],
-                dots: [c(0x2c7a4b), c(0xb7791f), c(0xc42b1c), c(0x8a8f95)],
+                border: c(0xcbd7e2),
+                popup_border: c(0xbdcddd),
+                text: c(0x142e29),
+                secondary: c(0x526b65),
+                disabled: c(0x8496a7),
+                divider: c(0xe1e9f0),
+                track: c(0xdfe8ef),
+                bars: [c(0x08786e), c(0xa96509), c(0xc03832), c(0x8496a7)],
+                dots: [c(0x08786e), c(0xa96509), c(0xc03832), c(0x6c8296)],
                 chips: [
-                    (c(0xe8f1fb), c(0x005fb8)),
-                    (c(0xfbf0dc), c(0x8a560a)),
-                    (c(0xfcebe9), c(0xb42318)),
-                    (c(0xeef0f2), c(0x50555b)),
-                    (c(0x3d4148), c(0xffffff)),
+                    (c(0xdcece5), c(0x00684f)),
+                    (c(0xfff0d2), c(0x86500a)),
+                    (c(0xffebe9), c(0xae2c26)),
+                    (c(0xedf2f7), c(0x44596e)),
+                    (c(0x34495e), c(0xffffff)),
                 ],
-                warning: c(0x8a560a),
-                bad: c(0xb42318),
-                accent: c(0x005fb8),
+                warning: c(0x86500a),
+                bad: c(0xae2c26),
+                accent: c(0x00684f),
                 on_accent: c(0xffffff),
-                button: c(0xfbfbfb),
-                button_border: c(0xd1d1d1),
-                check_border: c(0x8a8a8a),
+                button: c(0xf8fafd),
+                button_border: c(0xc4d1dd),
+                check_border: c(0x8b9eaf),
                 focus_outer: c(0),
                 focus_inner: c(0xffffff),
                 dark,
             }
         }
+    }
+    /// Fill and edge of a provider's heading band, mixed like `.ghead` in the app window's style sheet.
+    pub fn group(self, provider: &str) -> (Rgb, Rgb) {
+        let tint = match (provider, self.dark) {
+            ("claude", false) => Rgb::hex(0xc15f3c),
+            ("claude", true) => Rgb::hex(0xe07a52),
+            ("codex", false) => Rgb::hex(0x3f6fd8),
+            ("codex", true) => Rgb::hex(0x5b8def),
+            _ => self.disabled,
+        };
+        let mix = |percent: u32| {
+            let one =
+                |a: u8, b: u8| ((a as u32 * percent + b as u32 * (100 - percent)) / 100) as u8;
+            Rgb(
+                one(tint.0, self.surface.0),
+                one(tint.1, self.surface.1),
+                one(tint.2, self.surface.2),
+            )
+        };
+        (mix(15), mix(38))
     }
     pub fn chip(self, tone: Tone) -> (Rgb, Rgb) {
         self.chips[match tone {
@@ -138,16 +158,16 @@ mod tests {
         let light = Palette::new(false);
         let dark = Palette::new(true);
         assert_eq!(light.surface, Rgb::hex(0xffffff));
-        assert_eq!(dark.surface, Rgb::hex(0x202020));
-        assert_eq!(light.bars[0], Rgb::hex(0x2e7d32));
-        assert_eq!(dark.bars[0], Rgb::hex(0x5dbb63));
+        assert_eq!(dark.surface, Rgb::hex(0x172928));
+        assert_eq!(light.bars[0], Rgb::hex(0x08786e));
+        assert_eq!(dark.bars[0], Rgb::hex(0x4ac7b4));
         assert_eq!(
             light.chip(Tone::Limit),
-            (Rgb::hex(0x3d4148), Rgb::hex(0xffffff))
+            (Rgb::hex(0x34495e), Rgb::hex(0xffffff))
         );
         assert_eq!(
             dark.chip(Tone::Limit),
-            (Rgb::hex(0xdadce0), Rgb::hex(0x1a1a1a))
+            (Rgb::hex(0xd3dfec), Rgb::hex(0x142e29))
         );
         for p in [light, dark] {
             assert_eq!(p.chip(Tone::Use).1, p.accent);

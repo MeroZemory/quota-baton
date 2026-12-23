@@ -1,5 +1,4 @@
 //! Pure open-lifetime state. Native callbacks own the I/O and overlay ownership.
-pub mod login_flow;
 
 use super::v2;
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,20 +105,20 @@ fn slots(view: &v2::View) -> Vec<Slot> {
 impl Session {
     pub fn show(&mut self, view: &v2::View) {
         self.open = true;
-        self.slots = slots(view);
-        self.expansion = view
-            .sections
-            .iter()
-            .map(|section| {
-                (
-                    section.provider.clone(),
-                    self.manual_expansion
-                        .get(&section.provider)
-                        .copied()
-                        .unwrap_or(section.auto_expand_recommended),
-                )
-            })
-            .collect();
+        if self.slots.is_empty() {
+            self.slots = slots(view);
+        } else {
+            self.update(view);
+        }
+        for section in &view.sections {
+            if let Some(&manual) = self.manual_expansion.get(&section.provider) {
+                self.expansion.insert(section.provider.clone(), manual);
+            } else {
+                self.expansion
+                    .entry(section.provider.clone())
+                    .or_insert(section.auto_expand_recommended);
+            }
+        }
         self.credits_dialog = None;
     }
     pub fn hide(&mut self) {
@@ -145,14 +144,16 @@ impl Session {
         }
         let current = slots(view);
         let ids: BTreeSet<_> = current.iter().map(|slot| slot.id.clone()).collect();
-        self.slots.retain(|slot| ids.contains(slot.id.as_str()));
-        // Freeze relative order, not placement membership: recovery is visible immediately.
-        for slot in &mut self.slots {
-            if let Some(next) = current.iter().find(|next| next.id == slot.id) {
-                slot.provider.clone_from(&next.provider);
-                slot.disabled_on_open = next.disabled_on_open;
-            }
-        }
+        // Keep the order only within the same provider and display group.
+        // Accounts crossing a group boundary are new arrivals in that group.
+        self.slots.retain(|old| {
+            current.iter().any(|next| {
+                !old.disabled_on_open
+                    && next.id == old.id
+                    && next.provider == old.provider
+                    && next.disabled_on_open == old.disabled_on_open
+            })
+        });
         for slot in current {
             if !self.slots.iter().any(|old| old.id == slot.id) {
                 self.slots.push(slot);
@@ -282,6 +283,91 @@ mod tests {
     use super::*;
     fn view(allow: bool, disabled: bool) -> v2::View {
         v2::project(&serde_json::json!({"pools":{"codex":{"eligible":0}},"accounts":[{"id":"synthetic-codex","provider":"codex","email":"sample@example.invalid","user_state":if disabled {"disabled"} else {"active"},"allow_credits":allow,"health":{"kind":"cooling","reason":"quota","scope":"account","until":"2099-01-01T00:00:00Z"}}]}).to_string(), std::time::SystemTime::now()).unwrap()
+    }
+    fn projected(accounts: Vec<serde_json::Value>) -> v2::View {
+        v2::project(
+            &serde_json::json!({"accounts": accounts}).to_string(),
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+    }
+    fn account(id: &str, state: &str, health: &str, active: u32) -> serde_json::Value {
+        serde_json::json!({"id":id,"provider":"codex","label":id,"plan":"plus",
+            "user_state":state,"health":{"kind":health},"active_sessions":active})
+    }
+    fn group_ids(s: &Session, provider: &str) -> Vec<String> {
+        s.slots
+            .iter()
+            .filter(|slot| slot.provider == provider)
+            .map(|slot| slot.id.clone())
+            .collect()
+    }
+    #[test]
+    fn pause_reopen_new_rows_and_independent_exclusions_keep_expected_membership_and_order() {
+        let initial = projected(vec![
+            account("a", "active", "ready", 2),
+            account("b", "active", "ready", 1),
+            account("off", "disabled", "ready", 0),
+        ]);
+        let mut s = Session::default();
+        s.show(&initial);
+        s.expansion.insert(v2::EXCLUDED_GROUP_KEY.into(), true);
+        let original = group_ids(&s, "codex");
+        let mut drained = account("b", "active", "ready", 10);
+        drained["drain"] = true.into();
+        let paused = projected(vec![
+            account("a", "paused", "ready", 0),
+            drained,
+            account("new", "active", "ready", 20),
+            account("off", "disabled", "ready", 0),
+        ]);
+        s.update(&paused);
+        let order = group_ids(&s, "codex");
+        assert_eq!(&order[..original.len()], original.as_slice());
+        assert_eq!(order.last().unwrap(), "new");
+        s.hide();
+        s.show(&paused);
+        assert_eq!(group_ids(&s, "codex"), order);
+        assert!(s.expansion[v2::EXCLUDED_GROUP_KEY]);
+        let blocked = projected(vec![
+            account("a", "paused", "needs_relogin", 0),
+            account("b", "active", "ready", 0),
+            account("new", "active", "ready", 0),
+            account("off", "disabled", "ready", 0),
+        ]);
+        s.update(&blocked);
+        assert_eq!(group_ids(&s, v2::EXCLUDED_GROUP_KEY), vec!["a", "off"]);
+        let recovered = projected(vec![
+            account("a", "paused", "ready", 0),
+            account("b", "active", "ready", 0),
+            account("new", "active", "ready", 0),
+            account("off", "disabled", "ready", 0),
+        ]);
+        s.update(&recovered);
+        assert_eq!(group_ids(&s, "codex"), vec!["b", "new", "a"]);
+        let disabled = projected(vec![
+            account("a", "disabled", "ready", 0),
+            account("b", "active", "ready", 0),
+            account("new", "active", "ready", 0),
+            account("off", "disabled", "ready", 0),
+        ]);
+        s.update(&disabled);
+        assert_eq!(group_ids(&s, v2::EXCLUDED_GROUP_KEY), vec!["a", "off"]);
+        s.update(&recovered);
+        assert_eq!(group_ids(&s, "codex"), vec!["b", "new", "a"]);
+    }
+    #[test]
+    fn repeated_request_is_rejected_until_matching_completion_then_retry_is_allowed() {
+        let mut s = Session::default();
+        let first = s.begin("a").unwrap();
+        assert!(s.begin("a").is_none());
+        assert!(s.begin("b").is_some());
+        assert!(s.complete(&first, true, Duration::ZERO));
+        assert!(s.error("a", Duration::ZERO).is_some());
+        let retry = s.begin("a").unwrap();
+        assert!(!s.complete(&first, false, Duration::ZERO));
+        assert!(s.pending("a"));
+        assert!(s.complete(&retry, false, Duration::ZERO));
     }
     #[test]
     fn every_enable_needs_explicit_confirm_cancel_mutates_nothing_and_off_needs_no_consent() {

@@ -420,17 +420,6 @@ pub fn rounded(dc: HDC, r: RECT, radius: i32, rgb: Rgb) {
     }
 }
 
-pub fn label(dc: HDC, r: RECT, value: &str, font: HFONT, rgb: Rgb) {
-    draw_text(
-        dc,
-        r,
-        &mut value.encode_utf16().collect::<Vec<_>>(),
-        font,
-        rgb,
-        DT_LEFT,
-    );
-}
-
 fn draw_text(
     dc: HDC,
     mut r: RECT,

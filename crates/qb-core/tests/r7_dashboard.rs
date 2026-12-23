@@ -455,6 +455,7 @@ async fn r7_http_authenticated_views_strip_private_label_and_preserve_upstream_b
         "sessions/123456789abc",
         "activity",
         "usage-history",
+        "consumption?range=24h",
     ] {
         let response = h
             .client
@@ -468,6 +469,8 @@ async fn r7_http_authenticated_views_strip_private_label_and_preserve_upstream_b
         "sessions?range=private-invalid",
         "activity?limit=999999",
         "usage-history?hours=49",
+        "consumption",
+        "consumption?range=48h",
     ] {
         let response = h
             .client

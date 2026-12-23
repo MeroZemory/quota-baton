@@ -1835,7 +1835,8 @@ async fn a1_a3_claude_cache_write_split_is_recorded_and_request_stays_verbatim()
             json!({"input_tokens":3,"cached_tokens":0,"cache_creation_input_tokens":30,
                 "cache_creation_5m_input_tokens":10,"cache_creation_1h_input_tokens":20}),
             json!({"input_tokens":4,"cached_tokens":30,"cache_creation_input_tokens":7,
-                "cache_creation_5m_input_tokens":0,"cache_creation_1h_input_tokens":7}),
+                "cache_creation_5m_input_tokens":0,"cache_creation_1h_input_tokens":7,
+                "output_tokens":2}),
         ]
     );
     let requests = h.fake.state.requests();

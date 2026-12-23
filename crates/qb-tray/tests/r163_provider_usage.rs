@@ -1,18 +1,16 @@
-//! Actual admin DTO transport -> snapshot projection -> production renderer.
+//! Actual admin DTO transport -> snapshot projection -> provider totals.
 #![cfg(windows)]
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use qb_tray::{
     client::{self, snapshot},
-    dashboard_model, geometry,
+    dashboard_model,
     i18n::{self, UiLanguage},
-    snapshot_render::{self, Options, View},
-    state::{DashboardState, Tab},
+    provider_usage,
 };
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener},
-    path::PathBuf,
 };
 
 const AT: &str = "2026-10-23T03:12:08Z";
@@ -113,14 +111,8 @@ async fn transport(wire: &Value) -> snapshot::SnapshotBundleV1 {
 }
 
 #[tokio::test]
-async fn r163_real_dto_capture_retains_provider_values_and_measured_layouts() {
+async fn r163_real_dto_capture_retains_provider_values() {
     let captured = transport(&bundle()).await;
-    let out = std::env::var_os("R163_RENDER_OUTPUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.sandbox/r163/png")
-        });
-    std::fs::create_dir_all(&out).unwrap();
     for lang in [UiLanguage::Ko, UiLanguage::En] {
         i18n::with_language(lang, || {
             let data = captured.project(now().into()).unwrap();
@@ -129,10 +121,8 @@ async fn r163_real_dto_capture_retains_provider_values_and_measured_layouts() {
                 day_start: now() - Duration::hours(12),
                 day_end: now() + Duration::hours(12),
             };
-            let mut state = DashboardState::default();
-            state.tab = Tab::Usage;
-            let view = dashboard_model::project(&data, &mut state, &clock);
-            let codex = &view.provider_usage[1];
+            let usage = provider_usage::project_snapshot(&data, &clock);
+            let codex = &usage[1];
             assert_eq!(
                 (
                     codex.cohort,
@@ -144,57 +134,6 @@ async fn r163_real_dto_capture_retains_provider_values_and_measured_layouts() {
             );
             assert!((codex.current.remaining.value.unwrap() - 1.8).abs() < 1e-9);
             assert_eq!((codex.weekly, codex.free_30_day), (2, 1));
-            for size in [[1024, 640], [1320, 900]] {
-                for dark in [false, true] {
-                    let options = Options {
-                        view: View::Usage,
-                        size,
-                        scale: 2,
-                        dark,
-                        now: clock.now,
-                    };
-                    let png = out.join(format!(
-                        "{lang:?}-{}x{}-{}.png",
-                        size[0],
-                        size[1],
-                        if dark { "dark" } else { "light" }
-                    ));
-                    snapshot_render::save(&data, &options, &png).unwrap();
-                    let measured = snapshot_render::measure_dashboard(&data, &options).unwrap();
-                    let charts: Vec<_> = measured
-                        .scene
-                        .charts
-                        .iter()
-                        .filter(|c| c.provider_summary.is_some())
-                        .collect();
-                    assert_eq!(charts.len(), 2);
-                    for chart in charts {
-                        assert!(!chart.provider_summary.as_ref().unwrap().contains('%'));
-                        assert_eq!(
-                            (chart.from, chart.to),
-                            dashboard_model::usage_domain(&clock)
-                        );
-                    }
-                    let text: Vec<_> = measured
-                        .scene
-                        .draw
-                        .iter()
-                        .filter_map(|d| match d {
-                            geometry::Draw::Text { measure, .. } => Some(measure.text.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    assert!(
-                        text.iter().any(|s| s.contains("1.8")),
-                        "quantity must be visible, not hover-only"
-                    );
-                    assert!(text.iter().any(|s| s.contains(if lang == UiLanguage::En {
-                        "not weighted by plan"
-                    } else {
-                        "요금제 가중치 없음"
-                    })));
-                }
-            }
         });
     }
 }
@@ -233,7 +172,7 @@ fn r164_measured_bundle(with_normal_history: bool) -> Value {
 }
 
 #[tokio::test]
-async fn r164_current_snapshots_draw_measured_remaining_without_forecast_or_history() {
+async fn r164_current_snapshots_measure_remaining_without_forecast_or_history() {
     for with_normal_history in [true, false] {
         let captured = transport(&r164_measured_bundle(with_normal_history)).await;
         i18n::with_language(UiLanguage::En, || {
@@ -243,10 +182,8 @@ async fn r164_current_snapshots_draw_measured_remaining_without_forecast_or_hist
                 day_start: now() - Duration::hours(12),
                 day_end: now() + Duration::hours(12),
             };
-            let mut state = DashboardState::default();
-            state.tab = Tab::Usage;
-            let view = dashboard_model::project(&data, &mut state, &clock);
-            let codex = &view.provider_usage[1];
+            let usage = provider_usage::project_snapshot(&data, &clock);
+            let codex = &usage[1];
             assert_eq!((codex.cohort, codex.excluded_paused), (3, 1));
             assert_eq!((codex.excluded_disabled, codex.excluded_other), (0, 0));
             assert_eq!(
@@ -255,53 +192,6 @@ async fn r164_current_snapshots_draw_measured_remaining_without_forecast_or_hist
             );
             // Exhausted 0 + snapshot-only 0.6 + ordinary 0.4; paused is excluded.
             assert!((codex.current.remaining.value.unwrap() - 1.).abs() < 1e-9);
-            for size in [[1024, 640], [1320, 900]] {
-                let options = Options {
-                    view: View::Usage,
-                    size,
-                    scale: 2,
-                    dark: false,
-                    now: clock.now,
-                };
-                let measured = snapshot_render::measure_dashboard(&data, &options).unwrap();
-                let chart = measured
-                    .scene
-                    .charts
-                    .iter()
-                    .find(|c| c.id == "provider-usage:codex")
-                    .unwrap();
-                assert!(chart.provider_summary.is_some());
-                let inside = |point: &[f32; 2]| {
-                    point[0] >= chart.rect.left
-                        && point[0] <= chart.rect.right
-                        && point[1] >= chart.rect.top
-                        && point[1] <= chart.rect.bottom
-                };
-                assert!(
-                    measured.scene.draw.iter().any(|draw| matches!(
-                        draw,
-                        geometry::Draw::Line {
-                            from, to, color: geometry::Color::BarOk, width, dash: None,
-                        } if ((*width == 2. && to[0] > from[0])
-                            || (*width == 3. && (to[0] - from[0] - 4.).abs() < 0.01))
-                            && inside(from) && inside(to)
-                    )),
-                    "remaining must have an actual solid chart primitive"
-                );
-                let text: Vec<_> = measured
-                    .scene
-                    .draw
-                    .iter()
-                    .filter_map(|draw| match draw {
-                        geometry::Draw::Text { measure, .. } => Some(measure.text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                assert!(text.contains(&"1.0 of 3 account-equivalents left"));
-                assert!(text.iter().any(|s| {
-                    s.contains("measured 3/3 · paused 1 / disabled 0 / other 0 excluded")
-                }));
-            }
         });
     }
 }
@@ -327,10 +217,8 @@ async fn r164_exhausted_snapshot_without_forecast_or_history_is_zero_until_reset
             day_start: at - Duration::hours(12),
             day_end: at + Duration::hours(12),
         };
-        let mut state = DashboardState::default();
-        state.tab = Tab::Usage;
-        let view = dashboard_model::project(&data, &mut state, &clock);
-        let codex = &view.provider_usage[1];
+        let usage = provider_usage::project_snapshot(&data, &clock);
+        let codex = &usage[1];
         assert_eq!(codex.cohort, 1);
         assert_eq!(codex.current.remaining.value, expected, "at {at}");
         assert_eq!(codex.current.remaining.total, 1);
@@ -373,10 +261,8 @@ async fn r165_real_dto_exhausted_and_sparse_accounts_span_the_full_history() {
                 day_start: now() - Duration::hours(12),
                 day_end: now() + Duration::hours(12),
             };
-            let mut state = DashboardState::default();
-            state.tab = Tab::Usage;
-            let view = dashboard_model::project(&data, &mut state, &clock);
-            let p = &view.provider_usage[1];
+            let usage = provider_usage::project_snapshot(&data, &clock);
+            let p = &usage[1];
             assert_eq!((p.cohort, p.current.remaining.known), (2, 2));
             let mut end = p.from;
             for pair in p.knots.windows(2).filter(|pair| pair[0].at < p.now) {
@@ -389,23 +275,6 @@ async fn r165_real_dto_exhausted_and_sparse_accounts_span_the_full_history() {
             assert_eq!(p.knots.first().unwrap().at, p.from);
             assert!((p.knots.first().unwrap().right.remaining.value.unwrap() - 0.8).abs() < 1e-9);
             assert!((p.current.remaining.value.unwrap() - 0.6).abs() < 1e-9);
-            if let Some(out) = std::env::var_os("R165_RENDER_OUTPUT") {
-                std::fs::create_dir_all(&out).unwrap();
-                for dark in [false, true] {
-                    let options = Options {
-                        view: View::Usage,
-                        size: [1320, 1200],
-                        scale: 2,
-                        dark,
-                        now: clock.now,
-                    };
-                    let png = PathBuf::from(&out).join(format!(
-                        "full-history-{lang:?}-{}.png",
-                        if dark { "dark" } else { "light" }
-                    ));
-                    snapshot_render::save(&data, &options, &png).unwrap();
-                }
-            }
         });
     }
 }

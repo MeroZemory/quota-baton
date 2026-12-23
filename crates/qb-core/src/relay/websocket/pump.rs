@@ -275,6 +275,20 @@ impl CurrentCompletion {
             self.committed = true;
             self.last_create = None;
         }
+        if matches!(
+            kind,
+            Some("response.completed" | "response.done" | "response.failed")
+        ) {
+            self.completion.reply_ended(
+                !error
+                    && event.is_some_and(|event| {
+                        event["response"]["error"].is_null()
+                            && event["response"]["status"]
+                                .as_str()
+                                .is_none_or(|status| status == "completed")
+                    }),
+            );
+        }
         match kind {
             _ if error => Some("upstream_error"),
             Some("response.completed" | "response.done") => Some("ok"),
@@ -569,6 +583,33 @@ fn response_completion(
         .iter()
         .find(|(_, active)| active.rate.initial_sent())
         .map(|(&id, _)| id)
+}
+
+// A message that was not parsed, or a finished item without a response ID while
+// several turns are open, may be a tool call of any of them (C12).
+fn note_unattributed_tools(
+    current: &mut BTreeMap<u64, CurrentCompletion>,
+    message: &Message,
+    event: Option<&Value>,
+) {
+    let mut open: Vec<_> = current
+        .values_mut()
+        .filter(|active| active.rate.initial_sent())
+        .collect();
+    let unknown = match event {
+        None => matches!(message, Message::Text(_) | Message::Binary(_)),
+        Some(event) => {
+            open.len() > 1
+                && event["type"] == "response.output_item.done"
+                && event["response_id"].is_null()
+                && event["response"]["id"].is_null()
+        }
+    };
+    if unknown {
+        for active in &mut open {
+            active.completion.reply_unreadable();
+        }
+    }
 }
 
 // Error-frame auth reload uses the credential that opened the pinned socket.
@@ -3272,7 +3313,7 @@ async fn run_with_read_timeout(
                                         // not a normal baseline turn and cannot replace
                                         // its move claim with later successful usage.
                                         active.completion.accounting_cancel();
-                                        active.completion.record.cache_usage = None;
+                                        active.completion.discard_reply();
                                     }
                                     if let Some(runtime) = &context.runtime {
                                         let sent_at = request.and_then(|id| current.get(&id)).map_or_else(
@@ -3412,6 +3453,7 @@ async fn run_with_read_timeout(
                             for active in current.values_mut() { if active.rate.initial_sent() { active.committed = true; active.last_create = None; active.rate.commit(); } }
                         }
                         let terminal = request.and_then(|id| current.get_mut(&id)).and_then(|active| active.upstream(event.as_ref()));
+                        note_unattributed_tools(&mut current, &message, event.as_ref());
                         if let Some(active)=request.and_then(|id|current.get_mut(&id)) && (active.committed || terminal.is_some()) { active.last_create = None; active.rate.commit(); }
                         terminal_pending = terminal.is_some();
                         let completed = event.as_ref().is_some_and(|event| event["type"] == "response.completed");

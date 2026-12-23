@@ -1,0 +1,209 @@
+{
+ "accounts": [
+  {
+   "id": "research-1",
+   "provider": "claude",
+   "label": "Research",
+   "email": "research-a@example.invalid",
+   "plan": "max_20x",
+   "user_state": "active",
+   "health": {
+    "kind": "ready"
+   },
+   "source": {
+    "kind": "oauth"
+   },
+   "generation": 1,
+   "allow_credits": false,
+   "credits_in_use": false,
+   "credits": null,
+   "drain": false,
+   "active_sessions": 2,
+   "bound_sessions": 3,
+   "spread_threshold": 8,
+   "pool_eligible": false,
+   "eligible_for_new_session": false,
+   "observed_at": "2026-10-18T21:02:00+09:00",
+   "token_expires_at": "2026-10-24T21:00:00+09:00",
+   "windows": [
+    {
+     "name": "5h",
+     "used_pct": 23,
+     "reset_at": "2026-10-19T04:20:00+09:00",
+     "observed_at": "2026-10-18T21:02:00+09:00",
+     "status": "allowed"
+    },
+    {
+     "name": "7d",
+     "used_pct": 55,
+     "reset_at": "2026-10-22T09:00:00+09:00",
+     "observed_at": "2026-10-18T21:02:00+09:00",
+     "status": "allowed"
+    }
+   ],
+   "quota_cooling": null,
+   "reserve_5h": 12,
+   "reserve_7d": 5
+  },
+  {
+   "id": "research-2",
+   "provider": "claude",
+   "label": "Research",
+   "email": "research-b@example.invalid",
+   "plan": "max_20x",
+   "user_state": "active",
+   "health": {
+    "kind": "ready"
+   },
+   "source": {
+    "kind": "oauth"
+   },
+   "generation": 1,
+   "allow_credits": false,
+   "credits_in_use": false,
+   "credits": null,
+   "drain": false,
+   "active_sessions": 0,
+   "bound_sessions": 3,
+   "spread_threshold": 8,
+   "pool_eligible": false,
+   "eligible_for_new_session": false,
+   "observed_at": "2026-10-18T21:02:00+09:00",
+   "token_expires_at": "2026-10-24T21:00:00+09:00",
+   "windows": [
+    {
+     "name": "5h",
+     "used_pct": 56,
+     "reset_at": "2026-10-19T03:40:00+09:00",
+     "observed_at": "2026-10-18T21:02:00+09:00",
+     "status": "allowed"
+    },
+    {
+     "name": "7d",
+     "used_pct": 25,
+     "reset_at": "2026-10-23T18:00:00+09:00",
+     "observed_at": "2026-10-18T21:02:00+09:00",
+     "status": "allowed"
+    }
+   ],
+   "quota_cooling": null,
+   "reserve_5h": 0,
+   "reserve_7d": 0
+  },
+  {
+   "id": "studio",
+   "provider": "codex",
+   "label": "Studio",
+   "email": "studio@example.invalid",
+   "plan": "plus",
+   "user_state": "active",
+   "health": {
+    "kind": "ready"
+   },
+   "source": {
+    "kind": "oauth"
+   },
+   "generation": 1,
+   "allow_credits": false,
+   "credits_in_use": false,
+   "credits": {
+    "has_credits": false,
+    "unlimited": false,
+    "balance": 0
+   },
+   "drain": false,
+   "active_sessions": 1,
+   "bound_sessions": 3,
+   "spread_threshold": 8,
+   "pool_eligible": false,
+   "eligible_for_new_session": false,
+   "observed_at": "2026-10-18T21:02:00+09:00",
+   "token_expires_at": "2026-10-24T21:00:00+09:00",
+   "windows": [
+    {
+     "name": "5h",
+     "used_pct": 100,
+     "reset_at": "2026-10-19T03:00:00+09:00",
+     "observed_at": "2026-10-18T21:02:00+09:00",
+     "status": "allowed"
+    },
+    {
+     "name": "7d",
+     "used_pct": 61,
+     "reset_at": "2026-10-22T15:22:00+09:00",
+     "observed_at": "2026-10-18T21:02:00+09:00",
+     "status": "allowed"
+    }
+   ],
+   "quota_cooling": null,
+   "reserve_5h": 0,
+   "reserve_7d": 0
+  },
+  {
+   "id": "work",
+   "provider": "codex",
+   "label": "Work",
+   "email": "work@example.invalid",
+   "plan": "plus",
+   "user_state": "active",
+   "health": {
+    "kind": "ready"
+   },
+   "source": {
+    "kind": "oauth"
+   },
+   "generation": 1,
+   "allow_credits": false,
+   "credits_in_use": false,
+   "credits": {
+    "has_credits": false,
+    "unlimited": false,
+    "balance": 0
+   },
+   "drain": false,
+   "active_sessions": 1,
+   "bound_sessions": 3,
+   "spread_threshold": 8,
+   "pool_eligible": false,
+   "eligible_for_new_session": false,
+   "observed_at": "2026-10-18T21:02:00+09:00",
+   "token_expires_at": "2026-10-24T21:00:00+09:00",
+   "windows": [
+    {
+     "name": "5h",
+     "used_pct": 70,
+     "reset_at": "2026-10-19T04:45:00+09:00",
+     "observed_at": "2026-10-18T21:02:00+09:00",
+     "status": "allowed"
+    },
+    {
+     "name": "7d",
+     "used_pct": 48,
+     "reset_at": "2026-10-24T11:00:00+09:00",
+     "observed_at": "2026-10-18T21:02:00+09:00",
+     "status": "allowed"
+    }
+   ],
+   "quota_cooling": null,
+   "reserve_5h": 0,
+   "reserve_7d": 0
+  }
+ ],
+ "pools": {
+  "claude": {
+   "eligible": 0,
+   "cooling": {
+    "quota": 2
+   },
+   "unavailable": 2
+  },
+  "codex": {
+   "eligible": 0,
+   "cooling": {
+    "quota": 1
+   },
+   "unavailable": 3
+  }
+ },
+ "version": "0.1.0"
+}

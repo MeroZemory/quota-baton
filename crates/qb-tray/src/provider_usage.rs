@@ -1715,33 +1715,6 @@ mod snapshot_tests {
         );
     }
 
-    fn assert_chart_deadline(data: &DashboardSnapshot, at: &Clock, deadline: DateTime<Utc>) {
-        let mut state = crate::state::DashboardState {
-            tab: crate::state::Tab::Usage,
-            ..Default::default()
-        };
-        let view = m::project(data, &mut state, at);
-        let scene = crate::geometry::Scene::build(
-            &view,
-            &state,
-            [1320., 900.],
-            &crate::geometry::Metrics::default(),
-        );
-        let chart = scene
-            .charts
-            .iter()
-            .find(|c| c.id == "provider-usage:codex")
-            .unwrap();
-        assert!(chart.rect.bottom > 0. && chart.rect.top < 900.);
-        assert!(
-            chart
-                .series
-                .iter()
-                .any(|s| s.future_resets.contains(&deadline)),
-            "existing scanner must receive the exact discrete deadline"
-        );
-    }
-
     #[test]
     fn snapshot_deadline_known_reset_replenishes_once_without_snapshot_update() {
         let mut current = row("sample", "codex", "Plus", 20., 84);
@@ -1750,7 +1723,6 @@ mod snapshot_tests {
         let data = snapshot(vec![current]);
         let before = codex(&data);
         assert_eq!(before.next_change, Some(deadline));
-        assert_chart_deadline(&data, &clock(), deadline);
         assert!(before.current.remaining.value.is_some());
         assert!(before.current.pace.value.is_some());
         assert!(before.verdict.is_some());
@@ -1770,7 +1742,6 @@ mod snapshot_tests {
         let data = snapshot(vec![current]);
         let deadline = clock().utc() + Duration::hours(84);
         assert_eq!(codex(&data).next_change, Some(deadline));
-        assert_chart_deadline(&data, &clock(), deadline);
         let mut at = clock();
         at.now += Duration::seconds(2);
         let after = project_snapshot(&data, &at);
@@ -2019,7 +1990,6 @@ mod snapshot_tests {
         assert_eq!(before.current.remaining.value, None);
         assert_eq!(before.current.pace.value, None);
         assert_eq!(before.next_change, Some(deadline));
-        assert_chart_deadline(&data, &clock(), deadline);
         let mut at = clock();
         at.now += Duration::minutes(1);
         let after = project_snapshot(&data, &at);

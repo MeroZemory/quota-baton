@@ -1,6 +1,6 @@
 //! Worker-only, per-home tray preferences and notice memory. No account data is
 //! persisted here: notice memory holds only provider names, opaque digests and
-//! the last announced reset times.
+//! observation and reset times.
 use crate::notices::ExhaustedMemory;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -135,7 +135,7 @@ fn write_state_file(
 
 const NOTICE_MEMORY: &str = "tray-notices.json";
 
-/// Last announced "all accounts reached their limit" state per provider, as
+/// Last announced limit states for providers and accounts, as
 /// opaque digests. Kept separate from `tray-ui.json` so either file can be
 /// lost or rejected without affecting the other.
 #[derive(Serialize, Deserialize)]
@@ -149,34 +149,47 @@ struct NoticeFile {
     // Pool `eligible` when announced; files without it end the state on any `eligible > 0`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     exhausted_eligible: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    account_limits: BTreeMap<String, crate::notices::LimitPeriod>,
 }
 
 fn valid_notice_memory(memory: &ExhaustedMemory) -> bool {
-    memory.digests.iter().all(|(provider, digest)| {
-        matches!(provider.as_str(), "claude" | "codex")
-            && digest.len() == 32
-            && digest
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    }) && memory
-        .resets
-        .keys()
-        .chain(memory.eligibles.keys())
-        .all(|provider| memory.digests.contains_key(provider))
+    memory.accounts.len() <= crate::notices::MAX_ACCOUNT_LIMITS
+        && memory
+            .accounts
+            .keys()
+            .all(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        && memory.digests.iter().all(|(provider, digest)| {
+            matches!(provider.as_str(), "claude" | "codex")
+                && digest.len() == 32
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        && memory
+            .resets
+            .keys()
+            .chain(memory.eligibles.keys())
+            .all(|provider| memory.digests.contains_key(provider))
 }
 
 /// A missing, corrupt or unknown file is empty memory.
 pub(crate) fn load_notice_memory(home: &Path) -> ExhaustedMemory {
-    read_state_file(home, NOTICE_MEMORY, 4096)
-        .and_then(|bytes| serde_json::from_slice::<NoticeFile>(&bytes).ok())
-        .filter(|file| file.schema == 1)
-        .map(|file| ExhaustedMemory {
-            digests: file.exhausted,
-            resets: file.exhausted_reset,
-            eligibles: file.exhausted_eligible,
-        })
-        .filter(valid_notice_memory)
-        .unwrap_or_default()
+    read_state_file(
+        home,
+        NOTICE_MEMORY,
+        4096 + 160 * crate::notices::MAX_ACCOUNT_LIMITS,
+    )
+    .and_then(|bytes| serde_json::from_slice::<NoticeFile>(&bytes).ok())
+    .filter(|file| file.schema == 1)
+    .map(|file| ExhaustedMemory {
+        digests: file.exhausted,
+        resets: file.exhausted_reset,
+        eligibles: file.exhausted_eligible,
+        accounts: file.account_limits,
+    })
+    .filter(valid_notice_memory)
+    .unwrap_or_default()
 }
 
 pub(crate) fn save_notice_memory(home: &Path, memory: ExhaustedMemory) -> std::io::Result<()> {
@@ -189,6 +202,7 @@ pub(crate) fn save_notice_memory(home: &Path, memory: ExhaustedMemory) -> std::i
         exhausted: memory.digests,
         exhausted_reset: memory.resets,
         exhausted_eligible: memory.eligibles,
+        account_limits: memory.accounts,
     })?;
     write_state_file(home, NOTICE_MEMORY, "tray-notices", &bytes, &NEXT)
 }
@@ -244,6 +258,7 @@ mod tests {
             )]),
             resets: BTreeMap::new(),
             eligibles: BTreeMap::new(),
+            accounts: BTreeMap::new(),
         };
         save_notice_memory(home.path(), memory.clone())?;
         assert_eq!(load_notice_memory(home.path()), memory);
@@ -284,6 +299,7 @@ mod tests {
                     digests: BTreeMap::from([("codex".to_owned(), "cx-account-id".to_owned())]),
                     resets: BTreeMap::new(),
                     eligibles: BTreeMap::new(),
+                    accounts: BTreeMap::new(),
                 }
             )
             .is_err()

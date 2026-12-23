@@ -892,7 +892,7 @@ async fn d44_ws_reserve_without_alternative_explains_reserve_in_codex() {
         "70% of its weekly quota left",
         "70% you reserved",
         "no other Codex account",
-        "Settings > Subscriptions",
+        "Keep unused amount under Accounts in the quota-baton app",
     ] {
         assert!(line.contains(expected), "{expected}: {line}");
     }

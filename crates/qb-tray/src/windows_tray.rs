@@ -18,28 +18,23 @@ use crate::{
 };
 use anyhow::Result;
 use geometry::{FooterAction, MenuAction, Overlay, Target as HitTarget};
-use qb_proto::admin_login::LoginState;
-use qb_tray::client::login::{LoginFailure, LoginMethod};
 use qb_tray::i18n;
-use qb_tray::v2_session::login_flow::{
-    Action as LoginAction, CloseState as LoginCloseState, Flow as CodexLoginFlow, PendingCancel,
-    Phase as LoginPhase, PointerPress as LoginPointerPress,
-};
 use qb_tray::{
     v2, v2_geometry as geometry,
-    v2_render::{LoginStatus, RenderOptions, Renderer},
+    v2_render::{RenderOptions, Renderer},
     v2_session::{ActionFailure, ReturnTo, Session, Ticket},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
+// A complete UI Automation provider, tested in its own module; the flyout shows
+// only some of its element kinds and no edit field.
+#[allow(dead_code)]
 #[path = "accessibility.rs"]
 mod accessibility;
 use std::{
     cell::RefCell,
     ffi::c_void,
     mem::size_of,
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::Command,
     rc::Rc,
@@ -68,7 +63,7 @@ use windows::{
                 MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
             },
         },
-        System::{LibraryLoader::GetModuleHandleW, Threading::CREATE_NO_WINDOW},
+        System::LibraryLoader::GetModuleHandleW,
         UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -82,12 +77,12 @@ use windows::{
                 CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
                 DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
                 GetWindowRect, HICON, HMENU, IDC_ARROW, IDC_HAND, IsWindow, IsWindowVisible,
-                LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW,
+                LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
                 SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow,
                 SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
                 WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
-                WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+                WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_THEMECHANGED,
+                WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -95,8 +90,13 @@ use windows::{
 };
 use windows_numerics::Matrix3x2;
 
+/// The project's folders for throwaway test runs.
+#[cfg(all(debug_assertions, feature = "testkit"))]
+fn scratch(part: &std::ffi::OsStr) -> bool {
+    part == ".work" || part == ".sandbox"
+}
+
 const TRAY_MESSAGE: u32 = WM_APP + 1;
-const ACTION_DONE: u32 = WM_APP + 2;
 const STATE_CHANGED: u32 = WM_APP + 3;
 // Narrow confirmed-restart hook; main owns final notification integration.
 const CORE_RESTART_CONFIRMED: u32 = WM_APP + 4;
@@ -104,55 +104,43 @@ const CORE_RESTART_CONFIRMED: u32 = WM_APP + 4;
 // Main owns final debounced notification integration.
 const CORE_BURST_OBSERVED: u32 = WM_APP + 5;
 const SHUTDOWN_FAILED: u32 = WM_APP + 7;
-const LOGIN_ANIMATION_TIMER: usize = 5;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
 const WINDOW_CLASS: PCWSTR = w!("QuotaBatonTrayFlyout");
 static PAID_KEYS: Mutex<Vec<qb_core::paid::PaidKeyView>> = Mutex::new(Vec::new());
 static MODEL: OnceLock<Mutex<(Vec<qb_tray::Row>, String, bool)>> = OnceLock::new();
 static VIEW_STATE: OnceLock<Mutex<view_ownership::ViewOwnership>> = OnceLock::new();
-#[path = "dashboard_io.rs"]
-mod dashboard_io;
-#[path = "dashboard_window.rs"]
-mod dashboard_window;
 #[path = "tray_worker.rs"]
 mod tray_worker;
 #[path = "view_ownership.rs"]
 mod view_ownership;
 #[path = "windows_takeover.rs"]
 mod windows_takeover;
-const DASHBOARD_HANDOFF: u32 = WM_APP + 0x4c2;
 const PAID_STOP_FAILED: u32 = WM_APP + 0x4c7;
-const SETTINGS_CHANGED: u32 = WM_APP + 0x4c4;
-const SETTINGS_RESET: u32 = WM_APP + 0x4c5;
-const SETTINGS_FAILED: u32 = WM_APP + 0x4c6;
-const LOGIN_CLOSE_DRAIN: u32 = WM_APP + 0x4c3;
+use qb_tray::app::{
+    Provider, Route, TrayRequest,
+    link::{self, SETTINGS_CHANGED, TRAY_REQUEST},
+};
+const APP_FAILED: u32 = WM_APP + 0x4c6;
 static DOUBLE_CLICK_RELEASE: Mutex<Option<Instant>> = Mutex::new(None);
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetDoubleClickTime() -> u32;
 }
 static WORKER: OnceLock<tray_worker::Worker> = OnceLock::new();
-static CODEX_LOGIN_FLOW: OnceLock<Mutex<CodexLoginFlow>> = OnceLock::new();
-fn codex_login_flow() -> &'static Mutex<CodexLoginFlow> {
-    CODEX_LOGIN_FLOW.get_or_init(|| Mutex::new(CodexLoginFlow::default()))
-}
-static LOGIN_GENERATION: Mutex<u64> = Mutex::new(0);
 // The worker spawn gate must also check this while a shutdown is in flight.
 static SHUTDOWN_PENDING: AtomicBool = AtomicBool::new(false);
 static SUPERVISE_ENABLED: AtomicBool = AtomicBool::new(true);
 static FIXTURE_MODE: AtomicBool = AtomicBool::new(false);
-static LOGIN_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static LOGIN_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static NOTICES: OnceLock<Mutex<Controller>> = OnceLock::new();
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static DARK: AtomicBool = AtomicBool::new(false);
 // `[tray] limit_text`; starts at the default until the first config read.
 static LIMITS_INLINE: AtomicBool = AtomicBool::new(true);
+static TASKBAR_DARK: AtomicBool = AtomicBool::new(false);
 static THEME_SYSTEM: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicUsize = AtomicUsize::new(1);
 static FRAME_EPOCH: AtomicUsize = AtomicUsize::new(1);
 static SESSION: OnceLock<Mutex<Session>> = OnceLock::new();
-static LOGIN_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST_SUCCESS: Mutex<Option<SystemTime>> = Mutex::new(None);
 fn session() -> &'static Mutex<Session> {
     SESSION.get_or_init(|| Mutex::new(Session::default()))
@@ -171,8 +159,6 @@ struct PaintedFrame {
     owner: usize,
     revision: usize,
     epoch: usize,
-    login_generation: u64,
-    pending_cancel: Option<PendingCancel>,
     pixels: (u32, u32),
     dpi: u32,
     offset: f32,
@@ -181,25 +167,27 @@ struct PaintedFrame {
 }
 #[derive(Default)]
 struct Interaction {
+    conversations_open: bool,
+    account_focus: Option<HitTarget>,
+    account_offset: f32,
     focus: Option<HitTarget>,
     hover: Option<HitTarget>,
     pointer_mode: bool,
     focus_visible: bool,
     pressed: Option<HitTarget>,
-    login_press: Option<LoginPointerPress>,
-    login_pointer_held: bool,
+    pressed_toggle: Option<bool>,
     tooltip: Option<(String, qb_tray::Rect)>,
     since: Option<Instant>,
     popup_offset: f32,
     reveal: Option<String>,
     reveal_disclosure: Option<String>,
+    saved_anchor: Option<(String, f32)>,
     ids: BTreeMap<String, i32>,
     next_id: i32,
 }
 thread_local! {
     #[cfg(all(debug_assertions, feature = "testkit"))]
     static FRAME_TIMINGS: RefCell<BTreeMap<&'static str, u128>> = const { RefCell::new(BTreeMap::new()) };
-    static LOGIN_ANIMATION_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RENDER_TARGET: RefCell<Option<ID2D1HwndRenderTarget>> = const { RefCell::new(None) };
     static VISIBLE_RENDERER: RefCell<Option<(bool, Rc<Renderer>)>> = const { RefCell::new(None) };
     static VIEWPORT: RefCell<Viewport> = const { RefCell::new(Viewport { offset: 0.0, content: 0.0, extent: 0.0 }) };
@@ -207,6 +195,7 @@ thread_local! {
     static INPUT: RefCell<Interaction> = RefCell::new(Interaction::default());
     static UIA: RefCell<Option<accessibility::RootProvider>> = const { RefCell::new(None) };
     static SHELL_TOOLTIP: RefCell<String> = const { RefCell::new(String::new()) };
+    static APPLIED_THEME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static SHELL_ICON: RefCell<Option<(u32, bool, Badge, NotifyIcon)>> = const { RefCell::new(None) };
 }
 
@@ -257,14 +246,6 @@ fn publish_read(read: super::client::TrayRead) -> Result<()> {
     *LAST_SUCCESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     invalidate_model();
     Ok(())
-}
-
-fn login_id() -> &'static Mutex<Option<String>> {
-    LOGIN_ID.get_or_init(|| Mutex::new(None))
-}
-
-fn login_url() -> &'static Mutex<Option<String>> {
-    LOGIN_URL.get_or_init(|| Mutex::new(None))
 }
 
 fn point_from_lparam(value: LPARAM) -> (f32, f32) {
@@ -369,8 +350,17 @@ fn refresh_shell(hwnd: HWND) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .presentation();
-    let dark = DARK.load(Ordering::Acquire);
-    dashboard_window::set_icon_presentation(dark, presentation.badge);
+    let app_dark = DARK.load(Ordering::Acquire);
+    let dark = TASKBAR_DARK.load(Ordering::Acquire);
+    // An app-only theme change must update the frame even if the shell icon
+    // and tooltip are unchanged.
+    APPLIED_THEME.with(|cached| {
+        if cached.replace(Some(app_dark)) != Some(app_dark) {
+            unsafe {
+                apply_window_theme(hwnd, app_dark);
+            }
+        }
+    });
     let size = icon_size(hwnd);
     let changed = SHELL_ICON.with(|slot| {
         slot.borrow()
@@ -402,9 +392,6 @@ fn refresh_shell(hwnd: HWND) {
         if let Some(icon) = candidate {
             SHELL_ICON
                 .with(|slot| *slot.borrow_mut() = Some((size, dark, presentation.badge, icon)));
-        }
-        unsafe {
-            apply_window_theme(hwnd, dark);
         }
     }
 }
@@ -456,7 +443,7 @@ fn test_shell(hwnd: HWND, event: &str, kind: Option<crate::tray_icon::signals::K
     let (menu_checked,menu_pending,scene_trace)=PAINTED.with(|p|p.borrow().as_ref().map(|f| {
         let checked=f.scene.popup.as_ref().and_then(|p|p.items.iter().find_map(|i|i.checked));
         let pending=!session().lock().unwrap_or_else(|e|e.into_inner()).pending_ids().is_empty();
-        (checked,pending,serde_json::json!({"epoch":f.epoch,"owner":f.owner,"revision":f.revision,"stamp":scene_stamp(&f.scene),"height":f.scene.rect.bottom,"offset":f.scene.offset,"targets":f.scene.targets.len(),"rows":f.scene.sections.iter().map(|s|s.rows.len()+s.disabled_rows.len()).sum::<usize>(),"expanded":session().lock().unwrap_or_else(|e|e.into_inner()).expansion,"tooltip_rect":f.tooltip_rect.map(|r|[r.left,r.top,r.right,r.bottom])}))
+        (checked,pending,serde_json::json!({"epoch":f.epoch,"owner":f.owner,"revision":f.revision,"stamp":scene_stamp(&f.scene),"conversation_home":f.scene.conversations.is_some(),"height":f.scene.rect.bottom,"offset":f.scene.offset,"targets":f.scene.targets.len(),"rows":f.scene.sections.iter().map(|s|s.rows.len()+s.disabled_rows.len()).sum::<usize>(),"expanded":session().lock().unwrap_or_else(|e|e.into_inner()).expansion,"tooltip_rect":f.tooltip_rect.map(|r|[r.left,r.top,r.right,r.bottom])}))
     }).unwrap_or((None,false,serde_json::Value::Null)));
     let count = rows.len();
     let payload = serde_json::json!({
@@ -464,13 +451,13 @@ fn test_shell(hwnd: HWND, event: &str, kind: Option<crate::tray_icon::signals::K
         "clock_ms": elapsed().as_millis(),
         "timing_ms": FRAME_TIMINGS.with(|t| t.borrow().clone()),
         "badge": match badge { Badge::Normal => "normal", Badge::Attention => "attention", Badge::Error => "error" },
-        "tooltip": tooltip, "dark": dark,
+        "tooltip": tooltip, "dark": DARK.load(Ordering::Acquire), "icon_dark": dark,
         "icon_size": size, "visible": unsafe { IsWindowVisible(hwnd).as_bool() },
         "state": state, "accounts": count, "kind": kind.map(|k| format!("{k:?}")),
         "menu_checked": menu_checked, "menu_pending": menu_pending, "scene":scene_trace,
         "file_launch_hook": true,
         "native_dpi": dpi::proof(hwnd),
-        "input": INPUT.with(|i| { let i=i.borrow(); serde_json::json!({"pointer":i.pointer_mode,"hover":format!("{:?}",i.hover),"since_ms":i.since.map(|at|at.elapsed().as_millis())}) }),
+        "input": INPUT.with(|i| { let i=i.borrow(); serde_json::json!({"accounts_open":!i.conversations_open,"pointer":i.pointer_mode,"hover":format!("{:?}",i.hover),"since_ms":i.since.map(|at|at.elapsed().as_millis())}) }),
     });
     if let Some(worker) = WORKER.get() {
         let _ = worker.submit(async move {
@@ -478,7 +465,7 @@ fn test_shell(hwnd: HWND, event: &str, kind: Option<crate::tray_icon::signals::K
             let Some(parent) = path.parent().and_then(|p| p.canonicalize().ok()) else {
                 return;
             };
-            if !parent.components().any(|c| c.as_os_str() == ".sandbox") {
+            if !parent.components().any(|c| scratch(c.as_os_str())) {
                 return;
             }
             let Some(name) = path.file_name() else { return };
@@ -527,6 +514,7 @@ fn refresh_theme(hwnd: HWND, reload: bool) {
     if let Some(worker) = WORKER.get() {
         let handle = hwnd.0 as isize;
         let _ = worker.submit(async move {
+            TASKBAR_DARK.store(crate::theme::taskbar_dark(), Ordering::Release);
             if reload {
                 let tray = crate::theme::configured_tray();
                 let inline = tray.limit_text == qb_core::config::TrayLimitText::Inline;
@@ -541,9 +529,6 @@ fn refresh_theme(hwnd: HWND, reload: bool) {
                 DARK.store(crate::theme::resolve(mode), Ordering::Release);
             } else if THEME_SYSTEM.load(Ordering::Acquire) {
                 DARK.store(crate::theme::system_dark(), Ordering::Release);
-            }
-            if let Some(worker) = WORKER.get() {
-                worker.dashboard.theme(DARK.load(Ordering::Acquire));
             }
             unsafe {
                 let _ = PostMessageW(
@@ -579,24 +564,6 @@ fn set_view(value: Option<String>) -> usize {
     windows_takeover::invalidate();
     view.set(value)
 }
-// Error publication and owner validation share the exact UI view mutex.
-fn action_done(hwnd: isize, owner: usize, error: Option<String>) {
-    let preserve_error = error.is_some();
-    let owner = view_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .completion(owner, error);
-    unsafe {
-        let _ = PostMessageW(
-            Some(HWND(hwnd as *mut c_void)),
-            ACTION_DONE,
-            WPARAM(owner),
-            LPARAM(isize::from(preserve_error)),
-        );
-    }
-    // Refresh regardless of stale completion or failed message posting.
-    update_status(false, None);
-}
 fn admission_error() {
     set_view(Some("error:코어 작업 스레드를 사용할 수 없습니다".into()));
 }
@@ -619,14 +586,7 @@ fn projected() -> v2::View {
 
 fn overlay(state: Option<&str>) -> Overlay {
     match state {
-        Some("codex-login") => Overlay::CodexLogin(
-            codex_login_flow()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .card(elapsed()),
-        ),
-        Some("settings") => Overlay::Settings,
-        Some("add-menu") => Overlay::Add,
+        Some(ADD_MENU) => Overlay::Add,
         Some("takeover-providers") => Overlay::TakeoverProviders,
         Some(s) if s.starts_with("takeover-result:") => Overlay::TakeoverCard {
             body: s[16..].into(),
@@ -642,9 +602,6 @@ fn overlay(state: Option<&str>) -> Overlay {
         },
         Some(s) if s.starts_with("confirm-credits:") => Overlay::CreditsConfirm(s[16..].into()),
         Some(s) if s.starts_with("confirm-delete:") => Overlay::DeleteConfirm(s[15..].into()),
-        Some(s) if s.starts_with("login:") => {
-            Overlay::Login(s[6..].split(':').next().unwrap_or("codex").into())
-        }
         Some(s) if s.starts_with("menu:") => {
             let rest = s[5..].strip_suffix(":pending").unwrap_or(&s[5..]);
             Overlay::RowMenu(rest.rsplit_once(':').map_or(rest, |(id, _)| id).into())
@@ -656,55 +613,14 @@ fn presentation(
     view: &mut v2::View,
     state: Option<&str>,
     core_ok: bool,
-) -> (
-    geometry::Presentation,
-    BTreeSet<String>,
-    Option<PendingCancel>,
-) {
+) -> (geometry::Presentation, BTreeSet<String>) {
     let mut session = session().lock().unwrap_or_else(|e| e.into_inner());
     if !session.open {
         session.show(view);
     } else {
         session.update(view);
     }
-    let (mut active_overlay, pending_cancel, origin, completed_account) =
-        if state == Some("codex-login") {
-            let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-            let (card, pending_cancel) = flow.card_with_pending_cancel(elapsed());
-            (
-                Overlay::CodexLogin(card),
-                pending_cancel,
-                flow.origin.clone(),
-                flow.completed_account.clone(),
-            )
-        } else {
-            (overlay(state), None, None, None)
-        };
-    if let Overlay::CodexLogin(card) = &mut active_overlay {
-        if let Some(row) = completed_account
-            .as_deref()
-            .and_then(|id| row_view(view, id))
-        {
-            card.body = format!(
-                "{}\n\n{}",
-                i18n::format(
-                    "로그인 완료 계정: {0}",
-                    &[row.raw.email.as_deref().unwrap_or(&row.name).to_owned()]
-                ),
-                card.body
-            );
-        }
-        if let Some(row) = origin.as_deref().and_then(|id| row_view(view, id)) {
-            card.body = format!(
-                "{}\n\n{}",
-                i18n::format(
-                    "선택한 계정: {0}",
-                    &[row.raw.email.as_deref().unwrap_or(&row.name).to_owned()]
-                ),
-                card.body
-            );
-        }
-    }
+    let mut active_overlay = overlay(state);
     if let Some(id) = state.and_then(|s| s.strip_prefix("reset-credits:")) {
         let consent = &session.reset_credits;
         let mut body = if consent.busy {
@@ -827,7 +743,21 @@ fn presentation(
             }
         };
     }
+    let conversations = if !view.empty && INPUT.with(|i| i.borrow().conversations_open) {
+        WORKER.get().map(|worker| {
+            if core_ok {
+                worker
+                    .conversation_feed()
+                    .unwrap_or_else(qb_tray::conversation::Feed::loading)
+            } else {
+                qb_tray::conversation::Feed::unavailable()
+            }
+        })
+    } else {
+        None
+    };
     let mut p = geometry::Presentation {
+        conversations,
         expanded: session.expansion.clone(),
         pending_ids: session.pending_ids(),
         reset_confirmation_title: session
@@ -873,13 +803,22 @@ fn presentation(
     let mut errors = BTreeSet::new();
     for section in &mut view.sections {
         for row in section.rows.iter_mut().chain(&mut section.disabled_rows) {
-            if let Some(error) = session.error(&row.raw.id, elapsed()) {
+            if let Some(action @ ("pause" | "resume")) = session.pending_action(&row.raw.id) {
+                let message = i18n::static_text(if action == "pause" {
+                    "일시정지하는 중"
+                } else {
+                    "다시 시작하는 중"
+                });
+                row.reason = Some(message.into());
+                row.accessible_name.push_str(" · ");
+                row.accessible_name.push_str(message);
+            } else if let Some(error) = session.error(&row.raw.id, elapsed()) {
                 apply_row_error(row, &error);
                 errors.insert(row.raw.id.clone());
             }
         }
     }
-    (p, errors, pending_cancel)
+    (p, errors)
 }
 fn apply_row_error(row: &mut v2::AccountRow, error: &str) {
     row.reason = Some(error.into());
@@ -893,7 +832,7 @@ fn apply_row_error(row: &mut v2::AccountRow, error: &str) {
 #[test]
 fn r19_compact_action_failure_stays_visible_without_changing_the_account_or_row_height() {
     let mut view = v2::project(
-        r#"{"accounts":[{"id":"sample-acct","provider":"codex","plan":"plus","source":{"kind":"oauth"},"user_state":"paused","health":{"kind":"ready"}}]}"#,
+        r#"{"accounts":[{"id":"sample-acct","provider":"codex","plan":"plus","source":{"kind":"oauth"},"user_state":"disabled","health":{"kind":"ready"}}]}"#,
         SystemTime::UNIX_EPOCH,
     ).unwrap();
     let row = &mut view.sections.last_mut().unwrap().disabled_rows[0];
@@ -930,7 +869,10 @@ fn scene_cap(hwnd: HWND) -> f32 {
 }
 fn reveal_bounds(scene: &geometry::Scene, target: &HitTarget) -> Option<qb_tray::Rect> {
     match target {
-        HitTarget::Row(id) | HitTarget::Inline { id, .. } => scene.row(id).map(|row| row.rect),
+        HitTarget::Row(id)
+        | HitTarget::Pause(id)
+        | HitTarget::Resume(id)
+        | HitTarget::Inline { id, .. } => scene.row(id).map(|row| row.rect),
         HitTarget::Disclosure(provider) => {
             scene
                 .sections
@@ -961,13 +903,6 @@ fn modal_default_focus(scene: &geometry::Scene) -> Option<HitTarget> {
         .and_then(|popup| popup.preferred_focus.as_ref())
     {
         return Some(target.clone());
-    }
-    if scene
-        .targets
-        .iter()
-        .any(|h| h.enabled && h.target == HitTarget::CodexLogin(LoginAction::Cancel))
-    {
-        return Some(HitTarget::CodexLogin(LoginAction::Cancel));
     }
     if scene.dialog.as_ref().is_some_and(|d| d.reset_title)
         && scene
@@ -1086,50 +1021,27 @@ fn set_disclosure(provider: &str, expanded: bool) {
         tracing::warn!(event = "tray_preferences_save_unavailable");
     }
 }
+fn toggle_at_press(hwnd: HWND, hit: &Option<HitTarget>) -> Option<bool> {
+    let HitTarget::Menu {
+        id: Some(id),
+        action,
+    } = hit.as_ref()?
+    else {
+        return None;
+    };
+    let frame = painted_frame(hwnd)?;
+    let row = row_view(&frame.view, id)?;
+    match action {
+        MenuAction::ToggleDrain => Some(!row.raw.drain),
+        MenuAction::ToggleCredits => Some(row.raw.allow_credits),
+        _ => None,
+    }
+}
 fn drain_intent(view: &v2::View, id: &str) -> Option<bool> {
     row_view(view, id).map(|row| !row.raw.drain)
 }
-// The chooser has no clock-derived content. Its periodic redraw still serves
-// delayed tooltips, but must not retire otherwise unchanged UIA action tickets.
-fn login_timer_invalidates_model(phase: LoginPhase) -> bool {
-    phase != LoginPhase::Chooser
-}
 
-fn login_animation_needed(visible: bool, state: Option<&str>) -> bool {
-    visible && state.is_some_and(|state| state.starts_with("login:"))
-}
-fn sync_login_animation(hwnd: HWND, visible: bool) {
-    let active = login_animation_needed(
-        visible,
-        view_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_deref(),
-    );
-    LOGIN_ANIMATION_ACTIVE.with(|running| {
-        if active == running.get() {
-            return;
-        }
-        if active {
-            running.set(unsafe { SetTimer(Some(hwnd), LOGIN_ANIMATION_TIMER, 50, None) } != 0);
-        } else {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(hwnd),
-                    LOGIN_ANIMATION_TIMER,
-                );
-            }
-            running.set(false);
-        }
-    });
-}
-type MeasuredScene = (
-    Rc<Renderer>,
-    v2::View,
-    geometry::Scene,
-    BTreeSet<String>,
-    Option<PendingCancel>,
-);
+type MeasuredScene = (Rc<Renderer>, v2::View, geometry::Scene, BTreeSet<String>);
 
 fn measured_scene(hwnd: HWND) -> Result<MeasuredScene> {
     #[cfg(all(debug_assertions, feature = "testkit"))]
@@ -1146,7 +1058,7 @@ fn measured_scene(hwnd: HWND) -> Result<MeasuredScene> {
     flyout_perf::phase("project_us", perf_project);
     #[cfg(feature = "testkit")]
     let perf_presentation = flyout_perf::start();
-    let (mut p, errors, pending_cancel) = presentation(&mut view, state.as_deref(), core_ok);
+    let (mut p, errors) = presentation(&mut view, state.as_deref(), core_ok);
     #[cfg(feature = "testkit")]
     flyout_perf::phase("presentation_us", perf_presentation);
     #[cfg(feature = "testkit")]
@@ -1192,9 +1104,6 @@ fn measured_scene(hwnd: HWND) -> Result<MeasuredScene> {
     #[cfg(feature = "testkit")]
     let perf_geometry = flyout_perf::start();
     let mut scene = geometry::Scene::build(&view, p.clone(), scene_cap(hwnd));
-    if let Some(login_state) = state.as_deref().filter(|s| s.starts_with("login:")) {
-        apply_login_buttons(&mut scene, legacy_login_view(login_state).buttons);
-    }
     let reveal = INPUT.with(|i| {
         let mut i = i.borrow_mut();
         i.reveal
@@ -1202,6 +1111,29 @@ fn measured_scene(hwnd: HWND) -> Result<MeasuredScene> {
             .map(HitTarget::Row)
             .or_else(|| i.reveal_disclosure.take().map(HitTarget::Disclosure))
     });
+    let anchor = if p.conversations.is_some() {
+        None
+    } else if reveal.is_none() {
+        INPUT
+            .with(|i| i.borrow_mut().saved_anchor.take())
+            .or_else(|| {
+                PAINTED.with(|previous| {
+                    let previous = previous.borrow();
+                    let previous = previous.as_ref()?;
+                    if (previous.scene.offset - p.offset).abs() > 0.01 {
+                        return None;
+                    }
+                    visible_anchor(&previous.scene)
+                })
+            })
+    } else {
+        INPUT.with(|i| i.borrow_mut().saved_anchor = None);
+        None
+    };
+    if let Some(offset) = restored_offset(&scene, anchor.as_ref()) {
+        p.offset = offset;
+        scene = geometry::Scene::build(&view, p.clone(), scene_cap(hwnd));
+    }
     if let Some(target) = reveal
         && let Some(rect) = reveal_bounds(&scene, &target)
     {
@@ -1220,7 +1152,45 @@ fn measured_scene(hwnd: HWND) -> Result<MeasuredScene> {
     }
     #[cfg(feature = "testkit")]
     flyout_perf::phase("geometry_us", perf_geometry);
-    Ok((renderer, view, scene, errors, pending_cancel))
+    Ok((renderer, view, scene, errors))
+}
+fn restored_offset(scene: &geometry::Scene, anchor: Option<&(String, f32)>) -> Option<f32> {
+    let (id, top) = anchor?;
+    let row = scene.row(id)?;
+    let offset = (scene.offset + row.rect.top - scene.list.top - top).clamp(0., scene.max_offset);
+    ((offset - scene.offset).abs() > 0.01).then_some(offset)
+}
+
+fn visible_anchor(scene: &geometry::Scene) -> Option<(String, f32)> {
+    let focus = INPUT.with(|i| i.borrow().focus.clone());
+    let preferred = match &focus {
+        Some(
+            HitTarget::Row(id)
+            | HitTarget::Pause(id)
+            | HitTarget::Resume(id)
+            | HitTarget::Inline { id, .. }
+            | HitTarget::Menu { id: Some(id), .. },
+        ) => Some(id.as_str()),
+        _ => None,
+    };
+    account_anchor(scene, preferred)
+}
+
+fn account_anchor(scene: &geometry::Scene, preferred: Option<&str>) -> Option<(String, f32)> {
+    let visible = |row: &&geometry::RowBox| {
+        row.rect.bottom > scene.list.top && row.rect.top < scene.list.bottom
+    };
+    let row = preferred
+        .and_then(|id| scene.row(id))
+        .filter(visible)
+        .or_else(|| {
+            scene
+                .sections
+                .iter()
+                .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
+                .find(visible)
+        })?;
+    Some((row.id.clone(), row.rect.top - scene.list.top))
 }
 fn toggle_key(action: &MenuAction) -> Option<&'static str> {
     match action {
@@ -1282,7 +1252,7 @@ unsafe fn resize_flyout(hwnd: HWND) {
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return;
     }
-    let Ok((_, _, scene, _, _)) = measured_scene(hwnd) else {
+    let Ok((_, _, scene, _)) = measured_scene(hwnd) else {
         return;
     };
     let dpi = dpi::effective(hwnd) as f32;
@@ -1339,7 +1309,7 @@ unsafe fn position_flyout(hwnd: HWND) {
     let dpi = dpi::effective(hwnd) as f32;
     let width = pixel_ceil(360.0, dpi).max(1) as i32;
     let height = measured_scene(hwnd)
-        .map(|(_, _, scene, _, _)| pixel_ceil(scene.rect.bottom, dpi).max(1) as i32)
+        .map(|(_, _, scene, _)| pixel_ceil(scene.rect.bottom, dpi).max(1) as i32)
         .unwrap_or(298)
         .min(
             ((info.rcWork.bottom - info.rcWork.top) as f32 * 0.8)
@@ -1379,7 +1349,6 @@ fn paint_window(hwnd: HWND) -> Result<()> {
     flyout_perf::begin_frame();
     #[cfg(all(debug_assertions, feature = "testkit"))]
     let started = Instant::now();
-    sync_login_animation(hwnd, unsafe { IsWindowVisible(hwnd).as_bool() });
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return Ok(());
     }
@@ -1389,7 +1358,7 @@ fn paint_window(hwnd: HWND) -> Result<()> {
         (view.clone(), view.owner())
     };
     let revision = REVISION.load(Ordering::Acquire);
-    let (renderer, view, scene, errors, pending_cancel) = measured_scene(hwnd)?;
+    let (renderer, view, scene, errors) = measured_scene(hwnd)?;
     #[cfg(feature = "testkit")]
     let perf_target = flyout_perf::start();
     unsafe {
@@ -1454,7 +1423,12 @@ fn paint_window(hwnd: HWND) -> Result<()> {
             INPUT.with(|i| {
                 let mut i = i.borrow_mut();
                 i.focus = modal_focus_after_scene_change(previous_scene, &scene, i.focus.as_ref());
-                i.focus = login_focus_after_change(&scene, i.focus.as_ref());
+                reconcile_pause_focus(&mut i.focus, &scene, &view);
+                if let Some(HitTarget::Row(id)) = &i.focus
+                    && row_view(&view, id).is_none()
+                {
+                    i.focus = None;
+                }
             });
         });
         let pointer = if INPUT.with(|i| i.borrow().pointer_mode) {
@@ -1499,24 +1473,6 @@ fn paint_window(hwnd: HWND) -> Result<()> {
             .as_ref()
             .and_then(|(text, anchor)| renderer.tooltip(text, *anchor, scene.rect).ok());
         let keyboard_focus = INPUT.with(|i| i.borrow().focus_visible);
-        let login = state
-            .as_deref()
-            .filter(|s| s.starts_with("login:"))
-            .map(legacy_login_view)
-            .map(|view| LoginStatus {
-                message: i18n::text(view.message).into_owned(),
-                countdown: if view.buttons.countdown {
-                    *LOGIN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner())
-                } else {
-                    None
-                }
-                .map(|deadline| {
-                    let seconds = deadline.saturating_duration_since(Instant::now()).as_secs();
-                    format!("{}:{:02}", seconds / 60, seconds % 60)
-                }),
-                copy_ready: view.buttons.copy && !view.retry,
-                retry: view.retry,
-            });
         let last_success = *LAST_SUCCESS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(all(debug_assertions, feature = "testkit"))]
         let draw_started = Instant::now();
@@ -1536,7 +1492,6 @@ fn paint_window(hwnd: HWND) -> Result<()> {
                 core_note: core_note.as_deref(),
                 last_success,
                 errors: &errors,
-                login: login.as_ref(),
                 tooltip: tooltip.as_ref(),
                 draw_window_border: false,
             },
@@ -1563,8 +1518,6 @@ fn paint_window(hwnd: HWND) -> Result<()> {
                     owner,
                     revision,
                     epoch,
-                    login_generation: *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner()),
-                    pending_cancel,
                     pixels: (pixels.width, pixels.height),
                     dpi,
                     offset,
@@ -2007,10 +1960,9 @@ fn dispatch_account(hwnd: HWND, id: String, action: MenuAction, ticket: Option<T
         return;
     }
     let row = row_view(&current, &id).expect("checked account");
-    if action == MenuAction::Relogin {
-        if row.menu.show_relogin {
-            launch_login_for_account(hwnd, row.raw.provider.clone(), Some(row.raw.id.clone()));
-        }
+    if (action == MenuAction::Pause && row.raw.user_state != "active")
+        || (action == MenuAction::Resume && row.raw.user_state != "paused")
+    {
         return;
     }
     if action == MenuAction::Delete && ticket.is_none() {
@@ -2031,6 +1983,7 @@ fn dispatch_account(hwnd: HWND, id: String, action: MenuAction, ticket: Option<T
         return;
     }
     if ticket.is_none() && !matches!(action, MenuAction::ToggleCredits | MenuAction::ToggleDrain) {
+        INPUT.with(|i| i.borrow_mut().focus = Some(HitTarget::Row(id.clone())));
         set_view(None);
     }
     let confirmed = ticket.is_some() && action == MenuAction::ToggleCredits;
@@ -2043,7 +1996,12 @@ fn dispatch_account(hwnd: HWND, id: String, action: MenuAction, ticket: Option<T
         Some(t) => t,
         None => return,
     };
-    if let Some(key) = toggle_key(&action) {
+    let pending_key = match action {
+        MenuAction::Pause => Some("pause"),
+        MenuAction::Resume => Some("resume"),
+        _ => toggle_key(&action),
+    };
+    if let Some(key) = pending_key {
         session()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2184,1147 +2142,6 @@ fn dispatch_account(hwnd: HWND, id: String, action: MenuAction, ticket: Option<T
             .complete(&completion, true, elapsed());
     }
 }
-// Codex owns one start/status/cancellation task. Cancel never abandons its lease.
-fn invalidate_login_press() {
-    INPUT.with(|i| {
-        let mut i = i.borrow_mut();
-        if i.login_pointer_held {
-            i.pressed = None;
-            i.login_press = None;
-        }
-    });
-}
-fn request_login_cleanup() {
-    codex_login_flow()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .request_close();
-}
-fn login_cleanup_pending() -> bool {
-    codex_login_flow()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .leased
-}
-fn login_cleanup_unknown() -> bool {
-    codex_login_flow()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .close_state()
-        == LoginCloseState::Unresolved
-}
-/// The HWND and runtime remain alive while the admitted login job cancels/reconciles.
-fn advance_tray_close(hwnd: HWND) {
-    let disposition = {
-        let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-        if !flow.close_requested {
-            return;
-        }
-        flow.close_state()
-    };
-    match disposition {
-        LoginCloseState::Waiting => {
-            set_view(Some("codex-login".into()));
-            invalidate_model();
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                resize_flyout(hwnd);
-            }
-            redraw_now(hwnd);
-        }
-        LoginCloseState::Unresolved => {
-            // A bounded start with no ID is not cancellation evidence. Decline
-            // this close attempt and leave the existing unresolved guidance visible.
-            codex_login_flow()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .abandon_close();
-            if let Some(worker) = WORKER.get() {
-                worker.resume_admission();
-            }
-            set_view(Some("codex-login".into()));
-            invalidate_model();
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                resize_flyout(hwnd);
-            }
-            redraw_now(hwnd);
-        }
-        LoginCloseState::Ready => {
-            let _ = dashboard_window::close_now_on_ui_thread();
-            sync_login_animation(hwnd, false);
-            disconnect_accessibility();
-            if let Some(worker) = WORKER.get() {
-                worker.close();
-            }
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-        }
-    }
-}
-
-fn notify_codex_login(hwnd: isize) {
-    invalidate_model();
-    unsafe {
-        let _ = PostMessageW(
-            Some(HWND(hwnd as *mut c_void)),
-            STATE_CHANGED,
-            WPARAM(0),
-            LPARAM(0),
-        );
-        let _ = PostMessageW(
-            Some(HWND(hwnd as *mut c_void)),
-            LOGIN_CLOSE_DRAIN,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    }
-}
-fn start_codex_login(hwnd: HWND, method: LoginMethod) {
-    invalidate_login_press();
-    let generation = {
-        let mut flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(generation) = flow.begin(method) else {
-            return;
-        };
-        generation
-    };
-    invalidate_model();
-    INPUT.with(|i| {
-        let mut i = i.borrow_mut();
-        i.popup_offset = 0.;
-        i.focus = Some(HitTarget::CodexLogin(LoginAction::Cancel));
-    });
-    let handle = hwnd.0 as isize;
-    let accepted = WORKER.get().is_some_and(|worker| {
-        worker.submit(async move {
-            let client = match super::client::AdminClient::from_home() {
-                Ok(client) => client,
-                Err(_) => {
-                    codex_login_flow()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .start_failed(generation, LoginFailure::Unavailable);
-                    notify_codex_login(handle);
-                    return;
-                }
-            };
-            let started = client.start_login_with_method("codex", method).await;
-            // Receipt is captured before any shell action; device lifetime has no fallback.
-            let received_at = elapsed();
-            let id = match started {
-                Ok(start) => {
-                    let id = start.login_id.clone();
-                    let auto_open = {
-                        let mut flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-                        flow.started(generation, start, received_at);
-                        flow.auto_open(received_at)
-                    };
-                    if let Some(url) = auto_open {
-                        let result = tokio::task::spawn_blocking(move || {
-                            {
-                                let flow =
-                                    codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-                                if flow.generation != generation || !flow.interactive(elapsed()) {
-                                    return None;
-                                }
-                            }
-                            Some(
-                                !qb_tray::client::login::trusted_url("codex", method, &url)
-                                    || open_login_browser(&url).is_err(),
-                            )
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        if let Some(failed) = result {
-                            let mut flow =
-                                codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-                            if flow.generation == generation && flow.interactive(elapsed()) {
-                                flow.browser_failed = failed;
-                            }
-                        }
-                    }
-                    id
-                }
-                Err(error) => {
-                    if let Some(id) = qb_tray::client::login::known_session(&error) {
-                        codex_login_flow()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .invalid_started(generation, id.to_owned());
-                        id.to_owned()
-                    } else {
-                        codex_login_flow()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .start_failed(generation, qb_tray::client::login::start_error(&error));
-                        notify_codex_login(handle);
-                        return;
-                    }
-                }
-            };
-            notify_codex_login(handle);
-            let mut cancellation_sent = false;
-            let mut expired = false;
-            loop {
-                let cancel = {
-                    let mut flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-                    expired |= flow.expire(elapsed());
-                    flow.cancel_requested
-                };
-                if cancel && !cancellation_sent {
-                    cancellation_sent = true;
-                    // Void acknowledgement is not a terminal result. Always read status below.
-                    let _ = client.cancel_login(&id).await;
-                }
-                match client.login_status(&id).await {
-                    Ok(status) if status.status != LoginState::Pending => {
-                        let terminal = if expired && status.status == LoginState::Cancelled {
-                            LoginState::Expired
-                        } else {
-                            status.status
-                        };
-                        let completed = codex_login_flow()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .terminal_with_account(generation, terminal, status.account_id.clone());
-                        if completed {
-                            // Account identity/collision/linked replacement stays entirely in core.
-                            // Origin remains attached to this exact flow; no replace_linked field is sent.
-                            if let Ok(read) = client.read().await {
-                                let _ = publish_read(read);
-                            }
-                            update_status(false, None);
-                        }
-                        notify_codex_login(handle);
-                        return;
-                    }
-                    Ok(_) => {
-                        codex_login_flow()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .status_uncertain = false;
-                    }
-                    Err(_) => {
-                        codex_login_flow()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .status_uncertain = true;
-                        // Keep the exact session lease and retry read-only reconciliation.
-                        // Never turn a status transport failure into another start.
-                    }
-                }
-                notify_codex_login(handle);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        })
-    });
-    if !accepted {
-        // No request was admitted, so this failure is safe to retry explicitly.
-        codex_login_flow()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .start_failed(generation, LoginFailure::Unavailable);
-        invalidate_model();
-    }
-}
-fn codex_login_action(hwnd: HWND, action: LoginAction) {
-    invalidate_login_press();
-    if view_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_deref()
-        != Some("codex-login")
-    {
-        return;
-    }
-    match action {
-        LoginAction::Web => start_codex_login(hwnd, LoginMethod::Web),
-        LoginAction::Device => start_codex_login(hwnd, LoginMethod::Device),
-        LoginAction::Retry => {
-            let method = codex_login_flow()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .method;
-            if let Some(method) = method {
-                start_codex_login(hwnd, method);
-            }
-        }
-        LoginAction::Change => {
-            codex_login_flow()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .cancel(true);
-            invalidate_model();
-        }
-        LoginAction::Cancel => {
-            codex_login_flow()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .cancel(false);
-            set_view(None);
-            invalidate_model();
-        }
-        LoginAction::Open
-        | LoginAction::CopyLink
-        | LoginAction::CopyCode
-        | LoginAction::CopyGuide => {
-            let (generation, method, value, code) = {
-                let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-                let Some(value) = flow.value(action, elapsed()) else {
-                    return;
-                };
-                // Opening the device page also copies its code: the page asks for it next.
-                let code = (action == LoginAction::Open)
-                    .then(|| flow.value(LoginAction::CopyCode, elapsed()))
-                    .flatten();
-                (flow.generation, flow.method, value, code)
-            };
-            let Some(method) = method else { return };
-            if !matches!(action, LoginAction::CopyCode | LoginAction::CopyGuide)
-                && !qb_tray::client::login::trusted_url("codex", method, &value)
-            {
-                return;
-            }
-            let handle = hwnd.0 as isize;
-            submit_job(async move {
-                let work = tokio::task::spawn_blocking(move || {
-                    {
-                        let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-                        if flow.generation != generation || !flow.interactive(elapsed()) {
-                            return None;
-                        }
-                    }
-                    if action == LoginAction::Open {
-                        let copied = code.as_deref().map(copy_to_clipboard);
-                        // Copying waits on a child process: a cancel or a new
-                        // login meanwhile must not open the old page.
-                        {
-                            let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-                            if flow.generation != generation || !flow.interactive(elapsed()) {
-                                return None;
-                            }
-                        }
-                        return Some((open_login_browser(&value).is_ok(), copied));
-                    }
-                    Some((copy_to_clipboard(&value), None))
-                })
-                .await
-                .ok()
-                .flatten();
-                {
-                    let mut flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-                    if flow.generation == generation
-                        && flow.interactive(elapsed())
-                        && let Some(ok) = work
-                    {
-                        let (ok, code_copied) = ok;
-                        // The clipboard holds only the last copy: show that one.
-                        let mut copied_now = |code: bool| {
-                            flow.copied = code;
-                            flow.guide_copied = !code;
-                        };
-                        if action == LoginAction::Open {
-                            if code_copied == Some(true) {
-                                copied_now(true);
-                            }
-                            flow.browser_failed = !ok;
-                        } else if action == LoginAction::CopyCode && ok {
-                            copied_now(true);
-                        } else if action == LoginAction::CopyGuide && ok {
-                            copied_now(false);
-                        }
-                    }
-                }
-                notify_codex_login(handle);
-            });
-        }
-    }
-}
-
-/// Script that reads stdin as raw UTF-8 bytes into `$t`. Windows PowerShell 5.1
-/// decodes `[Console]::In` with the OEM code page (CP949 on Korean Windows),
-/// which garbled Korean clipboard text; decoding the bytes explicitly avoids that.
-const CLIPBOARD_READ_UTF8: &str = "$m = New-Object IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($m); $t = [Text.Encoding]::UTF8.GetString($m.ToArray())";
-
-/// Makes a failed `Set-Clipboard` end the script with a nonzero exit code;
-/// without it a non-terminating error still exits 0 and reads as copied.
-const CLIPBOARD_STRICT: &str = "$ErrorActionPreference = 'Stop'";
-
-// Sensitive input is stdin, not shell source/arguments. Never schedule clearing.
-fn copy_to_clipboard(value: &str) -> bool {
-    if std::env::var_os("QB_TRAY_TEST_NO_CLIPBOARD").is_some() {
-        return true;
-    }
-    run_powershell_stdin(
-        &format!("{CLIPBOARD_STRICT}; {CLIPBOARD_READ_UTF8}; Set-Clipboard -Value $t"),
-        value,
-    )
-}
-
-fn run_powershell_stdin(script: &str, input: &str) -> bool {
-    use std::io::Write;
-    let child = Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    match child {
-        Ok(mut child) => {
-            let written = child
-                .stdin
-                .take()
-                .is_some_and(|mut stdin| stdin.write_all(input.as_bytes()).is_ok());
-            let finished = child.wait().is_ok_and(|status| status.success());
-            written && finished
-        }
-        Err(_) => false,
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn clipboard_script_reads_korean_stdin_as_utf8() {
-    let out = std::env::temp_dir().join(format!("qb-tray-clip-{}.txt", std::process::id()));
-    let text = "Codex 계정 연결 안내\n3. 이 코드를 입력하세요: X8YL-8GWU0\n";
-    let script = format!(
-        "{CLIPBOARD_READ_UTF8}; [IO.File]::WriteAllText('{}', $t, [Text.UTF8Encoding]::new($false))",
-        out.display()
-    );
-    assert!(run_powershell_stdin(&script, text));
-    let read = std::fs::read_to_string(&out).unwrap();
-    let _ = std::fs::remove_file(&out);
-    assert_eq!(read, text);
-}
-
-// The copy path hands the sign-in URL over stdin: `&`, `%`, `$` and quotes
-// must arrive byte for byte (the old `$args[0]` command line broke on `&`).
-// Writes to a temp file, never to the real clipboard.
-#[cfg(test)]
-#[test]
-fn clipboard_script_keeps_sign_in_url_exact() {
-    let out = std::env::temp_dir().join(format!("qb-tray-url-{}.txt", std::process::id()));
-    let url = "https://claude.ai/oauth/authorize?code=true&client_id=a%2Fb&state=x$y'z\"&scope=user%3Aprofile";
-    let script = format!(
-        "{CLIPBOARD_STRICT}; {CLIPBOARD_READ_UTF8}; [IO.File]::WriteAllText('{}', $t, [Text.UTF8Encoding]::new($false))",
-        out.display()
-    );
-    assert!(run_powershell_stdin(&script, url));
-    let read = std::fs::read_to_string(&out).unwrap();
-    let _ = std::fs::remove_file(&out);
-    assert_eq!(read, url);
-}
-
-// A failing cmdlet must surface as a failed copy, not as "copied".
-#[cfg(test)]
-#[test]
-fn clipboard_strict_mode_reports_failed_cmdlet() {
-    let failing = "Get-Item -LiteralPath 'Z:\\qb-tray-missing-path'; $null = 1";
-    assert!(
-        run_powershell_stdin(failing, ""),
-        "lenient exit hides the error"
-    );
-    assert!(!run_powershell_stdin(
-        &format!("{CLIPBOARD_STRICT}; {CLIPBOARD_READ_UTF8}; {failing}"),
-        ""
-    ));
-}
-
-#[cfg(test)]
-#[test]
-fn legacy_login_message_follows_state_url_and_feedback() {
-    use LoginFeedback::*;
-    let ready = LoginUrl::Ready;
-    let cases: [(&str, LoginUrl, Option<LoginFeedback>, &str); 11] = [
-        (
-            "login:claude",
-            LoginUrl::Preparing,
-            Some(Copied),
-            "로그인 주소를 준비하고 있습니다",
-        ),
-        (
-            "login:claude",
-            ready,
-            None,
-            "주소를 복사하거나 브라우저를 열어 로그인하세요",
-        ),
-        (
-            "login:claude",
-            ready,
-            Some(Copied),
-            "주소를 복사했습니다. 브라우저에 붙여 넣어 로그인하세요.",
-        ),
-        (
-            "login:claude",
-            ready,
-            Some(CopyFailed),
-            "주소를 복사하지 못했습니다. 다시 복사하거나 브라우저를 열어 주세요.",
-        ),
-        (
-            "login:claude",
-            ready,
-            Some(Opened),
-            "브라우저에서 로그인을 마치세요",
-        ),
-        (
-            "login:claude",
-            ready,
-            Some(OpenFailed),
-            "브라우저를 열지 못했습니다. 주소를 복사하거나 다시 열어 주세요.",
-        ),
-        (
-            "login:claude",
-            LoginUrl::Expired,
-            Some(Opened),
-            "로그인 시간이 만료되었습니다",
-        ),
-        (
-            "login:claude:expired",
-            ready,
-            Some(Copied),
-            "로그인 시간이 만료되었습니다",
-        ),
-        ("login:claude:failed", ready, None, "로그인하지 못했습니다"),
-        (
-            "login:claude:completed",
-            ready,
-            Some(Copied),
-            "로그인이 완료되었습니다.",
-        ),
-        (
-            "login:claude:cancelled",
-            ready,
-            None,
-            "로그인이 취소되었습니다.",
-        ),
-    ];
-    for (state, url, feedback, expected) in cases {
-        let message = legacy_login_message(state, url, feedback);
-        assert_eq!(message, expected, "{state} {url:?} {feedback:?}");
-        // Every status line has an English translation.
-        let english =
-            i18n::with_language(i18n::UiLanguage::En, || i18n::text(message).into_owned());
-        assert_ne!(english, message, "missing EN for {message}");
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn login_url_is_ready_only_until_the_deadline() {
-    let now = Instant::now();
-    let later = now + std::time::Duration::from_secs(5);
-    assert_eq!(url_state(false, Some(later), now), LoginUrl::Preparing);
-    assert_eq!(url_state(true, Some(later), now), LoginUrl::Ready);
-    assert_eq!(url_state(true, Some(now), now), LoginUrl::Expired);
-    assert_eq!(url_state(true, None, now), LoginUrl::Ready);
-    assert!(login_retry_state(Some("login:claude:expired")));
-    assert!(login_retry_state(Some("login:claude:failed")));
-    assert!(!login_retry_state(Some("login:claude")));
-    assert!(!login_retry_state(None));
-}
-
-#[cfg(test)]
-#[test]
-fn ended_login_hides_countdown_and_disables_url_actions() {
-    let live = |copy, open, countdown| LoginButtons {
-        copy,
-        open,
-        countdown,
-    };
-    let ready = LoginUrl::Ready;
-    assert_eq!(
-        login_buttons("login:claude", LoginUrl::Preparing),
-        live(false, false, false)
-    );
-    assert_eq!(login_buttons("login:claude", ready), live(true, true, true));
-    assert_eq!(
-        login_buttons("login:claude", LoginUrl::Expired),
-        live(false, false, false)
-    );
-    // The core can report expiry before the local deadline: retry only, no time left shown.
-    assert_eq!(
-        login_buttons("login:claude:expired", ready),
-        live(true, false, false)
-    );
-    assert_eq!(
-        login_buttons("login:claude:failed", ready),
-        live(true, false, false)
-    );
-    assert_eq!(
-        login_buttons("login:claude:completed", ready),
-        live(false, false, false)
-    );
-    assert_eq!(
-        login_buttons("login:claude:cancelled", ready),
-        live(false, false, false)
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn focus_leaves_a_sign_in_action_that_became_unavailable() {
-    let mut scene = geometry::Scene::build(
-        &v2::project("{\"accounts\":[]}", SystemTime::UNIX_EPOCH).unwrap(),
-        geometry::Presentation {
-            overlay: Overlay::Login("claude".into()),
-            ..geometry::Presentation::default()
-        },
-        1000.,
-    );
-    let enabled = |scene: &geometry::Scene, target: HitTarget| {
-        scene
-            .targets
-            .iter()
-            .find(|h| h.target == target)
-            .map(|h| h.enabled)
-    };
-    // Expired: Retry stays, Open is off in the scene targets used by paint,
-    // Tab order, clicks and UIA, and focus on Open moves to Retry.
-    apply_login_buttons(
-        &mut scene,
-        login_buttons("login:claude:expired", LoginUrl::Ready),
-    );
-    assert_eq!(enabled(&scene, HitTarget::LoginCopy), Some(true));
-    assert_eq!(enabled(&scene, HitTarget::LoginOpen), Some(false));
-    assert_eq!(enabled(&scene, HitTarget::LoginCancel), Some(true));
-    let login = scene.login.as_ref().unwrap();
-    assert!(
-        !login
-            .buttons
-            .iter()
-            .find(|b| b.target == HitTarget::LoginOpen)
-            .unwrap()
-            .enabled
-    );
-    assert_eq!(
-        login_focus_after_change(&scene, Some(&HitTarget::LoginOpen)),
-        Some(HitTarget::LoginCopy)
-    );
-    assert_eq!(
-        login_focus_after_change(&scene, Some(&HitTarget::LoginCancel)),
-        Some(HitTarget::LoginCancel)
-    );
-    // Completed: only Cancel is left to take focus.
-    apply_login_buttons(
-        &mut scene,
-        login_buttons("login:claude:completed", LoginUrl::Ready),
-    );
-    assert_eq!(enabled(&scene, HitTarget::LoginCopy), Some(false));
-    assert_eq!(
-        login_focus_after_change(&scene, Some(&HitTarget::LoginCopy)),
-        Some(HitTarget::LoginCancel)
-    );
-    assert_eq!(login_focus_after_change(&scene, None), None);
-}
-
-#[cfg(test)]
-#[test]
-fn login_feedback_ignores_stale_generations_and_late_older_clicks() {
-    let copy = StoredFeedback {
-        generation: 7,
-        seq: 1,
-        feedback: LoginFeedback::Copied,
-    };
-    let open = StoredFeedback {
-        generation: 7,
-        seq: 2,
-        feedback: LoginFeedback::OpenFailed,
-    };
-    // Open (clicked second) finishes first; the slower copy must not replace it.
-    assert_eq!(merge_feedback(Some(open), copy), open);
-    assert_eq!(merge_feedback(Some(copy), open), open);
-    // A new login generation always takes over.
-    let next = StoredFeedback {
-        generation: 8,
-        seq: 1,
-        feedback: LoginFeedback::Copied,
-    };
-    assert_eq!(merge_feedback(Some(open), next), next);
-    // Feedback from a cancelled or replaced login is never shown.
-    assert_eq!(feedback_for(8, Some(open)), None);
-    assert_eq!(feedback_for(7, Some(open)), Some(LoginFeedback::OpenFailed));
-    assert_eq!(feedback_for(7, None), None);
-}
-
-// Serialize generation checks with publishing, so cancellation cannot race a
-// late start/status response into restoring a dismissed login dialog.
-fn with_current_login(generation: u64, publish: impl FnOnce()) -> bool {
-    let current = LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-    if *current != generation {
-        return false;
-    }
-    publish();
-    true
-}
-
-/// Result of the last explicit copy or open in the Claude sign-in box.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoginFeedback {
-    Copied,
-    CopyFailed,
-    Opened,
-    OpenFailed,
-}
-/// Feedback tagged with its login generation and click order, so a late job
-/// never colours a newer login and a slow copy never hides a later open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StoredFeedback {
-    generation: u64,
-    seq: u64,
-    feedback: LoginFeedback,
-}
-static LOGIN_FEEDBACK: Mutex<Option<StoredFeedback>> = Mutex::new(None);
-// Click order of copy/open requests; taken on the UI thread at click time.
-static LOGIN_ACTION_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn current_login_feedback() -> Option<LoginFeedback> {
-    let generation = *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-    let stored = *LOGIN_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
-    feedback_for(generation, stored)
-}
-fn feedback_for(generation: u64, stored: Option<StoredFeedback>) -> Option<LoginFeedback> {
-    stored.and_then(|s| (s.generation == generation).then_some(s.feedback))
-}
-/// Keeps the result of the latest click: an older click finishing late loses.
-fn merge_feedback(stored: Option<StoredFeedback>, next: StoredFeedback) -> StoredFeedback {
-    match stored {
-        Some(s) if s.generation == next.generation && s.seq > next.seq => s,
-        _ => next,
-    }
-}
-
-/// Availability of the validated sign-in URL.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoginUrl {
-    Preparing,
-    Ready,
-    /// The local deadline passed before the core reported expiry.
-    Expired,
-}
-// Each guard ends at its own statement: no nested login locks here.
-fn login_url_state() -> LoginUrl {
-    let present = login_url()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    let deadline = *LOGIN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
-    url_state(present, deadline, Instant::now())
-}
-fn url_state(present: bool, deadline: Option<Instant>, now: Instant) -> LoginUrl {
-    match (present, deadline) {
-        (false, _) => LoginUrl::Preparing,
-        (true, Some(deadline)) if now >= deadline => LoginUrl::Expired,
-        (true, _) => LoginUrl::Ready,
-    }
-}
-
-/// What the Claude sign-in box shows, computed once and shared by paint and UIA.
-struct LegacyLoginView {
-    message: &'static str,
-    retry: bool,
-    buttons: LoginButtons,
-}
-fn legacy_login_view(state: &str) -> LegacyLoginView {
-    let url = login_url_state();
-    let feedback = current_login_feedback();
-    LegacyLoginView {
-        message: legacy_login_message(state, url, feedback),
-        retry: login_retry_state(Some(state)),
-        buttons: login_buttons(state, url),
-    }
-}
-
-/// Which sign-in box actions are live. Paint, focus, Tab order, clicks and UIA
-/// all read this one answer through the scene's `enabled` flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LoginButtons {
-    /// `주소 복사`, or `다시 시도` after expiry or failure.
-    copy: bool,
-    open: bool,
-    /// The remaining-time line; hidden once the login has ended.
-    countdown: bool,
-}
-fn login_buttons(state: &str, url: LoginUrl) -> LoginButtons {
-    let ended = state.ends_with(":completed") || state.ends_with(":cancelled");
-    if login_retry_state(Some(state)) {
-        return LoginButtons {
-            copy: true,
-            open: false,
-            countdown: false,
-        };
-    }
-    let ready = !ended && url == LoginUrl::Ready;
-    LoginButtons {
-        copy: ready,
-        open: ready,
-        countdown: ready,
-    }
-}
-fn apply_login_buttons(scene: &mut geometry::Scene, buttons: LoginButtons) {
-    let enabled = |target: &HitTarget, current: bool| match target {
-        HitTarget::LoginCopy => buttons.copy,
-        HitTarget::LoginOpen => buttons.open,
-        _ => current,
-    };
-    for hit in &mut scene.targets {
-        hit.enabled = enabled(&hit.target, hit.enabled);
-    }
-    if let Some(login) = scene.login.as_mut() {
-        for button in &mut login.buttons {
-            button.enabled = enabled(&button.target, button.enabled);
-        }
-    }
-}
-// Keyboard focus never rests on an action that just became unavailable:
-// it moves to the next live sign-in action (Retry, then Cancel).
-fn login_focus_after_change(
-    scene: &geometry::Scene,
-    current: Option<&HitTarget>,
-) -> Option<HitTarget> {
-    let current = current?;
-    let Some(login) = scene.login.as_ref() else {
-        return Some(current.clone());
-    };
-    let disabled = scene
-        .targets
-        .iter()
-        .any(|hit| &hit.target == current && !hit.enabled);
-    if !disabled {
-        return Some(current.clone());
-    }
-    login
-        .buttons
-        .iter()
-        .find(|b| {
-            scene
-                .targets
-                .iter()
-                .any(|hit| hit.enabled && hit.target == b.target)
-        })
-        .map(|b| b.target.clone())
-}
-
-// The sign-in is still the one the user acted on: same generation, same URL,
-// not expired. Runs `act` under the generation lock, like `with_current_login`.
-fn with_live_legacy_login(generation: u64, url: &str, act: impl FnOnce()) -> bool {
-    let current = LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-    let live = *current == generation
-        && login_url()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_deref()
-            == Some(url)
-        && LOGIN_DEADLINE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|deadline| Instant::now() < deadline);
-    if live {
-        act();
-    }
-    live
-}
-
-fn login_retry_state(state: Option<&str>) -> bool {
-    state.is_some_and(|s| s.ends_with(":expired") || s.ends_with(":failed"))
-}
-
-/// Status line of the Claude sign-in box. Terminal states win over feedback,
-/// and feedback shows only while the validated URL is still available.
-fn legacy_login_message(
-    state: &str,
-    url: LoginUrl,
-    feedback: Option<LoginFeedback>,
-) -> &'static str {
-    if state.ends_with(":expired") || url == LoginUrl::Expired {
-        "로그인 시간이 만료되었습니다"
-    } else if state.ends_with(":failed") {
-        "로그인하지 못했습니다"
-    } else if state.ends_with(":completed") {
-        "로그인이 완료되었습니다."
-    } else if state.ends_with(":cancelled") {
-        "로그인이 취소되었습니다."
-    } else if url == LoginUrl::Preparing {
-        "로그인 주소를 준비하고 있습니다"
-    } else {
-        match feedback {
-            Some(LoginFeedback::Copied) => {
-                "주소를 복사했습니다. 브라우저에 붙여 넣어 로그인하세요."
-            }
-            Some(LoginFeedback::CopyFailed) => {
-                "주소를 복사하지 못했습니다. 다시 복사하거나 브라우저를 열어 주세요."
-            }
-            Some(LoginFeedback::Opened) => "브라우저에서 로그인을 마치세요",
-            Some(LoginFeedback::OpenFailed) => {
-                "브라우저를 열지 못했습니다. 주소를 복사하거나 다시 열어 주세요."
-            }
-            None => "주소를 복사하거나 브라우저를 열어 로그인하세요",
-        }
-    }
-}
-
-/// Copies or opens the validated Claude sign-in URL on explicit request only.
-/// Nothing touches the clipboard or browser once the login was cancelled,
-/// replaced or expired, and a late result never reaches a newer login.
-fn legacy_login_url_action(hwnd: HWND, open: bool) {
-    let state = view_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if login_retry_state(state.as_deref()) {
-        return;
-    }
-    let Overlay::Login(provider) = overlay(state.as_deref()) else {
-        return;
-    };
-    let generation = *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(url) = login_url()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    else {
-        return;
-    };
-    if !qb_tray::client::login::trusted_url(&provider, LoginMethod::Web, &url) {
-        return;
-    }
-    let seq = LOGIN_ACTION_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    let handle = hwnd.0 as isize;
-    submit_job(async move {
-        let work_url = url.clone();
-        let ok = tokio::task::spawn_blocking(move || {
-            if !with_live_legacy_login(generation, &work_url, || {}) {
-                return None;
-            }
-            Some(if open {
-                open_login_browser(&work_url).is_ok()
-            } else {
-                copy_to_clipboard(&work_url)
-            })
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(ok) = ok else { return };
-        let feedback = match (open, ok) {
-            (false, true) => LoginFeedback::Copied,
-            (false, false) => LoginFeedback::CopyFailed,
-            (true, true) => LoginFeedback::Opened,
-            (true, false) => LoginFeedback::OpenFailed,
-        };
-        let recorded = with_live_legacy_login(generation, &url, || {
-            let mut stored = LOGIN_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
-            *stored = Some(merge_feedback(
-                *stored,
-                StoredFeedback {
-                    generation,
-                    seq,
-                    feedback,
-                },
-            ));
-        });
-        if recorded {
-            invalidate_model();
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(handle as *mut c_void)),
-                    STATE_CHANGED,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        }
-    });
-}
-
-fn launch_login(hwnd: HWND, provider: String) {
-    launch_login_for_account(hwnd, provider, None);
-}
-fn launch_login_for_account(hwnd: HWND, provider: String, origin: Option<String>) {
-    if provider == "codex" {
-        invalidate_login_press();
-        if !cancel_login() {
-            return;
-        }
-        codex_login_flow()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .chooser(origin);
-        set_view(Some("codex-login".into()));
-        invalidate_model();
-        return;
-    }
-    let flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-    if flow.leased || flow.phase == LoginPhase::Unknown {
-        return;
-    }
-    drop(flow);
-    launch_legacy_login(hwnd, provider);
-}
-fn launch_legacy_login(hwnd: HWND, provider: String) {
-    if !cancel_login() {
-        return;
-    }
-    let generation = *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-    let owner = set_view(Some(format!("login:{provider}")));
-    let hwnd_value = hwnd.0 as isize;
-    submit_job(async move {
-        let mut retry = false;
-        let result: anyhow::Result<()> = async {
-            let client = super::client::AdminClient::from_home()?;
-            let start = client
-                .start_login(&provider)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
-            // Only a validated sign-in URL may reach the copy and open buttons.
-            if qb_tray::client::login::validate_start(&provider, LoginMethod::Web, &start).is_err()
-            {
-                if qb_tray::client::login::valid_login_id(&start.login_id) {
-                    let _ = client.cancel_login(&start.login_id).await;
-                }
-                anyhow::bail!("invalid sign-in start");
-            }
-            let current = with_current_login(generation, || {
-                *LOGIN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + std::time::Duration::from_secs(600));
-                *login_id().lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(start.login_id.clone());
-                *login_url().lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(start.auth_url.clone());
-                if let Some(path) = std::env::var_os("QB_TRAY_TEST_LOGIN_LOG") {
-                    let _ = std::fs::write(path, format!("pending {}\n", start.login_id));
-                }
-                view_state()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .publish(owner, Some(format!("login:{provider}")));
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_value as *mut c_void)),
-                        STATE_CHANGED,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
-            if !current {
-                let _ = client.cancel_login(&start.login_id).await;
-                return Ok(());
-            }
-            // No browser opens here: the user picks "주소 복사" or "브라우저 열기".
-            for _ in 0..600 {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner()) != generation {
-                    return Ok(());
-                }
-                let status = client
-                    .login_status(&start.login_id)
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                if *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner()) != generation {
-                    return Ok(());
-                }
-                if matches!(
-                    status.status,
-                    LoginState::Completed
-                        | LoginState::Failed
-                        | LoginState::Expired
-                        | LoginState::Cancelled
-                ) {
-                    retry = matches!(status.status, LoginState::Failed | LoginState::Expired);
-                    with_current_login(generation, || {
-                        view_state()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .publish(
-                                owner,
-                                Some(format!("login:{provider}:{}", status.status.as_str())),
-                            );
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_value as *mut c_void)),
-                                STATE_CHANGED,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    });
-                    break;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        with_current_login(generation, || {
-            *login_id().lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *login_url().lock().unwrap_or_else(|e| e.into_inner()) = None;
-        });
-        if retry {
-            update_status(false, None);
-            return;
-        }
-        // Serialize completion publication with cancellation just like start/status.
-        // A dismissed login must not publish an error, even before the UI changes owner.
-        if !with_current_login(generation, || {
-            action_done(
-                hwnd_value,
-                owner,
-                result
-                    .err()
-                    .map(|_| "error:로그인을 마치지 못했습니다".into()),
-            );
-        }) {
-            update_status(false, None);
-        }
-    });
-}
-
-// Invalidate the old poller even on rejection, but retain its ID for retry.
-// A start response not yet assigned an ID cancels itself inside its admitted job.
-fn cancel_login() -> bool {
-    codex_login_flow()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .cancel(false);
-    let mut generation = LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(all(debug_assertions, feature = "testkit"))]
-    let had_login = login_id()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    *generation = generation
-        .checked_add(1)
-        .expect("login generation exhausted");
-    let accepted = view_ownership::admit_cancellation(
-        &mut login_id().lock().unwrap_or_else(|e| e.into_inner()),
-        |id| {
-            WORKER.get().is_some_and(|worker| {
-                worker.submit_cancel(async move {
-                    if let Ok(client) = super::client::AdminClient::from_home() {
-                        let _ = client.cancel_login(&id).await;
-                    }
-                })
-            })
-        },
-    );
-    *login_url().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *LOGIN_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *LOGIN_FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    if !accepted {
-        admission_error();
-        return false;
-    }
-    #[cfg(all(debug_assertions, feature = "testkit"))]
-    if had_login && let Some(path) = std::env::var_os("QB_TRAY_TEST_LOGIN_LOG") {
-        submit_job(async move {
-            let _ = std::fs::write(path, "cancelled\n");
-        });
-    }
-    true
-}
 
 fn shutdown_outcome(previous_supervision: bool, accepted: bool) -> (bool, bool) {
     (
@@ -3393,12 +2210,7 @@ fn quit_all(hwnd: HWND) {
 /// The footer [종료] and its UIA Invoke. Quitting needs the typed phrase in
 /// a separate native window; nothing here can quit without it.
 fn request_quit(hwnd: HWND) {
-    if SHUTDOWN_PENDING.load(Ordering::Acquire)
-        || codex_login_flow()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .close_requested
-    {
+    if SHUTDOWN_PENDING.load(Ordering::Acquire) {
         return;
     }
     if quit_confirm::bring_to_front() {
@@ -3443,7 +2255,7 @@ fn update_paid_snapshot() {
 fn disable_paid(hwnd: HWND, id: String) {
     let handle = hwnd.0 as isize;
     let Some(worker) = WORKER.get() else { return };
-    if !worker.submit_cancel(async move {
+    if !worker.submit_urgent(async move {
         let success = tokio::task::spawn_blocking(move || {
             let result = qb_core::home().is_ok_and(|home| {
                 qb_core::paid::PaidVault::new(&home)
@@ -3474,211 +2286,208 @@ fn disable_paid(hwnd: HWND, id: String) {
         set_view(None);
     }
 }
-fn settings_failed(hwnd: HWND) {
-    set_view(Some(
-        "error:설정을 열지 못했습니다. 트레이에서 다시 시도해 주세요.".into(),
-    ));
-    redraw_now(hwnd);
+// The tray can be hidden or hosting a consent/login flow. Deliver an
+// asynchronous failure independently without replacing that flow.
+fn report_failure(hwnd: HWND, text: &str) {
+    let message: Vec<_> = i18n::text(text).encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            Some(hwnd),
+            PCWSTR(message.as_ptr()),
+            w!("quota-baton"),
+            windows::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        );
+    }
+}
+fn app_failed(hwnd: HWND) {
+    report_failure(hwnd, "창을 열지 못했습니다. 트레이에서 다시 시도해 주세요.");
 }
 
-fn open_settings(hwnd: HWND, target: Option<String>) {
+/// Opens the app window at one place, or sends the open one there.
+fn open_app(hwnd: HWND, route: Route) {
     if FIXTURE_MODE.load(Ordering::Relaxed) {
         return;
     }
-    let Some(worker) = WORKER.get() else { return };
     let handle = hwnd.0 as isize;
-    let post = move |message, value| unsafe {
-        let _ = PostMessageW(
-            Some(HWND(handle as *mut c_void)),
-            message,
-            WPARAM(value),
-            LPARAM(0),
-        );
-    };
-    // Keep the listener on the tray runtime, outside the bounded job queue.
-    // Closing the tray drops the runtime and all outstanding page sessions.
-    if !worker.submit(async move {
-        tokio::spawn(async move {
-            let Ok(client) = super::client::AdminClient::from_home() else {
-                post(SETTINGS_FAILED, 0);
-                return;
-            };
-            let result = super::client::settings_server::serve(
-                client,
-                move |request| post(SETTINGS_RESET, settings_request_code(request)),
-                move || {
-                    if let Ok(home) = qb_core::home()
-                        && let Ok(config) = qb_core::config::Config::load(&home)
-                    {
-                        qb_tray::i18n::set_language(config.ui.language);
-                        post(
-                            SETTINGS_CHANGED,
-                            usize::from(config.ui.language == qb_tray::i18n::UiLanguage::En),
-                        );
-                    }
-                    worker.refresh();
-                },
-                move |mut url| {
-                    if let Some(target) = target {
-                        url.push('.');
-                        url.push_str(&target);
-                    }
-                    tokio::task::spawn_blocking(move || {
-                        if open_browser(&url).is_err() {
-                            post(SETTINGS_FAILED, 0);
-                        }
-                    });
-                },
-            )
-            .await;
-            if result.is_err() {
-                post(SETTINGS_FAILED, 0);
+    if submit_job(async move {
+        // Starting a process or waiting for the window's answer takes a moment.
+        let opened = tokio::task::spawn_blocking(move || {
+            qb_core::home().is_ok_and(|home| link::open(&home, &route).is_ok())
+        })
+        .await;
+        if !matches!(opened, Ok(true)) {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(handle as *mut c_void)),
+                    APP_FAILED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
-        });
-    }) {
-        settings_failed(hwnd);
-    } else {
-        set_view(None);
-    }
-}
-
-// Requests from the settings page travel as a window message code.
-fn settings_request_code(request: super::client::settings_server::TrayRequest) -> usize {
-    use super::client::settings_server::TrayRequest;
-    match request {
-        TrayRequest::ResetAutomation => 0,
-        TrayRequest::AddAccount => 1,
-        TrayRequest::Takeover => 2,
-        TrayRequest::OpenConfig => 3,
-        TrayRequest::OpenLogs => 4,
-    }
-}
-/// Shows what the settings page asked for in the tray's own window. The page
-/// cannot pass a path or a command: only these fixed tray actions exist.
-fn open_settings_request(hwnd: HWND, code: usize) {
-    let fixture = FIXTURE_MODE.load(Ordering::Relaxed);
-    match code {
-        3 => open_config(),
-        4 => open_folder("logs"),
-        // A running sign-in or an open confirmation stays; show it instead.
-        0..=2 if !fixture && view_in_progress() => show_flyout_for_settings(hwnd),
-        0 => open_reset_automation(hwnd),
-        1 | 2 if !fixture => {
-            set_view(Some(
-                if code == 1 {
-                    "add-menu"
-                } else {
-                    "takeover-providers"
-                }
-                .into(),
-            ));
-            show_flyout_for_settings(hwnd);
         }
-        _ => {}
+    }) {
+        set_view(None);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
 }
-fn view_in_progress() -> bool {
-    view_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_deref()
-        .is_some_and(|view| !replaceable_view(view))
-}
-/// Lists, menus and error text can be replaced; anything else has started work
-/// or waits for an answer.
-fn replaceable_view(view: &str) -> bool {
-    matches!(view, "add" | "add-menu" | "settings" | "takeover-providers")
-        || view.starts_with("menu:")
-        || view.starts_with("error:")
+
+/// What the app window leaves to the tray. It cannot pass a path or a command:
+/// only these fixed actions exist.
+fn app_request(hwnd: HWND, request: TrayRequest) {
+    match request {
+        TrayRequest::Takeover => {
+            if !FIXTURE_MODE.load(Ordering::Relaxed) && !protect_modal(hwnd) {
+                set_view(Some("takeover-providers".into()));
+                show_flyout_for_app(hwnd);
+            }
+        }
+        TrayRequest::OpenConfig => open_config(),
+        TrayRequest::OpenLogs => open_folder("logs"),
+    }
 }
 
-// Same reveal as a dashboard handoff: the flyout opens on the requested view.
-fn show_flyout_for_settings(hwnd: HWND) {
+/// What a close message does to the flyout, the tray's owner window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlyoutClose {
+    /// A user close gesture (Alt+F4, any SC_CLOSE): hide the list only.
+    Hide,
+    /// A bare WM_CLOSE: the programmatic exit of `install-with-rollback`
+    /// `Close-Tray` and of a confirmed quit. Never turn this into a hide.
+    Exit,
+    NotClose,
+}
+
+fn flyout_close(message: u32, wparam: usize) -> FlyoutClose {
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_CLOSE: usize = 0xF060;
+    const VK_F4: usize = 0x73;
+    match message {
+        WM_SYSCOMMAND if wparam & 0xFFF0 == SC_CLOSE => FlyoutClose::Hide,
+        WM_SYSKEYDOWN if wparam == VK_F4 => FlyoutClose::Hide,
+        WM_CLOSE => FlyoutClose::Exit,
+        _ => FlyoutClose::NotClose,
+    }
+}
+
+// Same reveal as a tray click: the flyout opens on the requested view.
+fn show_flyout_for_app(hwnd: HWND) {
     unsafe {
         position_flyout(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetForegroundWindow(hwnd);
+        focus_flyout(hwnd);
     }
     redraw_now(hwnd);
 }
 
 fn open_reset_automation(hwnd: HWND) {
-    if !FIXTURE_MODE.load(Ordering::Relaxed) {
-        set_view(None);
-        reset_automation::open(hwnd);
-    }
+    open_app(
+        hwnd,
+        Route::Settings {
+            section: Some(qb_tray::app::Section::Stop),
+        },
+    );
 }
 
-fn open_dashboard(hwnd: HWND) {
-    let Some(worker) = WORKER.get() else { return };
-    refresh_theme(hwnd, true);
-    let initial =
-        std::sync::Arc::new(qb_tray::dashboard_model::DashboardSnapshot::new(projected()));
-    let bridge: std::sync::Arc<dyn dashboard_window::Bridge> = worker.dashboard.clone();
-    if dashboard_window::open_or_focus(
-        hwnd,
-        bridge,
-        initial,
-        dashboard_io::clock(),
-        DARK.load(Ordering::Acquire),
-    )
-    .is_ok()
-    {
-        set_view(None);
+// A notification or a handoff must not cancel an ongoing login or confirmation.
+fn protect_modal(hwnd: HWND) -> bool {
+    let locked = view_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .is_some_and(|v| v != "add-menu" && !v.starts_with("menu:") && !v.starts_with("error:"));
+    if locked {
         unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-    } else {
-        set_view(Some(
-            "error:대시보드 창을 열지 못했습니다. 잠시 후 다시 시도해 주세요.".into(),
-        ));
-        redraw_now(hwnd);
+        focus_flyout(hwnd);
     }
+    locked
 }
-fn dashboard_handoff(hwnd: HWND) {
-    let Some(action) = WORKER
-        .get()
-        .and_then(|worker| worker.dashboard.take_handoff())
-    else {
+fn account_destination() {
+    if let Some(worker) = WORKER.get() {
+        worker.set_conversation_visible(false);
+    }
+    INPUT.with(|i| {
+        let mut i = i.borrow_mut();
+        i.conversations_open = false;
+        i.account_focus = None;
+        i.saved_anchor = None;
+        i.reveal = None;
+        i.reveal_disclosure = None;
+        i.focus = None;
+        i.pressed = None;
+        i.hover = None;
+        i.tooltip = None;
+        i.popup_offset = 0.;
+    });
+    VIEWPORT.with(|v| v.borrow_mut().offset = 0.);
+}
+const ADD_MENU: &str = "add-menu";
+fn reconcile_pause_focus(focus: &mut Option<HitTarget>, scene: &geometry::Scene, view: &v2::View) {
+    let Some(HitTarget::Pause(id) | HitTarget::Resume(id)) = focus.as_ref() else {
         return;
     };
-    let view = projected();
-    {
-        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
-        if s.open {
-            s.update(&view);
-        } else {
-            s.show(&view);
-        }
-        if let dashboard_io::Handoff::Account(id) | dashboard_io::Handoff::ResetCredits(id) =
-            &action
-            && let Some(provider) = s
-                .slots
-                .iter()
-                .find(|slot| &slot.id == id && slot.disabled_on_open)
-                .map(|slot| slot.provider.clone())
-        {
-            s.expansion.insert(provider, true);
-        }
+    if scene.popup.is_some() || scene.dialog.is_some() {
+        return;
     }
-    match action {
-        dashboard_io::Handoff::Account(id) => {
-            set_view(None);
-            INPUT.with(|i| i.borrow_mut().reveal = Some(id));
-        }
-        dashboard_io::Handoff::ResetCredits(id) => {
-            dispatch_reset_credit(hwnd, id, true);
-        }
-        dashboard_io::Handoff::Add => {
-            set_view(Some("add".into()));
-        }
+    let Some(row) = row_view(view, id) else {
+        *focus = None;
+        return;
+    };
+    let current = if row.raw.user_state == "paused" {
+        HitTarget::Resume(id.clone())
+    } else {
+        HitTarget::Pause(id.clone())
+    };
+    if scene.row(id).is_some() {
+        *focus = Some(current)
+    }
+}
+fn focus_flyout(hwnd: HWND) {
+    // A synthetic R5 host sends its own inputs. Keep the user's typing in the
+    // foreground application, including while the tray is hidden and reopened.
+    #[cfg(all(debug_assertions, feature = "testkit"))]
+    if std::env::var_os("QB_TRAY_TEST_NO_FOREGROUND").is_some() {
+        return;
     }
     unsafe {
-        position_flyout(hwnd);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetForegroundWindow(hwnd);
     }
-    redraw_now(hwnd);
+}
+fn switch_flyout_view(accounts: bool, scene: &geometry::Scene) {
+    if let Some(worker) = WORKER.get() {
+        worker.set_conversation_visible(!accounts);
+    }
+    INPUT.with(|i| {
+        let mut i = i.borrow_mut();
+        if !accounts {
+            i.account_focus = i.focus.clone().filter(|t| {
+                matches!(
+                    t,
+                    HitTarget::Row(_) | HitTarget::Pause(_) | HitTarget::Resume(_)
+                )
+            });
+            i.saved_anchor = account_anchor(scene, None);
+            i.account_offset = scene.offset;
+        }
+        i.conversations_open = !accounts;
+        i.focus = if accounts {
+            i.account_focus.take().or(Some(HitTarget::Conversations))
+        } else {
+            Some(HitTarget::Accounts)
+        };
+        i.focus_visible = !i.pointer_mode;
+        i.hover = None;
+        i.pressed = None;
+        i.tooltip = None;
+        VIEWPORT.with(|v| v.borrow_mut().offset = if accounts { i.account_offset } else { 0. });
+    });
+    invalidate_model();
 }
 fn activate_hit(hwnd: HWND, target: HitTarget) {
     let Some(frame) = painted_frame(hwnd) else {
@@ -3692,13 +2501,28 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
     {
         return;
     }
-    if matches!(target, HitTarget::LoginCopy) && !login_copy_ready(frame.state.as_deref()) {
-        return;
-    }
-    if matches!(target, HitTarget::LoginOpen) && !login_open_ready(frame.state.as_deref()) {
-        return;
-    }
     match target {
+        HitTarget::Dashboard => open_app(hwnd, Route::dashboard()),
+        HitTarget::Accounts | HitTarget::Conversations => {
+            switch_flyout_view(matches!(target, HitTarget::Accounts), &frame.scene);
+        }
+        HitTarget::Conversation(id) => open_app(hwnd, Route::conversation(id)),
+        HitTarget::Pause(id) | HitTarget::Resume(id) => {
+            let Some(row) = row_view(&frame.view, &id) else {
+                return;
+            };
+            let (hit, action) = if row.raw.user_state == "active" {
+                (HitTarget::Pause(id.clone()), MenuAction::Pause)
+            } else {
+                (HitTarget::Resume(id.clone()), MenuAction::Resume)
+            };
+            dispatch_account(hwnd, id, action, None);
+            INPUT.with(|i| {
+                let mut i = i.borrow_mut();
+                i.focus = Some(hit);
+                i.focus_visible = !i.pointer_mode;
+            });
+        }
         HitTarget::Row(id) => {
             INPUT.with(|i| i.borrow_mut().focus = Some(HitTarget::Row(id.clone())));
             set_view(Some(format!("menu:{id}:0")));
@@ -3709,12 +2533,11 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
                 dispatch_account(hwnd, id, MenuAction::ToggleCredits, None)
             }
             v2::ActionKind::Enable => dispatch_account(hwnd, id, MenuAction::Enable, None),
-            v2::ActionKind::Relogin => dispatch_account(hwnd, id, MenuAction::Relogin, None),
+            v2::ActionKind::Relogin => open_app(hwnd, Route::relogin(id)),
             v2::ActionKind::OpenLogs => open_folder("logs"),
         },
         HitTarget::Menu { id, action } => match action {
-            MenuAction::OpenSettings => open_settings(hwnd, None),
-            MenuAction::AddPaid => open_settings(hwnd, Some("add-key".into())),
+            MenuAction::AddPaid => open_app(hwnd, Route::add_key()),
             MenuAction::PaidSettings | MenuAction::PaidDisable => {
                 if let Some(id) = id.and_then(|id| id.strip_prefix("paid-").map(str::to_owned))
                     && PAID_KEYS
@@ -3724,23 +2547,31 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
                         .any(|k| k.id == id)
                 {
                     if action == MenuAction::PaidSettings {
-                        open_settings(hwnd, Some(id));
+                        open_app(hwnd, Route::key(id));
                     } else {
                         disable_paid(hwnd, id);
                     }
                 }
             }
-            MenuAction::OpenDashboard => open_dashboard(hwnd),
-            MenuAction::OpenResetAutomation => open_reset_automation(hwnd),
-            MenuAction::OpenConfig => open_config(),
-            MenuAction::OpenLogs => open_folder("logs"),
-            MenuAction::AddClaude => launch_login(hwnd, "claude".into()),
-            MenuAction::AddCodex => launch_login(hwnd, "codex".into()),
+            MenuAction::OpenAccount => {
+                open_app(hwnd, id.map_or_else(Route::dashboard, Route::account));
+            }
+            MenuAction::AddClaude => {
+                open_app(hwnd, Route::add_subscription(Some(Provider::Claude)));
+            }
+            MenuAction::AddCodex => {
+                open_app(hwnd, Route::add_subscription(Some(Provider::Codex)));
+            }
             MenuAction::Takeover => {
                 set_view(Some("takeover-providers".into()));
             }
             MenuAction::TakeoverCodex => windows_takeover::select(hwnd, "codex"),
             MenuAction::TakeoverClaude => windows_takeover::select(hwnd, "claude"),
+            MenuAction::Relogin => {
+                if let Some(id) = id {
+                    open_app(hwnd, Route::relogin(id));
+                }
+            }
             action => {
                 if let Some(id) = id {
                     dispatch_account(hwnd, id, action, None);
@@ -3794,37 +2625,19 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
                 set_view(None);
             }
         }
-        HitTarget::CodexLogin(action) => codex_login_action(hwnd, action),
-        HitTarget::LoginCopy => {
-            let state = view_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if state
-                .as_deref()
-                .is_some_and(|s| s.ends_with(":expired") || s.ends_with(":failed"))
-            {
-                if let Overlay::Login(provider) = overlay(state.as_deref()) {
-                    launch_login(hwnd, provider);
-                }
-                return;
-            }
-            legacy_login_url_action(hwnd, false);
-        }
-        HitTarget::LoginOpen => legacy_login_url_action(hwnd, true),
-        HitTarget::LoginCancel => {
-            if cancel_login() {
-                set_view(None);
-            }
-        }
         HitTarget::Footer(FooterAction::Quit) => request_quit(hwnd),
         HitTarget::Footer(FooterAction::Add) => {
-            set_view(Some("add-menu".into()));
+            set_view(Some(ADD_MENU.into()));
         }
-        HitTarget::Footer(FooterAction::Settings) => {
-            set_view(Some("settings".into()));
+        HitTarget::Footer(FooterAction::Settings) => open_app(hwnd, Route::settings()),
+        HitTarget::AddProvider(provider) => {
+            let provider = match provider.as_str() {
+                "claude" => Some(Provider::Claude),
+                "codex" => Some(Provider::Codex),
+                _ => None,
+            };
+            open_app(hwnd, Route::add_subscription(provider));
         }
-        HitTarget::AddProvider(provider) => launch_login(hwnd, provider),
         HitTarget::Disclosure(provider) => {
             let Some(requested) = disclosure_intent(&frame.scene, &provider) else {
                 return;
@@ -3842,19 +2655,6 @@ fn activate_hit(hwnd: HWND, target: HitTarget) {
     redraw_now(hwnd);
 }
 fn dismiss_overlay() {
-    invalidate_login_press();
-    if view_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_deref()
-        == Some("codex-login")
-    {
-        codex_login_flow()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel(false);
-        invalidate_model();
-    }
     session()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3917,7 +2717,7 @@ fn open_config() {
                     .ok_or_else(|| anyhow::anyhow!("test hook parent"))?
                     .canonicalize()?;
                 anyhow::ensure!(
-                    parent.components().any(|c| c.as_os_str() == ".sandbox"),
+                    parent.components().any(|c| scratch(c.as_os_str())),
                     "test hook must stay in sandbox"
                 );
                 let name = log
@@ -4043,6 +2843,31 @@ fn tooltip_content(
                 .flatten()
         });
     }
+    if let Some(hit) = scene.targets.iter().find(|h| {
+        contains(h.rect, x, y)
+            && matches!(
+                h.target,
+                HitTarget::Pause(_)
+                    | HitTarget::Resume(_)
+                    | HitTarget::Accounts
+                    | HitTarget::Conversation(_)
+            )
+    }) {
+        let en = i18n::language() == i18n::UiLanguage::En;
+        let text=match &hit.target {
+            HitTarget::Accounts=>i18n::text("잔여량 · 일시정지").into_owned(),
+            HitTarget::Pause(_) if en => "Pause · Skip this account for new conversations and the next request in existing ones. Usage checks continue.".into(),
+            HitTarget::Pause(_) => "일시정지 · 새 대화와 기존 대화의 다음 요청에서 이 계정을 건너뜁니다. 사용량은 계속 확인합니다.".into(),
+            HitTarget::Resume(_) if en => "Resume · Allow requests on this account again.".into(),
+            HitTarget::Resume(_) => "다시 시작 · 이 계정에서 다시 요청을 받습니다.".into(),
+            HitTarget::Conversation(id) => {
+                let item=scene.conversations.as_ref()?.items.iter().find(|i| &i.id==id)?;
+                format!("{} · {}\n{}\n{}\n{} {}",item.name,item.identity,item.status,item.reason,item.action,item.note)
+            }
+            _=>return None
+        };
+        return Some((text, hit.rect));
+    }
     for (r, summary) in scene.header.summaries.iter().zip(&view.summaries) {
         if contains(*r, x, y) {
             return Some((summary.tooltip.clone(), *r));
@@ -4129,8 +2954,23 @@ fn focus_tooltip(
     scene: &geometry::Scene,
     focus: Option<&HitTarget>,
 ) -> Option<(String, qb_tray::Rect)> {
-    if scene.popup.is_some() || scene.dialog.is_some() || scene.login.is_some() {
+    if scene.popup.is_some() || scene.dialog.is_some() {
         return None;
+    }
+    if let Some(
+        target @ (HitTarget::Pause(_)
+        | HitTarget::Resume(_)
+        | HitTarget::Accounts
+        | HitTarget::Conversation(_)),
+    ) = focus
+    {
+        let r = scene.targets.iter().find(|hit| &hit.target == target)?.rect;
+        return tooltip_content(
+            view,
+            scene,
+            (r.left + r.right) / 2.,
+            (r.top + r.bottom) / 2.,
+        );
     }
     let HitTarget::Row(id) = focus? else {
         return None;
@@ -4197,6 +3037,14 @@ fn focus_target(hwnd: HWND, target: HitTarget) {
         i.focus_visible = true;
     });
     let frame = painted_frame(hwnd);
+    if let HitTarget::Conversation(id) = &target
+        && let Some(f) = frame.as_ref()
+        && let Some(feed) = &f.scene.conversations
+        && let Some(index) = feed.items.iter().position(|it| &it.id == id)
+    {
+        let rect = geometry::conversation_rect(&f.scene, index);
+        VIEWPORT.with(|v| v.borrow_mut().offset = reveal_offset(&f.scene, rect));
+    }
     if let Some(popup) = frame.as_ref().and_then(|f| f.scene.popup.as_ref())
         && let Some(item) = popup.items.iter().find(|i| i.target == target)
     {
@@ -4235,7 +3083,20 @@ fn focus_target(hwnd: HWND, target: HitTarget) {
                 None
             }
         });
-        if let HitTarget::Row(id) | HitTarget::Inline { id, .. } = &target {
+        if let HitTarget::Row(id)
+        | HitTarget::Pause(id)
+        | HitTarget::Resume(id)
+        | HitTarget::Inline { id, .. } = &target
+        {
+            i.reveal = Some(id.clone());
+        } else if let HitTarget::Menu {
+            id: Some(id),
+            action: MenuAction::UseResetCredit,
+        } = &target
+            && frame
+                .as_ref()
+                .is_some_and(|f| f.scene.popup.is_none() && f.scene.dialog.is_none())
+        {
             i.reveal = Some(id.clone());
         } else if let HitTarget::Disclosure(provider) = &target {
             i.reveal_disclosure = Some(provider.clone());
@@ -4274,10 +3135,6 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
-        } else if matches!(overlay(frame.state.as_deref()), Overlay::Login(_)) {
-            if cancel_login() {
-                set_view(None);
-            }
         } else {
             dismiss_overlay();
         }
@@ -4288,6 +3145,22 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
         return true;
     }
     let modal = frame.scene.popup.is_some() || frame.scene.dialog.is_some();
+    if !modal && matches!(key, 0x21 | 0x22) {
+        VIEWPORT.with(|v| {
+            let mut v = v.borrow_mut();
+            let step = (v.extent - 24.).max(24.);
+            v.offset =
+                (v.offset + if key == 0x21 { -step } else { step }).clamp(0., v.max_offset());
+        });
+        INPUT.with(|i| {
+            let mut i = i.borrow_mut();
+            i.focus = None;
+            i.hover = None;
+            i.tooltip = None;
+        });
+        redraw_now(hwnd);
+        return true;
+    }
     let mut targets: Vec<_> = frame
         .scene
         .targets
@@ -4304,8 +3177,33 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
             .map(|i| i.target.clone())
             .collect();
     }
-    if !modal && frame.scene.login.is_none() {
+    if !modal {
         targets.clear();
+        targets.extend(
+            frame
+                .scene
+                .targets
+                .iter()
+                .filter(|h| h.enabled && matches!(h.target, HitTarget::Dashboard))
+                .map(|h| h.target.clone()),
+        );
+        targets.extend(
+            frame
+                .scene
+                .targets
+                .iter()
+                .filter(|h| {
+                    h.enabled && matches!(h.target, HitTarget::Accounts | HitTarget::Conversations)
+                })
+                .map(|h| h.target.clone()),
+        );
+        if let Some(feed) = &frame.scene.conversations {
+            targets.extend(
+                feed.items
+                    .iter()
+                    .map(|item| HitTarget::Conversation(item.id.clone())),
+            );
+        }
         for section in &frame.scene.sections {
             if let Some(button) = &section.add_button
                 && button.enabled
@@ -4314,8 +3212,12 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
             }
             for row in &section.rows {
                 targets.push(HitTarget::Row(row.id.clone()));
-                if let Some(b) = &row.button
-                    && b.enabled
+                if let Some(hit)=frame.scene.targets.iter().find(|h|h.enabled && matches!(&h.target,HitTarget::Pause(id)|HitTarget::Resume(id) if id==&row.id)){targets.push(hit.target.clone());}
+                for b in row
+                    .button
+                    .iter()
+                    .chain(&row.reset_credit_action)
+                    .filter(|b| b.enabled)
                 {
                     targets.push(b.target.clone());
                 }
@@ -4325,8 +3227,11 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
             }
             for row in &section.disabled_rows {
                 targets.push(HitTarget::Row(row.id.clone()));
-                if let Some(b) = &row.button
-                    && b.enabled
+                for b in row
+                    .button
+                    .iter()
+                    .chain(&row.reset_credit_action)
+                    .filter(|b| b.enabled)
                 {
                     targets.push(b.target.clone());
                 }
@@ -4358,9 +3263,14 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
                 key == 0x09
                     || modal
                     || if matches!(key, 0x24 | 0x23) {
-                        matches!(t, HitTarget::Row(_))
+                        matches!(t, HitTarget::Row(_) | HitTarget::Conversation(_))
                     } else {
-                        matches!(t, HitTarget::Row(_) | HitTarget::Disclosure(_))
+                        matches!(
+                            t,
+                            HitTarget::Row(_)
+                                | HitTarget::Conversation(_)
+                                | HitTarget::Disclosure(_)
+                        )
                     }
             })
             .cloned()
@@ -4370,7 +3280,9 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
         }
         let nav_current = if key != 0x09 {
             current.as_ref().map(|t| {
-                if let HitTarget::Inline { id, .. } = t {
+                if let HitTarget::Inline { id, .. } | HitTarget::Pause(id) | HitTarget::Resume(id) =
+                    t
+                {
                     HitTarget::Row(id.clone())
                 } else {
                     t.clone()
@@ -4409,7 +3321,19 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
         redraw_now(hwnd);
         return true;
     }
-    if matches!(key, 0x0d | 0x20 | 0x79 | 0x5d) {
+    if matches!(key, 0x79 | 0x5d) {
+        if let Some(target) = current
+            && targets.contains(&target)
+            && let HitTarget::Pause(id)
+            | HitTarget::Resume(id)
+            | HitTarget::Row(id)
+            | HitTarget::Inline { id, .. } = target
+        {
+            activate_hit(hwnd, HitTarget::Row(id));
+        }
+        return true;
+    }
+    if matches!(key, 0x0d | 0x20) {
         if let Some(target) = current
             && targets.contains(&target)
         {
@@ -4421,6 +3345,46 @@ fn keyboard(hwnd: HWND, key: u32) -> bool {
 }
 fn element_name(frame: &PaintedFrame, target: &HitTarget) -> String {
     match target {
+        HitTarget::Dashboard => i18n::text("앱 열기").into_owned(),
+        HitTarget::Accounts => if i18n::language() == i18n::UiLanguage::En {
+            "Accounts"
+        } else {
+            "계정"
+        }
+        .into(),
+        HitTarget::Conversations => if i18n::language() == i18n::UiLanguage::En {
+            "Chats"
+        } else {
+            "대화"
+        }
+        .into(),
+        HitTarget::Conversation(id) => frame
+            .scene
+            .conversations
+            .as_ref()
+            .and_then(|feed| feed.items.iter().find(|i| &i.id == id))
+            .map(|i| {
+                format!(
+                    "{} · {} · {} · {} · {} · {}",
+                    i.name, i.identity, i.status, i.reason, i.action, i.note
+                )
+            })
+            .unwrap_or_default(),
+        HitTarget::Pause(id) | HitTarget::Resume(id) => row_view(&frame.view, id)
+            .map(|r| {
+                format!(
+                    "{} · {}",
+                    r.name,
+                    if matches!(target, HitTarget::Resume(_)) {
+                        i18n::static_text("다시 시작")
+                    } else if i18n::language() == i18n::UiLanguage::En {
+                        "Pause · Skip subsequent requests"
+                    } else {
+                        "일시정지 · 기존 대화의 다음 요청도 제외"
+                    }
+                )
+            })
+            .unwrap_or_default(),
         HitTarget::Row(id) => row_view(&frame.view, id)
             .map(|r| r.accessible_name.clone())
             .unwrap_or_default(),
@@ -4488,17 +3452,6 @@ fn element_name(frame: &PaintedFrame, target: &HitTarget) -> String {
             .and_then(|d| d.buttons.iter().find(|b| &b.target == target))
             .map(|b| b.label.clone())
             .unwrap_or_default(),
-        HitTarget::CodexLogin(action) => frame
-            .scene
-            .dialog
-            .as_ref()
-            .and_then(|d| {
-                d.buttons
-                    .iter()
-                    .find(|b| b.target == HitTarget::CodexLogin(*action))
-            })
-            .map(|b| b.label.clone())
-            .unwrap_or_default(),
         HitTarget::ConfirmResetCredit(_) => i18n::text("사용 확인…").into_owned(),
         HitTarget::SelectResetCredit { .. } => frame
             .scene
@@ -4509,19 +3462,12 @@ fn element_name(frame: &PaintedFrame, target: &HitTarget) -> String {
             .unwrap_or_default(),
         HitTarget::ConfirmCredits(_) => i18n::text("크레딧 사용").into_owned(),
         HitTarget::ConfirmDelete(_) => i18n::text("계정 삭제").into_owned(),
-        HitTarget::CancelDialog | HitTarget::LoginCancel => frame
+        HitTarget::CancelDialog => frame
             .scene
             .dialog
             .as_ref()
             .and_then(|d| d.buttons.iter().find(|b| &b.target == target))
             .map_or_else(|| i18n::text("취소").into_owned(), |b| b.label.clone()),
-        HitTarget::LoginCopy => i18n::text(if login_retry_state(frame.state.as_deref()) {
-            "다시 시도"
-        } else {
-            "주소 복사"
-        })
-        .into_owned(),
-        HitTarget::LoginOpen => i18n::text("브라우저 열기").into_owned(),
         _ => String::new(),
     }
 }
@@ -4545,21 +3491,12 @@ fn stable_id(key: String) -> i32 {
         id
     })
 }
-fn login_copy_ready(state: Option<&str>) -> bool {
-    state.is_some_and(|s| login_buttons(s, login_url_state()).copy)
-}
-// Opening needs the validated URL; after expiry or failure only retry remains.
-fn login_open_ready(state: Option<&str>) -> bool {
-    state.is_some_and(|s| login_buttons(s, login_url_state()).open)
-}
 // Necessary native-domain checks, before the provider's complete nonfocus
 // snapshot comparison. Never resolve an old ticket against a changed action map.
 fn same_action_frame(previous: &PaintedFrame, next: &PaintedFrame) -> bool {
     previous.owner == next.owner
         && previous.state == next.state
         && previous.revision == next.revision
-        && previous.login_generation == next.login_generation
-        && previous.pending_cancel == next.pending_cancel
         && previous.pixels == next.pixels
         && previous.dpi == next.dpi
         && previous.offset == next.offset
@@ -4578,126 +3515,6 @@ fn same_action_frame(previous: &PaintedFrame, next: &PaintedFrame) -> bool {
             .all(|(a, b)| a.target == b.target && a.rect == b.rect && a.enabled == b.enabled)
 }
 
-fn pending_cancel_context(
-    frame: &PaintedFrame,
-    origin: POINT,
-    elements: &[accessibility::Element],
-) -> Option<accessibility::PendingCancelContext> {
-    if frame.state.as_deref() != Some("codex-login") {
-        return None;
-    }
-    let flow = frame.pending_cancel.clone()?;
-    if codex_login_flow()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_cancel(elapsed())
-        .as_ref()
-        != Some(&flow)
-    {
-        return None;
-    }
-    let id = frame
-        .elements
-        .iter()
-        .find(|(_, target)| *target == HitTarget::CodexLogin(LoginAction::Cancel))?
-        .0;
-    let mut element = elements.iter().find(|e| e.id == id && e.enabled)?.clone();
-    element.focused = false;
-    let expires_at = STARTED
-        .get_or_init(Instant::now)
-        .checked_add(flow.deadline)?;
-    Some(accessibility::PendingCancelContext {
-        flow,
-        owner: frame.owner,
-        view: frame.state.clone()?,
-        pixels: frame.pixels,
-        dpi: frame.dpi,
-        offset: frame.offset,
-        root_bounds: physical(frame.scene.rect, origin, frame.dpi as f64 / 96.),
-        element,
-        expires_at,
-    })
-}
-
-// Presentation revision/countdown text do not authorize Cancel. Exact session
-// authority is checked separately under Flow's mutex, after these host checks.
-fn pending_cancel_host_matches(
-    context: &accessibility::PendingCancelContext,
-    frame: &PaintedFrame,
-    owner_view: (usize, Option<&str>),
-    pixels: (u32, u32),
-    dpi: u32,
-    origin: POINT,
-    offset: f32,
-) -> bool {
-    let (owner, state) = owner_view;
-    if state != Some("codex-login")
-        || state != Some(context.view.as_str())
-        || owner != context.owner
-        || frame.owner != owner
-        || frame.state.as_deref() != state
-        || frame.pending_cancel.as_ref() != Some(&context.flow)
-        || frame.pixels != pixels
-        || pixels != context.pixels
-        || frame.dpi != dpi
-        || dpi != context.dpi
-        || frame.offset != offset
-        || offset != context.offset
-    {
-        return false;
-    }
-    let target = HitTarget::CodexLogin(LoginAction::Cancel);
-    frame
-        .elements
-        .iter()
-        .any(|(id, t)| *id == context.element.id && *t == target)
-        && context.element.enabled
-        && context.element.kind == accessibility::Kind::Button
-        && context.element.action.and_then(|i| frame.actions.get(i)) == Some(&target)
-        && element_name(frame, &target) == context.element.name
-        && frame.scene.targets.iter().any(|h| {
-            h.enabled
-                && h.target == target
-                && physical(h.rect, origin, dpi as f64 / 96.) == context.element.bounds
-        })
-        && physical(frame.scene.rect, origin, dpi as f64 / 96.) == context.root_bounds
-}
-
-fn consume_pending_cancel(hwnd: HWND, context: accessibility::PendingCancelContext) -> bool {
-    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-        return false;
-    }
-    let Some(frame) = PAINTED.with(|slot| slot.borrow().clone()) else {
-        return false;
-    };
-    let mut client = RECT::default();
-    let mut origin = POINT::default();
-    unsafe {
-        if GetClientRect(hwnd, &mut client).is_err()
-            || !windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin).as_bool()
-        {
-            return false;
-        }
-    }
-    let pixels = client_pixel_size(client);
-    let view = view_state().lock().unwrap_or_else(|e| e.into_inner());
-    if !pending_cancel_host_matches(
-        &context,
-        &frame,
-        (view.owner(), view.as_deref()),
-        (pixels.width, pixels.height),
-        dpi::effective(hwnd),
-        origin,
-        VIEWPORT.with(|v| v.borrow().offset),
-    ) {
-        return false;
-    }
-    // Do not unlock and dispatch the generic Cancel action: Completed can keep
-    // this generation. Validate all live flow facts and mutate under one guard.
-    let mut flow = codex_login_flow().lock().unwrap_or_else(|e| e.into_inner());
-    flow.cancel_pending(&context.flow, elapsed())
-}
-
 fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
     use accessibility::{Element, Kind, Snapshot};
     let mut origin = POINT::default();
@@ -4714,11 +3531,7 @@ fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
         elements.push(Element {
             parent: None,
             id: stable_id("takeover:body".into()),
-            name: d
-                .login_card
-                .as_ref()
-                .and_then(|card| card.code.as_ref())
-                .map_or_else(|| body.clone(), |code| format!("{code}\n{body}")),
+            name: body.clone(),
             kind: Kind::Text,
             bounds: physical(d.body, origin, scale),
             enabled: true,
@@ -4753,7 +3566,7 @@ fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
             expanded: None,
         });
     }
-    if frame.scene.popup.is_none() && frame.scene.dialog.is_none() && frame.scene.login.is_none() {
+    if frame.scene.popup.is_none() && frame.scene.dialog.is_none() {
         for boxrow in frame
             .scene
             .sections
@@ -4783,15 +3596,31 @@ fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
             }
         }
     }
-    if let Some(login) = frame.scene.login.as_ref()
-        && let Some(state) = frame.state.as_deref().filter(|s| s.starts_with("login:"))
+    // The selected section is text. Only the other section is actionable.
+    // Respect overlays, which remove the switch from the active target list.
+    if frame
+        .scene
+        .targets
+        .iter()
+        .any(|h| h.enabled && matches!(h.target, HitTarget::Accounts | HitTarget::Conversations))
     {
+        let chats = frame.scene.conversations.is_some();
+        let active = if chats {
+            HitTarget::Conversations
+        } else {
+            HitTarget::Accounts
+        };
+        let section = element_name(frame, &active);
         elements.push(Element {
             parent: None,
-            id: stable_id("login:status".into()),
-            name: i18n::text(legacy_login_view(state).message).into_owned(),
+            id: stable_id("section:current".into()),
+            name: if i18n::language() == i18n::UiLanguage::En {
+                format!("{section}, selected")
+            } else {
+                format!("{section}, 선택됨")
+            },
             kind: Kind::Text,
-            bounds: physical(login.status, origin, scale),
+            bounds: physical(geometry::section_bounds(chats), origin, scale),
             enabled: true,
             action: None,
             focusable: false,
@@ -4810,11 +3639,7 @@ fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
         let index = frame.actions.len();
         frame.actions.push(h.target.clone());
         frame.elements.push((id, h.target.clone()));
-        let enabled = h.enabled
-            && (!matches!(h.target, HitTarget::LoginCopy)
-                || login_copy_ready(frame.state.as_deref()))
-            && (!matches!(h.target, HitTarget::LoginOpen)
-                || login_open_ready(frame.state.as_deref()));
+        let enabled = h.enabled;
         let checked = frame.scene.popup.as_ref().and_then(|p| {
             p.items
                 .iter()
@@ -4842,7 +3667,6 @@ fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
             expanded: None,
         });
     }
-    let pending_cancel = pending_cancel_context(frame, origin, &elements);
     UIA.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
@@ -4862,22 +3686,13 @@ fn publish_accessibility(hwnd: HWND, frame: &mut PaintedFrame) {
                     return None;
                 }
                 let prepared = accessibility::prepare_snapshot(snapshot.clone()).ok()?;
-                let reused = if let Some(context) = pending_cancel.as_ref() {
-                    root.republish_pending_cancel_focus_prepared(
-                        &prepared,
-                        previous.epoch,
-                        context.clone(),
-                    )
-                } else {
-                    root.republish_focus_prepared(&prepared, previous.epoch)
-                }
-                .ok()?;
+                let reused = root
+                    .republish_focus_prepared(&prepared, previous.epoch)
+                    .ok()?;
                 if reused { Some(previous.epoch) } else { None }
             });
             if let Some(epoch) = reused {
                 frame.epoch = epoch;
-            } else if let Some(context) = pending_cancel {
-                let _ = root.publish_pending_cancel(snapshot, frame.epoch, context);
             } else {
                 let _ = root.publish(snapshot, frame.epoch);
             }
@@ -4890,35 +3705,6 @@ fn disconnect_accessibility() {
             let _ = root.disconnect_before_destroy();
         }
     });
-}
-
-// Synthetic shell failure is available only in an explicitly isolated native gate.
-#[cfg(all(debug_assertions, feature = "testkit"))]
-mod login_browser_fixture {
-    pub(super) fn fail() -> bool {
-        [
-            "QB_TRAY_TEST_NO_BROWSER",
-            "QB_TRAY_TEST_NO_CLIPBOARD",
-            "QB_TRAY_TEST_BROWSER_FAIL",
-        ]
-        .iter()
-        .all(|name| std::env::var(name).ok().as_deref() == Some("1"))
-    }
-}
-#[cfg(not(all(debug_assertions, feature = "testkit")))]
-mod login_browser_fixture {
-    pub(super) fn fail() -> bool {
-        false
-    }
-}
-fn open_login_browser(url: &str) -> std::io::Result<()> {
-    if login_browser_fixture::fail() {
-        return Err(std::io::Error::other("synthetic browser launch failure"));
-    }
-    if std::env::var_os("QB_TRAY_TEST_NO_BROWSER").is_some() {
-        return Ok(());
-    }
-    open_browser(url)
 }
 
 fn open_browser(url: &str) -> std::io::Result<()> {
@@ -4985,7 +3771,9 @@ unsafe extern "system" fn window_proc(
                 Instant::now()
                     + std::time::Duration::from_millis(unsafe { GetDoubleClickTime() } as u64),
             );
-            open_dashboard(hwnd);
+            if !protect_modal(hwnd) {
+                open_app(hwnd, Route::dashboard());
+            }
             LRESULT(0)
         }
         TRAY_MESSAGE if lparam.0 as u32 == WM_LBUTTONUP || lparam.0 as u32 == WM_RBUTTONUP => {
@@ -4999,6 +3787,9 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
             if IsWindowVisible(hwnd).as_bool() {
+                if protect_modal(hwnd) {
+                    return LRESULT(0);
+                }
                 set_view(None);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 return LRESULT(0);
@@ -5009,7 +3800,7 @@ unsafe extern "system" fn window_proc(
             refresh_theme(hwnd, true);
             position_flyout(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetForegroundWindow(hwnd);
+            focus_flyout(hwnd);
             LRESULT(0)
         }
         TRAY_MESSAGE
@@ -5020,12 +3811,13 @@ unsafe extern "system" fn window_proc(
         {
             let target = notices().lock().unwrap_or_else(|e| e.into_inner()).finish();
             let clicked = lparam.0 as u32 == NIN_BALLOONUSERCLICK;
-            if clicked && quit_confirm::bring_to_front() {
+            if clicked && (quit_confirm::bring_to_front() || protect_modal(hwnd)) {
                 return LRESULT(0);
             }
             if clicked && target == Some(notices::Target::ResetAutomation) {
                 open_reset_automation(hwnd);
             } else if clicked && target.is_some() {
+                account_destination();
                 let state = match target {
                     Some(notices::Target::Account(id))
                         if model()
@@ -5052,7 +3844,11 @@ unsafe extern "system" fn window_proc(
                                 session.expansion.insert(provider, true);
                             }
                         }
-                        INPUT.with(|i| i.borrow_mut().reveal = Some(id));
+                        INPUT.with(|i| {
+                            let mut i = i.borrow_mut();
+                            i.focus = Some(HitTarget::Row(id.clone()));
+                            i.reveal = Some(id);
+                        });
                         None
                     }
                     _ => None,
@@ -5061,14 +3857,10 @@ unsafe extern "system" fn window_proc(
                 set_view(state);
                 position_flyout(hwnd);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetForegroundWindow(hwnd);
+                focus_flyout(hwnd);
                 redraw_now(hwnd);
             }
             flush_notices(hwnd);
-            LRESULT(0)
-        }
-        DASHBOARD_HANDOFF => {
-            dashboard_handoff(hwnd);
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN
@@ -5076,22 +3868,11 @@ unsafe extern "system" fn window_proc(
         {
             let (x, y) = point_from_lparam(lparam);
             let target = hit_target(hwnd, x, y);
-            let ticket = if let Some(HitTarget::CodexLogin(action)) = &target {
-                Some(LoginPointerPress {
-                    action: *action,
-                    generation: codex_login_flow()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .generation,
-                })
-            } else {
-                None
-            };
+            let toggle = toggle_at_press(hwnd, &target);
             INPUT.with(|i| {
                 let mut i = i.borrow_mut();
+                i.pressed_toggle = toggle;
                 i.pressed = target;
-                i.login_pointer_held = ticket.is_some();
-                i.login_press = ticket;
             });
             redraw_now(hwnd);
             LRESULT(0)
@@ -5101,57 +3882,58 @@ unsafe extern "system" fn window_proc(
             INPUT.with(|i| {
                 let mut i = i.borrow_mut();
                 i.pressed = None;
-                i.login_press = None;
             });
             redraw_now(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONUP if IsWindowVisible(hwnd).as_bool() => {
-            let (login_held, ticket) = INPUT.with(|i| {
+            let (pressed, toggle) = INPUT.with(|i| {
                 let mut i = i.borrow_mut();
-                i.pressed = None;
+                let pressed = i.pressed.take();
                 i.pointer_mode = true;
                 i.focus_visible = false;
-                let held = i.login_pointer_held;
-                i.login_pointer_held = false;
-                (held, i.login_press.take())
+                (pressed, i.pressed_toggle.take())
             });
             let (x, y) = point_from_lparam(lparam);
             let target = hit_target(hwnd, x, y);
-            let released_login = match &target {
-                Some(HitTarget::CodexLogin(action)) => Some(*action),
-                _ => None,
-            };
-            if login_held || released_login.is_some() {
-                let generation = codex_login_flow()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .generation;
-                if !ticket
-                    .zip(released_login)
-                    .is_some_and(|(press, action)| press.matches(action, generation))
-                {
-                    redraw_now(hwnd);
-                    return LRESULT(0);
-                }
+            if pressed.is_none() || pressed != target || toggle != toggle_at_press(hwnd, &target) {
+                redraw_now(hwnd);
+                return LRESULT(0);
             }
             if let Some(target) = target {
                 activate_hit(hwnd, target);
-            } else if painted_frame(hwnd).is_some() {
-                set_view(None);
+            } else if painted_frame(hwnd).is_some_and(|f| f.scene.popup.is_some()) {
+                dismiss_overlay();
                 resize_flyout(hwnd);
                 redraw_now(hwnd);
             }
             LRESULT(0)
         }
         WM_RBUTTONUP if IsWindowVisible(hwnd).as_bool() => {
+            let Some(frame) = painted_frame(hwnd) else {
+                return LRESULT(0);
+            };
+            if frame.scene.dialog.is_some() {
+                return LRESULT(0);
+            }
+            if frame.scene.popup.is_some() {
+                dismiss_overlay();
+                resize_flyout(hwnd);
+                redraw_now(hwnd);
+                return LRESULT(0);
+            }
             INPUT.with(|i| {
                 let mut i = i.borrow_mut();
                 i.pointer_mode = true;
                 i.focus_visible = false;
             });
             let (x, y) = point_from_lparam(lparam);
-            if let Some(HitTarget::Row(id) | HitTarget::Inline { id, .. }) = hit_target(hwnd, x, y)
+            if let Some(
+                HitTarget::Row(id)
+                | HitTarget::Inline { id, .. }
+                | HitTarget::Pause(id)
+                | HitTarget::Resume(id),
+            ) = hit_target(hwnd, x, y)
             {
                 set_view(Some(format!("menu:{id}:0")));
                 resize_flyout(hwnd);
@@ -5196,6 +3978,11 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_KILLFOCUS => {
+            INPUT.with(|i| {
+                let mut i = i.borrow_mut();
+                i.pressed = None;
+                i.pressed_toggle = None;
+            });
             if std::env::var_os("QB_TRAY_TEST_KEEP_OPEN").is_none()
                 && view_state()
                     .lock()
@@ -5219,13 +4006,18 @@ unsafe extern "system" fn window_proc(
                             (popup.content_height - (popup.clip.bottom - popup.clip.top)).max(0.),
                         );
                     });
-                } else if let Some(d) = frame.scene.dialog.filter(|d| d.takeover_body.is_some()) {
+                } else if let Some(d) = frame
+                    .scene
+                    .dialog
+                    .as_ref()
+                    .filter(|d| d.takeover_body.is_some())
+                {
                     INPUT.with(|i| {
                         let mut i = i.borrow_mut();
                         i.popup_offset = (i.popup_offset - delta / 120. * 48.)
                             .clamp(0., (d.body_height - geometry::h(d.body)).max(0.));
                     });
-                } else {
+                } else if frame.scene.dialog.is_none() {
                     VIEWPORT.with(|slot| slot.borrow_mut().wheel_delta(delta, 72.));
                 }
             }
@@ -5253,8 +4045,7 @@ unsafe extern "system" fn window_proc(
         // keeps running; only a bare WM_CLOSE exits (see the WM_CLOSE arm).
         windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND
         | windows::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN
-            if dashboard_window::window_logic::flyout_close(message, wparam.0)
-                == dashboard_window::window_logic::FlyoutClose::Hide =>
+            if flyout_close(message, wparam.0) == FlyoutClose::Hide =>
         {
             set_view(None);
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -5271,23 +4062,6 @@ unsafe extern "system" fn window_proc(
                 return result;
             }
             DefWindowProcW(hwnd, message, wparam, lparam)
-        }
-        accessibility::WM_UIA_PENDING_CANCEL => {
-            let context = UIA.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .and_then(|root| root.take_pending_cancel(wparam, lparam).ok().flatten())
-            });
-            if let Some(context) = context
-                && consume_pending_cancel(hwnd, context)
-            {
-                invalidate_login_press();
-                set_view(None);
-                invalidate_model();
-                resize_flyout(hwnd);
-                redraw_now(hwnd);
-            }
-            LRESULT(0)
         }
         accessibility::WM_UIA_INVOKE | accessibility::WM_UIA_FOCUS => {
             if let Some(frame) = painted_frame(hwnd)
@@ -5320,30 +4094,11 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         SHUTDOWN_FAILED => {
-            // Fixed local copy only; no transport details, credentials, or bodies.
-            let message: Vec<_> =
-                i18n::text("코어를 종료하지 못했습니다. 트레이를 유지합니다. 다시 시도하세요.")
-                    .encode_utf16()
-                    .chain([0])
-                    .collect();
-            let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                Some(hwnd),
-                PCWSTR(message.as_ptr()),
-                w!("quota-baton"),
-                windows::Win32::UI::WindowsAndMessaging::MB_OK
-                    | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+            report_failure(
+                hwnd,
+                "코어를 종료하지 못했습니다. 트레이를 유지합니다. 다시 시도하세요.",
             );
             redraw_now(hwnd);
-            LRESULT(0)
-        }
-        ACTION_DONE => {
-            update_status(false, Some(hwnd));
-            view_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .consume(wparam.0, lparam.0 != 0);
-            resize_flyout(hwnd);
-            let _ = InvalidateRect(Some(hwnd), None, true);
             LRESULT(0)
         }
         CORE_BURST_OBSERVED => {
@@ -5371,58 +4126,81 @@ unsafe extern "system" fn window_proc(
             });
             invalidate_model();
             refresh_theme(hwnd, true);
+            if let Some(worker) = WORKER.get() {
+                worker.set_language(i18n::language());
+                worker.refresh();
+            }
             LRESULT(0)
         }
-        SETTINGS_RESET => {
-            open_settings_request(hwnd, wparam.0);
+        TRAY_REQUEST => {
+            if let Some(request) = TrayRequest::from_code(wparam.0) {
+                app_request(hwnd, request);
+            }
             LRESULT(0)
         }
         PAID_STOP_FAILED => {
-            set_view(Some(
-                "error:API 키 사용을 중지하지 못했습니다. 설정에서 다시 확인하세요.".into(),
-            ));
-            redraw_now(hwnd);
+            report_failure(
+                hwnd,
+                "API 키 사용을 중지하지 못했습니다. 설정에서 다시 확인하세요.",
+            );
             LRESULT(0)
         }
-        SETTINGS_FAILED => {
-            settings_failed(hwnd);
+        APP_FAILED => {
+            app_failed(hwnd);
             LRESULT(0)
         }
         STATE_CHANGED => {
-            sync_login_animation(hwnd, IsWindowVisible(hwnd).as_bool());
             resize_flyout(hwnd);
             flush_notices(hwnd);
             redraw_now(hwnd);
             LRESULT(0)
         }
         WM_SHOWWINDOW => {
-            sync_login_animation(hwnd, wparam.0 != 0);
             if let Some(worker) = WORKER.get() {
                 worker.visible(wparam.0 != 0);
+                worker.set_conversation_visible(
+                    wparam.0 != 0 && INPUT.with(|i| i.borrow().conversations_open),
+                );
             }
             #[cfg(all(debug_assertions, feature = "testkit"))]
             test_shell(hwnd, "visibility", None);
             if wparam.0 == 0 {
-                invalidate_login_press();
-                codex_login_flow()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .cancel(false);
                 // Release the view guard before set_view takes it again.
                 let takeover_open = view_state()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_deref()
                     .is_some_and(|s| s.starts_with("takeover-"));
+                let anchor = PAINTED.with(|frame| {
+                    frame
+                        .borrow()
+                        .as_ref()
+                        .and_then(|f| visible_anchor(&f.scene))
+                });
                 if takeover_open {
-                    set_view(None);
+                    windows_takeover::invalidate();
                 }
+                set_view(None);
                 disconnect_accessibility();
                 session().lock().unwrap_or_else(|e| e.into_inner()).hide();
                 INPUT.with(|i| {
                     let mut i = i.borrow_mut();
-                    i.focus = None;
-                    i.focus_visible = false;
+                    if i.conversations_open {
+                        i.conversations_open = false;
+                        i.focus = i.account_focus.take();
+                        VIEWPORT.with(|v| v.borrow_mut().offset = i.account_offset);
+                    } else if anchor.is_some() {
+                        i.saved_anchor = anchor;
+                    }
+                    i.focus = match i.focus.take() {
+                        hit @ Some(HitTarget::Pause(_) | HitTarget::Resume(_)) => hit,
+                        Some(HitTarget::Row(id)) | Some(HitTarget::Inline { id, .. }) => {
+                            Some(HitTarget::Row(id))
+                        }
+                        Some(HitTarget::Menu { id: Some(id), .. }) => Some(HitTarget::Row(id)),
+                        _ => None,
+                    };
+                    i.focus_visible = i.focus.is_some();
                     i.hover = None;
                     i.pointer_mode = false;
                     i.pressed = None;
@@ -5431,7 +4209,6 @@ unsafe extern "system" fn window_proc(
                     i.popup_offset = 0.;
                     i.reveal_disclosure = None;
                 });
-                VIEWPORT.with(|v| v.borrow_mut().offset = 0.);
                 RENDER_TARGET.with(|slot| *slot.borrow_mut() = None);
                 VISIBLE_RENDERER.with(|slot| *slot.borrow_mut() = None);
                 PAINTED.with(|slot| *slot.borrow_mut() = None);
@@ -5462,7 +4239,7 @@ unsafe extern "system" fn window_proc(
             );
             LRESULT(0)
         }
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
             refresh_theme(hwnd, false);
             flush_notices(hwnd);
             redraw_now(hwnd);
@@ -5507,34 +4284,12 @@ unsafe extern "system" fn window_proc(
                 }
                 return LRESULT(0);
             }
-            if wparam.0 == LOGIN_ANIMATION_TIMER {
-                let visible = IsWindowVisible(hwnd).as_bool();
-                sync_login_animation(hwnd, visible);
-                if LOGIN_ANIMATION_ACTIVE.with(|active| active.get()) {
-                    redraw_now(hwnd);
-                }
-                return LRESULT(0);
-            }
             if wparam.0 == 4 {
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 4);
                 redraw_now(hwnd);
             }
             if wparam.0 == 3 && IsWindowVisible(hwnd).as_bool() {
                 // Refresh countdowns/error expiry and delayed tooltips without I/O.
-                if view_state()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_deref()
-                    == Some("codex-login")
-                {
-                    let phase = codex_login_flow()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .phase;
-                    if login_timer_invalidates_model(phase) {
-                        invalidate_model();
-                    }
-                }
                 redraw_now(hwnd);
             }
             if wparam.0 == 1 {
@@ -5557,22 +4312,14 @@ unsafe extern "system" fn window_proc(
         // The programmatic exit: `install-with-rollback` `Close-Tray` posts a
         // bare WM_CLOSE, and so does a confirmed quit. Never change it to hide.
         WM_CLOSE => {
-            invalidate_login_press();
-            request_login_cleanup();
+            disconnect_accessibility();
             if let Some(worker) = WORKER.get() {
-                worker.quiesce();
+                worker.close();
             }
-            advance_tray_close(hwnd);
-            LRESULT(0)
-        }
-        LOGIN_CLOSE_DRAIN => {
-            advance_tray_close(hwnd);
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
-            reset_automation::close();
-            let _ = dashboard_window::close_now_on_ui_thread();
-            sync_login_animation(hwnd, false);
             if let Some(worker) = WORKER.get() {
                 worker.close();
             }
@@ -5619,6 +4366,7 @@ pub fn run(
     SUPERVISE_ENABLED.store(supervise, Ordering::Relaxed);
     STARTED.get_or_init(Instant::now);
     DARK.store(false, Ordering::Release);
+    TASKBAR_DARK.store(crate::theme::taskbar_dark(), Ordering::Release);
     if let Some(fixture) = fixture {
         let json = std::fs::read_to_string(fixture)?;
         let state: qb_tray::State = serde_json::from_str(&json)?;
@@ -5667,6 +4415,12 @@ pub fn run(
             Some(instance),
             None::<*const c_void>,
         )?;
+        // The app window of the same home finds this tray by its mark.
+        if !FIXTURE_MODE.load(Ordering::Relaxed)
+            && let Ok(home) = qb_core::home()
+        {
+            let _ = link::mark(hwnd, &home);
+        }
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -5680,7 +4434,7 @@ pub fn run(
             .unwrap_or_else(|e| e.into_inner())
             .presentation();
         let size = icon_size(hwnd);
-        let dark = DARK.load(Ordering::Acquire);
+        let dark = TASKBAR_DARK.load(Ordering::Acquire);
         let generated = NotifyIcon::new(size, dark, presentation.badge)?;
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -5731,13 +4485,10 @@ pub fn run(
             refresh_theme(hwnd, true);
             position_flyout(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetForegroundWindow(hwnd);
+            focus_flyout(hwnd);
         }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            if reset_automation::preprocess(&message) {
-                continue;
-            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -5765,25 +4516,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_page_requests_never_replace_a_sign_in_or_confirmation() {
-        for view in [
-            "add-menu",
-            "takeover-providers",
-            "settings",
-            "menu:a:0",
-            "error:x",
+    fn flyout_close_hides_on_user_gestures_and_exits_on_a_bare_close() {
+        for (message, wparam, expected) in [
+            (0x0112, 0xF060, FlyoutClose::Hide),
+            (0x0112, 0xF063, FlyoutClose::Hide),
+            (0x0104, 0x73, FlyoutClose::Hide),
+            (0x0104, 0x79, FlyoutClose::NotClose),
+            (0x0112, 0xF020, FlyoutClose::NotClose),
+            (0x0010, 0, FlyoutClose::Exit),
         ] {
-            assert!(replaceable_view(view), "{view}");
+            assert_eq!(flyout_close(message, wparam), expected);
         }
-        for view in [
-            "codex-login",
-            "login:claude",
-            "confirm-credits:a",
-            "confirm-delete:a",
-            "reset-credits:a",
-        ] {
-            assert!(!replaceable_view(view), "{view}");
-        }
+    }
+
+    #[test]
+    fn visible_anchor_tracks_account_id_and_relative_height() {
+        let accounts: Vec<_> = (0..12)
+            .map(|n| {
+                serde_json::json!({
+                    "id": format!("account-{n}"), "provider": "codex", "user_state": "active",
+                    "health": {"kind": "ready"}
+                })
+            })
+            .collect();
+        let view = v2::project(
+            &serde_json::json!({"accounts": accounts}).to_string(),
+            SystemTime::now(),
+        )
+        .unwrap();
+        let scene = geometry::Scene::build(
+            &view,
+            geometry::Presentation {
+                offset: 160.,
+                ..Default::default()
+            },
+            300.,
+        );
+        let (id, top) = visible_anchor(&scene).expect("a visible account");
+        let row = scene.row(&id).unwrap();
+        assert!(row.rect.bottom > scene.list.top && row.rect.top < scene.list.bottom);
+        assert!((top - (row.rect.top - scene.list.top)).abs() < 0.01);
+        assert!(
+            scene
+                .targets
+                .iter()
+                .any(|hit| hit.enabled && hit.target == HitTarget::Dashboard)
+        );
     }
 
     #[test]
@@ -5801,8 +4579,6 @@ mod tests {
             owner: 3,
             revision: 4,
             epoch: 6,
-            login_generation: 8,
-            pending_cancel: None,
             pixels: (360, 600),
             dpi: 96,
             offset: 0.,
@@ -5821,16 +4597,6 @@ mod tests {
             ("owner", |f| f.owner += 1),
             ("revision", |f| f.revision += 1),
             ("state", |f| f.state = Some("menu:focus-account:0".into())),
-            ("login generation", |f| f.login_generation += 1),
-            ("rendered Pending authority", |f| {
-                f.pending_cancel = Some(PendingCancel {
-                    generation: 41,
-                    id: "synthetic-session".into(),
-                    method: LoginMethod::Device,
-                    origin: None,
-                    deadline: std::time::Duration::from_secs(1000),
-                })
-            }),
             ("pixels", |f| f.pixels.0 += 1),
             ("dpi", |f| f.dpi = 144),
             ("scroll", |f| f.offset = 1.),
@@ -5867,327 +4633,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_cancel_host_rechecks_owner_view_identity_and_physical_geometry() {
-        let mut flow = CodexLoginFlow::default();
-        flow.generation = 41;
-        flow.phase = LoginPhase::Pending;
-        flow.visible = true;
-        flow.leased = true;
-        flow.id = Some("synthetic-session".into());
-        flow.method = Some(LoginMethod::Device);
-        flow.origin = Some("synthetic-origin".into());
-        flow.deadline = Some(std::time::Duration::from_secs(1000));
-
-        let view = v2::project(r#"{"accounts":[]}"#, SystemTime::now()).unwrap();
-        let scene = geometry::Scene::build(
-            &view,
-            geometry::Presentation {
-                overlay: Overlay::CodexLogin(flow.card(std::time::Duration::ZERO)),
-                ..Default::default()
-            },
-            900.,
-        );
-        let actions: Vec<_> = scene
-            .targets
-            .iter()
-            .filter(|h| !matches!(h.target, HitTarget::Blocked | HitTarget::DismissOverlay))
-            .map(|h| h.target.clone())
-            .collect();
-        let frame = PaintedFrame {
-            #[cfg(all(debug_assertions, feature = "testkit"))]
-            tooltip_rect: None,
-            view,
-            scene,
-            state: Some("codex-login".into()),
-            owner: 11,
-            revision: 4,
-            epoch: 6,
-            login_generation: 7,
-            pending_cancel: flow.pending_cancel(std::time::Duration::ZERO),
-            pixels: (360, 600),
-            dpi: 96,
-            offset: 0.,
-            elements: actions
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (i as i32 + 1, t.clone()))
-                .collect(),
-            actions,
-        };
-        let target = HitTarget::CodexLogin(LoginAction::Cancel);
-        let index = frame.actions.iter().position(|t| *t == target).unwrap();
-        let hit = frame
-            .scene
-            .targets
-            .iter()
-            .find(|h| h.target == target)
-            .unwrap();
-        let origin = POINT { x: 10, y: 20 };
-        let context = accessibility::PendingCancelContext {
-            flow: flow.pending_cancel(std::time::Duration::ZERO).unwrap(),
-            owner: frame.owner,
-            view: "codex-login".into(),
-            pixels: frame.pixels,
-            dpi: frame.dpi,
-            offset: frame.offset,
-            root_bounds: physical(frame.scene.rect, origin, 1.),
-            element: accessibility::Element {
-                id: frame.elements[index].0,
-                parent: None,
-                name: element_name(&frame, &target),
-                kind: accessibility::Kind::Button,
-                bounds: physical(hit.rect, origin, 1.),
-                enabled: true,
-                action: Some(index),
-                focusable: true,
-                focused: false,
-                value: None,
-                selected: None,
-                expanded: None,
-            },
-            expires_at: Instant::now() + std::time::Duration::from_secs(1000),
-        };
-        let mut starting_frame = frame.clone();
-        starting_frame.pending_cancel = None;
-        assert!(flow.pending_cancel(std::time::Duration::ZERO).is_some());
-        assert!(
-            pending_cancel_context(
-                &starting_frame,
-                origin,
-                std::slice::from_ref(&context.element)
-            )
-            .is_none()
-        );
-        let matches = |f: &PaintedFrame| {
-            pending_cancel_host_matches(
-                &context,
-                f,
-                (context.owner, Some("codex-login")),
-                context.pixels,
-                context.dpi,
-                origin,
-                context.offset,
-            )
-        };
-        assert!(matches(&frame));
-        let mut countdown = frame.clone();
-        countdown.revision += 1;
-        countdown.epoch += 1;
-        assert!(
-            matches(&countdown),
-            "presentation changes do not replace Cancel authority"
-        );
-        type Change = (&'static str, fn(&mut PaintedFrame));
-        let changes: &[Change] = &[
-            ("owner", |f| f.owner += 1),
-            ("view", |f| f.state = None),
-            ("Starting frame", |f| f.pending_cancel = None),
-            ("rendered flow generation", |f| {
-                f.pending_cancel.as_mut().unwrap().generation += 1
-            }),
-            ("pixels", |f| f.pixels.0 += 1),
-            ("dpi", |f| f.dpi = 144),
-            ("scroll", |f| f.offset += 1.),
-            ("root geometry", |f| f.scene.rect.left += 1.),
-            ("Cancel identity", |f| {
-                let (_, t) = f
-                    .elements
-                    .iter_mut()
-                    .find(|(_, t)| *t == HitTarget::CodexLogin(LoginAction::Cancel))
-                    .unwrap();
-                *t = HitTarget::LoginCancel;
-            }),
-            ("Cancel action map", |f| {
-                let t = f
-                    .actions
-                    .iter_mut()
-                    .find(|t| **t == HitTarget::CodexLogin(LoginAction::Cancel))
-                    .unwrap();
-                *t = HitTarget::LoginCancel;
-            }),
-            ("Cancel enabled", |f| {
-                f.scene
-                    .targets
-                    .iter_mut()
-                    .find(|h| h.target == HitTarget::CodexLogin(LoginAction::Cancel))
-                    .unwrap()
-                    .enabled = false
-            }),
-            ("Cancel geometry", |f| {
-                f.scene
-                    .targets
-                    .iter_mut()
-                    .find(|h| h.target == HitTarget::CodexLogin(LoginAction::Cancel))
-                    .unwrap()
-                    .rect
-                    .left += 1.
-            }),
-            ("Cancel name", |f| {
-                f.scene
-                    .dialog
-                    .as_mut()
-                    .unwrap()
-                    .buttons
-                    .iter_mut()
-                    .find(|b| b.target == HitTarget::CodexLogin(LoginAction::Cancel))
-                    .unwrap()
-                    .label
-                    .push('!')
-            }),
-        ];
-        for (name, change) in changes {
-            let mut changed = countdown.clone();
-            change(&mut changed);
-            assert!(!matches(&changed), "{name}");
-        }
-        assert!(!pending_cancel_host_matches(
-            &context,
-            &frame,
-            (12, Some("codex-login")),
-            context.pixels,
-            context.dpi,
-            origin,
-            0.
-        ));
-        assert!(!pending_cancel_host_matches(
-            &context,
-            &frame,
-            (11, None),
-            context.pixels,
-            context.dpi,
-            origin,
-            0.
-        ));
-        assert!(!pending_cancel_host_matches(
-            &context,
-            &frame,
-            (11, Some("codex-login")),
-            (361, 600),
-            context.dpi,
-            origin,
-            0.
-        ));
-        assert!(!pending_cancel_host_matches(
-            &context,
-            &frame,
-            (11, Some("codex-login")),
-            context.pixels,
-            144,
-            origin,
-            0.
-        ));
-        assert!(!pending_cancel_host_matches(
-            &context,
-            &frame,
-            (11, Some("codex-login")),
-            context.pixels,
-            context.dpi,
-            POINT { x: 11, y: 20 },
-            0.
-        ));
-    }
-
-    #[test]
-    fn chooser_timer_keeps_the_retained_action_frame_domain() {
-        let flow = CodexLoginFlow::default();
-        let before = flow.card(std::time::Duration::ZERO);
-        let after = flow.card(std::time::Duration::from_secs(1));
-        assert_eq!(before, after);
-        let view = v2::project(r#"{"accounts":[]}"#, SystemTime::now()).unwrap();
-        let scene = geometry::Scene::build(
-            &view,
-            geometry::Presentation {
-                overlay: Overlay::CodexLogin(before),
-                ..Default::default()
-            },
-            900.,
-        );
-        assert!(
-            scene
-                .targets
-                .iter()
-                .any(|h| h.enabled && h.target == HitTarget::CodexLogin(LoginAction::Device))
-        );
-        let actions: Vec<_> = scene.targets.iter().map(|h| h.target.clone()).collect();
-        let retained = PaintedFrame {
-            #[cfg(all(debug_assertions, feature = "testkit"))]
-            tooltip_rect: None,
-            view,
-            scene,
-            state: Some("codex-login".into()),
-            owner: 3,
-            revision: 4,
-            epoch: 6,
-            login_generation: flow.generation,
-            pending_cancel: None,
-            pixels: (360, 600),
-            dpi: 96,
-            offset: 0.,
-            elements: actions
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (i as i32 + 1, t.clone()))
-                .collect(),
-            actions,
-        };
-        let mut repaint = retained.clone();
-        repaint.scene = geometry::Scene::build(
-            &retained.view,
-            geometry::Presentation {
-                overlay: Overlay::CodexLogin(after),
-                ..Default::default()
-            },
-            900.,
-        );
-        repaint.epoch += 1;
-        // Counterexample: the former unconditional timer invalidation alone
-        // rejects reuse despite the unchanged chooser card and hit geometry.
-        repaint.revision += 1;
-        assert!(!same_action_frame(&retained, &repaint));
-        repaint.revision = retained.revision;
-        if login_timer_invalidates_model(flow.phase) {
-            repaint.revision += 1;
-        }
-        assert!(same_action_frame(&retained, &repaint));
-        // Genuine invalidation still rejects this retained domain.
-        repaint.revision += 1;
-        assert!(!same_action_frame(&retained, &repaint));
-    }
-
-    #[test]
-    fn login_timer_preserves_invalidation_for_every_other_phase() {
-        assert!(!login_timer_invalidates_model(LoginPhase::Chooser));
-        for phase in [
-            LoginPhase::Starting,
-            LoginPhase::Pending,
-            LoginPhase::Cancelling,
-            LoginPhase::Completed,
-            LoginPhase::Failed,
-            LoginPhase::Expired,
-            LoginPhase::Cancelled,
-            LoginPhase::Unknown,
-        ] {
-            assert!(login_timer_invalidates_model(phase));
-        }
-    }
-
-    #[test]
-    fn cancelled_login_generation_cannot_publish_a_late_completion() {
-        let generation = *LOGIN_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-        let mut view = view_ownership::ViewOwnership::default();
-        let owner = view.set(Some("login:codex".into()));
-        // The generation guard must reject even before cancellation changes the view owner.
-        assert!(!with_current_login(generation.wrapping_sub(1), || {
-            view.completion(owner, Some("error:late".into()));
-        }));
-        assert_eq!(view.as_deref(), Some("login:codex"));
-        assert!(with_current_login(generation, || {
-            view.completion(owner, Some("error:current".into()));
-        }));
-        assert_eq!(view.as_deref(), Some("error:current"));
-    }
-
-    #[test]
     fn render_target_size_is_the_current_client_rect() {
         for (width, height) in [(360, 192), (360, 412), (540, 700), (720, 552)] {
             let client = RECT {
@@ -6201,7 +4646,7 @@ mod tests {
         }
     }
     #[test]
-    fn state_adapter_uses_frozen_modal_and_login_variants() {
+    fn state_adapter_uses_frozen_modal_variants() {
         assert_eq!(
             overlay(Some("menu:codex-id:3:pending")),
             Overlay::RowMenu("codex-id".into())
@@ -6214,11 +4659,8 @@ mod tests {
             overlay(Some("confirm-delete:codex-id")),
             Overlay::DeleteConfirm("codex-id".into())
         );
-        assert_eq!(
-            overlay(Some("login:codex:expired")),
-            Overlay::Login("codex".into())
-        );
-        assert_eq!(overlay(Some("settings")), Overlay::Settings);
+        assert_eq!(overlay(Some(ADD_MENU)), Overlay::Add);
+        assert!(!Interaction::default().conversations_open);
     }
     #[test]
     fn native_accessibility_uses_physical_screen_bounds_and_stable_distinct_entities() {
@@ -6238,7 +4680,7 @@ mod tests {
         assert_eq!(stable_id("unrun-test:row:a".into()), row);
     }
     #[test]
-    fn full_scene_row_button_precedence_and_offline_settings_use_the_same_targets() {
+    fn full_scene_row_button_takes_precedence_over_its_row() {
         let view=v2::project(r#"{"version":"test","pools":{"codex":{"eligible":0}},"accounts":[{"id":"native-test","provider":"codex","user_state":"active","email":"sample@example.invalid","source":{"kind":"oauth"},"health":{"kind":"cooling","reason":"quota","scope":"account","until":"2099-01-01T00:00:00Z"},"quota_credit_releasable":true,"credits":{"has_credits":true,"balance":12}}]}"#,SystemTime::now()).unwrap();
         let scene = geometry::Scene::build(&view, geometry::Presentation::default(), 900.);
         let row = scene.row("native-test").unwrap();
@@ -6261,36 +4703,6 @@ mod tests {
             ),
             Some(&b.target)
         );
-        let offline = geometry::Scene::build(
-            &view,
-            geometry::Presentation {
-                core_ok: false,
-                overlay: Overlay::Settings,
-                ..Default::default()
-            },
-            900.,
-        );
-        assert!(offline.targets.iter().any(|h| matches!(
-            h.target,
-            HitTarget::Menu {
-                action: MenuAction::OpenSettings,
-                ..
-            }
-        ) && !h.enabled));
-        let config = offline
-            .targets
-            .iter()
-            .find(|h| {
-                matches!(
-                    h.target,
-                    HitTarget::Menu {
-                        action: MenuAction::OpenConfig,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        assert!(config.enabled);
     }
     #[test]
     fn only_the_requested_checkbox_label_becomes_pending() {
@@ -6313,7 +4725,7 @@ mod tests {
         let items = &scene.popup.unwrap().items;
         for (action, expected) in [
             (MenuAction::ToggleCredits, "변경 중…"),
-            (MenuAction::ToggleDrain, "새 대화 받지 않기"),
+            (MenuAction::ToggleDrain, "새 대화 받기"),
         ] {
             let item = items
                 .iter()
@@ -6357,7 +4769,7 @@ mod tests {
         let hint = tooltip_content(&view, &scene, x, y).unwrap();
         assert_eq!(
             hint.0,
-            "분산 기준 5개에 도달해 새 세션은 다른 계정을 우선합니다. 제한이 아니며 세션은 계속 받습니다."
+            "동시에 맡길 대화 수 5개에 도달해 새 세션은 다른 계정을 우선합니다. 제한이 아니며 세션은 계속 받습니다."
         );
         assert_eq!(hint.1, line.rect);
         assert!(tooltip_content(&view, &scene, x, popup.clip.bottom + 1.).is_none());
@@ -6659,20 +5071,6 @@ mod tests {
         );
         assert_eq!(reveal_offset(&scene, rect), scene.offset);
     }
-    #[test]
-    fn login_animation_is_scoped_to_a_visible_login_panel() {
-        for state in [
-            None,
-            Some("list"),
-            Some("settings"),
-            Some("login:codex"),
-            Some("login:claude:failed"),
-        ] {
-            assert!(!login_animation_needed(false, state));
-        }
-        assert!(login_animation_needed(true, Some("login:codex")));
-        assert!(!login_animation_needed(true, Some("list")));
-    }
 }
 
 #[test]
@@ -6693,32 +5091,6 @@ fn r26_reset_credit_modal_always_defaults_to_cancel() {
         );
         assert_eq!(modal_default_focus(&scene), Some(HitTarget::CancelDialog));
     }
-}
-
-#[test]
-fn r261_codex_chooser_and_prompt_default_to_cancel_and_escape_is_a_dismissal() {
-    let view = v2::project("{\"accounts\":[]}", SystemTime::UNIX_EPOCH).unwrap();
-    let mut flow = CodexLoginFlow::default();
-    flow.chooser(Some("synthetic-account".into()));
-    let scene = geometry::Scene::build(
-        &view,
-        geometry::Presentation {
-            overlay: Overlay::CodexLogin(flow.card(elapsed())),
-            ..Default::default()
-        },
-        480.,
-    );
-    assert_eq!(
-        modal_default_focus(&scene),
-        Some(HitTarget::CodexLogin(LoginAction::Cancel))
-    );
-    // Escape routes modal overlays through dismiss_overlay; hide independently calls cancel(false).
-    assert!(!matches!(
-        Overlay::CodexLogin(flow.card(elapsed())),
-        Overlay::None | Overlay::Login(_)
-    ));
-    flow.cancel(false);
-    assert!(flow.prompt.is_none() && flow.deadline.is_none());
 }
 
 #[test]

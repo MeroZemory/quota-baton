@@ -7,7 +7,7 @@ Start with [제품 의도와 설계 기준](product-intent.md) for the user outc
 | [decisions.md](decisions.md) | Records each decision and who made it | Before you change scope or direction |
 | [architecture.md](architecture.md) | Explains how the system is built and why, including the verification plan and the milestones | When you first start on the project |
 | [contract.md](contract.md) | Normative externally observable behaviour: routes, headers, body invariance, state machine, error mapping, selection, and file formats | Before implementing or testing any behaviour |
-| [user-guide.md](user-guide.md) | Korean user guide: install, tray, dashboard, accounts, cutover with `wire`, troubleshooting. Non-normative. | Before using quota-baton day to day or running the cutover |
+| [user-guide.md](user-guide.md) | Korean user guide: install, tray, app window, accounts, cutover with `wire`, troubleshooting. Non-normative. | Before using quota-baton day to day or running the cutover |
 | [account-routing-design.md](account-routing-design.md) | D20 routing controls and [D37 planned Auto preference](account-routing-design.md#auto). The current contract C7 and C12 retain observation-only forecasting. | When evaluating cache preservation, reset waits or new-session placement changes |
 | [routing-recorder.md](routing-recorder.md) | Optional default-off metadata capture, its bounds and incomplete replay coverage. Non-normative operator notes. | Before enabling capture or interpreting an export |
 | [forecast-log.md](forecast-log.md) | Optional live forecast inputs, pending observations, storage bounds and collection health. Non-normative operator notes. | Before collecting or exporting the seven-day N7 log |

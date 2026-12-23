@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "quota-baton",
+  "identifier": "io.github.quota-baton",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": { "capabilities": [], "freezePrototype": true }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

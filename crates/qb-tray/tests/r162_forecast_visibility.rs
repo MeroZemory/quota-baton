@@ -13,10 +13,9 @@ use chrono::{DateTime, Duration, FixedOffset, Local, Utc};
 use qb_core::usage_forecast::{AccountUsageForecast, ForecastOutcome};
 use qb_tray::{
     Rect, client, dashboard_model as model,
-    geometry::{self, Draw, Face, TextAlign},
     i18n::{self, UiLanguage},
     snapshot_render::{self, Options, View},
-    state::{DashboardState, Tab},
+    state::DashboardState,
     v2, v2_geometry as flyout, v2_render, v2_text,
 };
 use serde_json::{Value, json};
@@ -351,17 +350,6 @@ fn contains(outer: Rect, inner: Rect) -> bool {
         && inner.bottom <= outer.bottom + EPS
 }
 
-fn same_rect(a: Rect, b: Rect) -> bool {
-    [
-        a.left - b.left,
-        a.top - b.top,
-        a.right - b.right,
-        a.bottom - b.bottom,
-    ]
-    .iter()
-    .all(|n| n.abs() <= EPS)
-}
-
 fn bounds(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F {
         left: r.left,
@@ -417,168 +405,6 @@ fn measured_fits(engine: &v2_text::Text, text: &str, rect: Rect, style: v2_text:
     format!("{text:?}: {metrics:?}, rect={rect:?}\n")
 }
 
-fn text_style(m: &geometry::Measure) -> v2_text::Style {
-    v2_text::Style {
-        face: match m.face {
-            Face::Text => v2_text::Face::Text,
-            Face::Mono => v2_text::Face::Mono,
-            Face::Icon => v2_text::Face::Icon,
-        },
-        size: m.size,
-        line_height: m.line_height,
-        weight: if m.bold {
-            DWRITE_FONT_WEIGHT_SEMI_BOLD
-        } else {
-            DWRITE_FONT_WEIGHT_NORMAL
-        },
-        align: match m.align {
-            TextAlign::Leading => v2_text::Align::Leading,
-            TextAlign::Center => v2_text::Align::Center,
-        },
-        wrap: v2_text::Wrap::KeepAll,
-    }
-}
-
-fn audit_dashboard(data: &model::DashboardSnapshot, options: &Options) -> String {
-    let audit = snapshot_render::measure_dashboard(data, options).unwrap();
-    let mut scene = audit.scene;
-    if options.view == View::Usage {
-        // Provider charts precede the account grid. Audit the account summary
-        // after a real production scroll rather than requiring offscreen ink.
-        let max_offset = scene
-            .content
-            .iter()
-            .find(|r| r.region == qb_tray::state::ScrollRegion::Usage)
-            .unwrap()
-            .max_offset;
-        let mut state = DashboardState::default();
-        state.tab = Tab::Usage;
-        state.usage_offset = max_offset;
-        let start = options
-            .now
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_local_timezone(*options.now.offset())
-            .single()
-            .unwrap();
-        let clock = model::Clock {
-            now: options.now,
-            day_start: start.to_utc(),
-            day_end: (start + Duration::days(1)).to_utc(),
-        };
-        let view = model::project(data, &mut state, &clock);
-        scene = qb_tray::render::Renderer::new(options.dark)
-            .unwrap()
-            .scene(&view, &state, options.size.map(|n| n as f32))
-            .unwrap();
-    }
-    let scene = &scene;
-    let engine = v2_text::Text::new().unwrap();
-    let expected = &row(&data.accounts, "visible").forecast_lines[0];
-    let account_nodes: Vec<_> = scene
-        .accessibility
-        .iter()
-        .filter(|n| n.key == "chart:visible:forecast:0" || n.key.ends_with(":forecast:visible:0"))
-        .collect();
-    assert_eq!(
-        account_nodes.len(),
-        1,
-        "missing/duplicated painted account forecast {:?}/{:?}: keys={:?}; sessions={:?}",
-        options.view,
-        options.size,
-        scene
-            .accessibility
-            .iter()
-            .map(|n| &n.key)
-            .collect::<Vec<_>>(),
-        data.sessions
-    );
-    assert_eq!(account_nodes[0].name, *expected);
-    let provider_nodes: Vec<_> = scene
-        .accessibility
-        .iter()
-        .filter(|n| n.key.starts_with("provider:") && n.key.ends_with(":forecast"))
-        .collect();
-    assert_eq!(provider_nodes.len(), data.accounts.summaries.len());
-    for summary in &data.accounts.summaries {
-        let nodes: Vec<_> = provider_nodes
-            .iter()
-            .filter(|n| n.key == format!("provider:{}:forecast", summary.provider))
-            .collect();
-        assert_eq!(nodes.len(), 1, "one real provider summary node");
-        assert_eq!(nodes[0].name, summary.forecast_line);
-    }
-    let mut evidence = String::new();
-    for node in account_nodes.into_iter().chain(provider_nodes) {
-        let mut clips = vec![scene.rect];
-        let mut matches = 0;
-        for draw in &scene.draw {
-            match draw {
-                Draw::Clip(r) => {
-                    let prior = *clips.last().unwrap();
-                    clips.push(Rect {
-                        left: prior.left.max(r.left),
-                        top: prior.top.max(r.top),
-                        right: prior.right.min(r.right),
-                        bottom: prior.bottom.min(r.bottom),
-                    });
-                }
-                Draw::Unclip => {
-                    assert!(clips.len() > 1);
-                    clips.pop();
-                }
-                Draw::Text { rect, measure, .. }
-                    if measure.text == node.name && same_rect(*rect, node.rect) =>
-                {
-                    matches += 1;
-                    assert!(
-                        measure.wrap,
-                        "forecast must use production paragraph layout"
-                    );
-                    assert!(
-                        contains(*clips.last().unwrap(), *rect),
-                        "forecast escapes actual client/scroll clip: {} {:?}",
-                        node.key,
-                        rect
-                    );
-                    evidence.push_str(&measured_fits(
-                        &engine,
-                        &measure.text,
-                        *rect,
-                        text_style(measure),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(
-            matches,
-            1,
-            "semantic summary has no unique actual Draw::Text: {} {:?}; content={:?}; texts={:?}",
-            node.key,
-            node.rect,
-            scene.content,
-            scene
-                .draw
-                .iter()
-                .filter_map(|d| match d {
-                    Draw::Text { rect, measure, .. } if measure.text == node.name => Some(rect),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        );
-    }
-    assert!(
-        scene
-            .tooltips
-            .iter()
-            .any(|t| t.text == row(&data.accounts, "visible").forecast_tooltip),
-        "paint lost detailed tooltip"
-    );
-    evidence
-}
-
 fn flyout_style(bold: bool) -> v2_text::Style {
     v2_text::Style {
         face: v2_text::Face::Text,
@@ -616,11 +442,11 @@ fn audit_flyout(view: &v2::View, height: u32) -> String {
     let mut evidence = measured_fits(&engine, text, rect, flyout_style(r.forecast_warning));
     assert_eq!(scene.header.forecasts.len(), view.summaries.len());
     for (summary, rect) in view.summaries.iter().zip(&scene.header.forecasts) {
-        assert!(p.subtitle_lines.contains_key(&summary.forecast_line));
+        assert!(p.subtitle_lines.contains_key(&summary.flyout_forecast));
         assert!(contains(scene.header.rect, *rect));
         evidence.push_str(&measured_fits(
             &engine,
-            &summary.forecast_line,
+            &summary.flyout_forecast,
             *rect,
             flyout_style(false),
         ));
@@ -632,14 +458,14 @@ fn output() -> PathBuf {
     let root = std::env::var_os("R162_RENDER_OUTPUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.sandbox/r162/visibility")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.work/r162/visibility")
         });
     std::fs::create_dir_all(&root).unwrap();
     root
 }
 
 #[tokio::test]
-async fn r162_ko_en_overview_usage_flyout_summaries_fit_actual_directwrite_at_both_sizes() {
+async fn r162_ko_en_flyout_summaries_fit_actual_directwrite_at_both_sizes() {
     let out = output();
     for case in VISIBLE_CASES {
         let snapshot = poll(&state(vec![account("visible", "codex", case)])).await;
@@ -656,7 +482,8 @@ async fn r162_ko_en_overview_usage_flyout_summaries_fit_actual_directwrite_at_bo
                 .unwrap();
                 for size in [[1024, 640], [1320, 900]] {
                     for dark in [false, true] {
-                        for view in [View::Overview, View::Usage, View::Flyout] {
+                        {
+                            let view = View::Accounts;
                             let options = Options {
                                 view,
                                 size,
@@ -675,11 +502,7 @@ async fn r162_ko_en_overview_usage_flyout_summaries_fit_actual_directwrite_at_bo
                             snapshot_render::save(&data, &options, &png).unwrap();
                             let bytes = std::fs::read(png).unwrap();
                             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-                            let metrics = if view == View::Flyout {
-                                audit_flyout(&data.accounts, size[1])
-                            } else {
-                                audit_dashboard(&data, &options)
-                            };
+                            let metrics = audit_flyout(&data.accounts, size[1]);
                             std::fs::write(out.join(format!("{stem}.txt")), metrics).unwrap();
                         }
                     }
@@ -754,23 +577,16 @@ async fn r162_provider_lines_keep_usable_next_recovery_and_actual_credit_evidenc
                     day_start: midnight,
                     day_end: midnight + Duration::days(1),
                 };
-                for tab in [Tab::Overview, Tab::Usage] {
-                    let mut state = DashboardState::default();
-                    state.tab = tab;
-                    let view = model::project(&data, &mut state, &clock);
-                    for account in data.accounts.sections.iter().flat_map(|s| &s.rows) {
-                        let group = view.groups.iter().find(|g| g.id == account.raw.id).unwrap();
-                        let tile = view.usage.iter().find(|t| t.id == account.raw.id).unwrap();
-                        assert_eq!(
-                            group.forecast_lines, account.forecast_lines,
-                            "{name}/{tab:?}"
-                        );
-                        assert_eq!(tile.forecast_lines, account.forecast_lines);
-                        assert_eq!(group.forecast_tooltip, account.forecast_tooltip);
-                        assert_eq!(tile.forecast_tooltip, account.forecast_tooltip);
-                        assert_eq!(group.forecast_warning, account.forecast_warning);
-                        assert_eq!(tile.forecast_warning, account.forecast_warning);
-                    }
+                let view = model::project(&data, &mut DashboardState::default(), &clock);
+                for account in data.accounts.sections.iter().flat_map(|s| &s.rows) {
+                    let group = view.groups.iter().find(|g| g.id == account.raw.id).unwrap();
+                    let tile = view.usage.iter().find(|t| t.id == account.raw.id).unwrap();
+                    assert_eq!(group.forecast_lines, account.forecast_lines, "{name}");
+                    assert_eq!(tile.forecast_lines, account.forecast_lines);
+                    assert_eq!(group.forecast_tooltip, account.forecast_tooltip);
+                    assert_eq!(tile.forecast_tooltip, account.forecast_tooltip);
+                    assert_eq!(group.forecast_warning, account.forecast_warning);
+                    assert_eq!(tile.forecast_warning, account.forecast_warning);
                 }
             }
         });

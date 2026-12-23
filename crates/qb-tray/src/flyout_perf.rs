@@ -38,8 +38,10 @@ pub fn init() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("perf log parent required"))?
         .canonicalize()?;
     anyhow::ensure!(
-        parent.components().any(|c| c.as_os_str() == ".sandbox"),
-        "perf log must be in .sandbox"
+        parent
+            .components()
+            .any(|c| c.as_os_str() == ".work" || c.as_os_str() == ".sandbox"),
+        "perf log must be in .work or .sandbox"
     );
     let path = parent.join(
         path.file_name()

@@ -9,12 +9,12 @@
 
 Install on [Windows](docs/user-guide.en.md#quick-start-windows) or [Linux](docs/linux.md#install)
 
-Double-click the Windows tray icon for **Overview**. Here, `dana` hits its five-hour limit and `test-harness` continues on `team`.
+Double-click the Windows tray icon to open the app window. **Conversations** shows which account handles each one. Here, `dana` has hit its five-hour limit and `test-harness` continues on `team`.
 
 <a href="docs/assets/ui-overview-light.png?raw=1">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-overview-dark.png">
-    <img src="docs/assets/ui-overview-light.png" alt="Overview groups Claude Code and Codex sessions by account. The Recent panel shows the limit and the switch to team.">
+    <img src="docs/assets/ui-overview-light.png" alt="The Conversations page groups Claude Code and Codex conversations by account. dana has reached its limit, and test-harness has moved to team.">
   </picture>
 </a>
 
@@ -27,12 +27,12 @@ Click the tray icon once to check remaining quota.
   </picture></a>
 </p>
 
-This **Usage** chart shows 19 hours of anonymized activity.
+**Usage** compares what is left with an even pace and shows what you used. This one shows a day of recorded use, with account names and dates changed. The other pictures use sample data.
 
 <a href="docs/assets/ui-usage-light.png?raw=1">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-usage-dark.png">
-    <img src="docs/assets/ui-usage-light.png" alt="Usage shows 19 hours of recorded quota under aliases with shifted timestamps. Account charts show forecasts to the right of Now.">
+    <img src="docs/assets/ui-usage-light.png" alt="The Usage page with recorded, anonymized activity: the weekly limits left for Claude and Codex, tokens used in each of the last 24 hours, and a chart for each account with forecasts to the right of Now.">
   </picture>
 </a>
 
@@ -58,7 +58,7 @@ This **Usage** chart shows 19 hours of anonymized activity.
     <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="docs/assets/ui-settings-narrow-dark.png">
     <source media="(max-width: 767px)" srcset="docs/assets/ui-settings-narrow-light.png">
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ui-settings-dark.png">
-    <img src="docs/assets/ui-settings-light.png" alt="Settings lists one setting per line with its current value: tray layout, language, reserves, conversation spreading, account sign-in, costs, reset credits and emergency stop.">
+    <img src="docs/assets/ui-settings-light.png" alt="The Settings page holds what applies to every account: placing new conversations, language, theme and tray layout, alerts, stopping paid keys and automatic reset credits, and files and version.">
   </picture>
 </a>
 
@@ -96,7 +96,7 @@ Verify the connection with me and tell me what you could confirm.
 
 **Verify the result**
 
-On Windows, check `quota-baton status` in a new terminal. If the approved account is missing, have the user sign in locally with `quota-baton accounts login codex` or `quota-baton accounts login claude`. Ask the user to send a short prompt through `codex-qb` or `claude-qb` and check **Overview** with **Group by account** selected.
+On Windows, check `quota-baton status` in a new terminal. If the approved account is missing, have the user sign in locally with `quota-baton accounts login codex` or `quota-baton accounts login claude`. Ask the user to send a short prompt through `codex-qb` or `claude-qb` and check **Conversations** in the app window with **Group by account** selected.
 
 On Linux, use the [service checks](docs/linux.md#install), let the user [sign in](docs/linux.md#log-in-without-a-server-browser) if needed and verify a request from the intended client.
 
@@ -104,4 +104,4 @@ Report whether the service is running and whether a request reached the intended
 
 </details>
 
-[Developer docs](docs/README.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+[Developer docs](docs/README.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) · [Third-party notices](THIRD-PARTY-NOTICES.md)

@@ -1,5 +1,5 @@
 //! Offline PNG adapter for the same view models and DirectWrite renderers as HWNDs.
-use crate::{dashboard_model as model, render, state, v2_geometry as flyout, v2_render};
+use crate::{dashboard_model as model, state, v2_geometry as flyout, v2_render};
 use chrono::{DateTime, FixedOffset};
 use std::{collections::BTreeSet, path::Path};
 use windows::{
@@ -27,20 +27,18 @@ use windows::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    Overview,
-    Usage,
-    Events,
+    Accounts,
     Flyout,
+    Chats,
     Menu,
 }
 impl std::str::FromStr for View {
     type Err = &'static str;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "overview" => Ok(Self::Overview),
-            "usage" => Ok(Self::Usage),
-            "events" => Ok(Self::Events),
+            "accounts" => Ok(Self::Accounts),
             "flyout" => Ok(Self::Flyout),
+            "chats" => Ok(Self::Chats),
             "menu" => Ok(Self::Menu),
             _ => Err("invalid snapshot view"),
         }
@@ -73,14 +71,9 @@ impl Drop for Apartment {
     }
 }
 
-fn dashboard_state(view: View) -> state::DashboardState {
+fn all_conversations() -> state::DashboardState {
     state::DashboardState {
         range: state::Range::All,
-        tab: match view {
-            View::Usage => state::Tab::Usage,
-            View::Events => state::Tab::Events,
-            _ => state::Tab::Overview,
-        },
         ..Default::default()
     }
 }
@@ -106,134 +99,6 @@ fn flyout_presentation(
         presentation.overlay = flyout::Overlay::RowMenu(row.raw.id.clone());
     }
     Ok(presentation)
-}
-
-/// A production scene plus unellipsized DirectWrite metrics for its single-line text.
-/// All coordinates and advances are logical DIPs, including at output scale 2.
-/// Wrapped paragraphs are deliberately excluded: their renderer token splitting
-/// is a separate contract. This helper does not alter the scene or paint path.
-#[derive(Debug)]
-pub struct MeasuredDashboard {
-    pub scene: crate::geometry::Scene,
-    pub text: Vec<MeasuredText>,
-}
-
-#[derive(Debug)]
-pub struct MeasuredText {
-    pub draw_index: usize,
-    pub rect: crate::Rect,
-    /// Intersection of the client rectangle and active production draw clips.
-    pub clip: crate::Rect,
-    pub natural_width: f32,
-    pub required_height: f32,
-    pub trimmed: bool,
-}
-
-/// Build through the same project -> Renderer::scene path used by `save`.
-/// Metrics use the production text engine/fonts/style, not character estimates
-/// or the already-trimmed displayed width. No file or live client is opened.
-pub fn measure_dashboard(
-    data: &model::DashboardSnapshot,
-    options: &Options,
-) -> anyhow::Result<MeasuredDashboard> {
-    use crate::{
-        geometry::{Draw, Face, TextAlign},
-        v2_text,
-    };
-    use windows::Win32::Graphics::{
-        Direct2D::Common::D2D_RECT_F,
-        DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD},
-    };
-    anyhow::ensure!(
-        matches!(options.view, View::Overview | View::Usage | View::Events),
-        "dashboard view required"
-    );
-    anyhow::ensure!([1, 2].contains(&options.scale), "scale must be 1 or 2");
-    anyhow::ensure!(
-        options.size.iter().all(|n| (240..=4096).contains(n)),
-        "snapshot dimensions must be between 240 and 4096"
-    );
-    let _apartment = Apartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
-    let mut state = dashboard_state(options.view);
-    let start = options
-        .now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight")
-        .and_local_timezone(*options.now.offset())
-        .single()
-        .expect("fixed offset");
-    let clock = model::Clock {
-        now: options.now,
-        day_start: start.to_utc(),
-        day_end: (start + chrono::Duration::days(1)).to_utc(),
-    };
-    let view = model::project(data, &mut state, &clock);
-    let renderer = render::Renderer::new(options.dark)?;
-    let scene = renderer.scene(&view, &state, options.size.map(|n| n as f32))?;
-    let text_engine = v2_text::Text::new()?;
-    let mut clips = vec![scene.rect];
-    let mut text = Vec::new();
-    for (draw_index, draw) in scene.draw.iter().enumerate() {
-        match draw {
-            Draw::Clip(r) => {
-                let prior = *clips.last().expect("client clip");
-                clips.push(crate::Rect {
-                    left: prior.left.max(r.left),
-                    top: prior.top.max(r.top),
-                    right: prior.right.min(r.right),
-                    bottom: prior.bottom.min(r.bottom),
-                });
-            }
-            Draw::Unclip => {
-                anyhow::ensure!(clips.len() > 1, "unbalanced scene clip");
-                clips.pop();
-            }
-            Draw::Text {
-                rect, measure: m, ..
-            } if !m.wrap => {
-                let metrics = text_engine.measure(
-                    &m.text,
-                    D2D_RECT_F {
-                        left: rect.left,
-                        top: rect.top,
-                        right: rect.right.max(rect.left + 1.),
-                        bottom: rect.bottom.max(rect.top),
-                    },
-                    v2_text::Style {
-                        face: match m.face {
-                            Face::Text => v2_text::Face::Text,
-                            Face::Mono => v2_text::Face::Mono,
-                            Face::Icon => v2_text::Face::Icon,
-                        },
-                        size: m.size,
-                        line_height: m.line_height,
-                        weight: if m.bold {
-                            DWRITE_FONT_WEIGHT_SEMI_BOLD
-                        } else {
-                            DWRITE_FONT_WEIGHT_NORMAL
-                        },
-                        align: match m.align {
-                            TextAlign::Leading => v2_text::Align::Leading,
-                            TextAlign::Center => v2_text::Align::Center,
-                        },
-                        wrap: v2_text::Wrap::SingleLine,
-                    },
-                )?;
-                text.push(MeasuredText {
-                    draw_index,
-                    rect: *rect,
-                    clip: *clips.last().expect("client clip"),
-                    natural_width: metrics.natural_width,
-                    required_height: metrics.required_height,
-                    trimmed: metrics.trimmed,
-                });
-            }
-            _ => {}
-        }
-    }
-    anyhow::ensure!(clips.len() == 1, "unbalanced scene clip");
-    Ok(MeasuredDashboard { scene, text })
 }
 
 pub fn save(data: &model::DashboardSnapshot, options: &Options, path: &Path) -> anyhow::Result<()> {
@@ -272,68 +137,59 @@ pub fn save(data: &model::DashboardSnapshot, options: &Options, path: &Path) -> 
             },
         )?;
         let dimensions = options.size.map(|n| n as f32);
-        match options.view {
-            View::Overview | View::Usage | View::Events => {
-                let mut state = dashboard_state(options.view);
-                let midnight = options
-                    .now
-                    .date_naive()
-                    .and_hms_opt(0, 0, 0)
-                    .expect("midnight");
-                let start = midnight
-                    .and_local_timezone(*options.now.offset())
-                    .single()
-                    .expect("fixed offset");
-                let clock = model::Clock {
-                    now: options.now,
-                    day_start: start.to_utc(),
-                    day_end: (start + chrono::Duration::days(1)).to_utc(),
-                };
-                let view = model::project(data, &mut state, &clock);
-                let renderer = render::Renderer::new(options.dark)?;
-                let scene = renderer.scene(&view, &state, dimensions)?;
-                renderer.paint(&target, &scene, &render::Interaction::default())?;
-            }
-            View::Flyout | View::Menu => {
-                anyhow::ensure!(dimensions[0] >= 360., "flyout width must be at least 360");
-                let mut presentation = flyout_presentation(data, options.view)?;
-                let renderer = v2_render::Renderer::new(options.dark)?;
-                renderer.measure(&data.accounts, &mut presentation)?;
-                let scene = flyout::Scene::build(&data.accounts, presentation, dimensions[1]);
-                target.BeginDraw();
-                let background = if options.dark { 0.07 } else { 0.96 };
-                target.Clear(Some(&D2D1_COLOR_F {
-                    r: background,
-                    g: background,
-                    b: background,
-                    a: 1.,
-                }));
-                target.EndDraw(None, None)?;
-                target.SetTransform(&windows_numerics::Matrix3x2::translation(
-                    (dimensions[0] - 360.) / 2.,
-                    0.,
-                ));
-                renderer.paint(
-                    &target,
-                    &data.accounts,
-                    &scene,
-                    &v2_render::RenderOptions {
-                        version: &data.accounts.raw.version,
-                        now: std::time::SystemTime::from(options.now.to_utc()),
-                        hover: None,
-                        pressed: None,
-                        focus: None,
-                        core_note: (!data.connection.core_ok)
-                            .then(|| crate::i18n::static_text("코어에 연결할 수 없습니다")),
-                        last_success: None,
-                        errors: &BTreeSet::new(),
-                        login: None,
-                        tooltip: None,
-                        draw_window_border: true,
-                    },
-                )?;
-            }
+        anyhow::ensure!(dimensions[0] >= 360., "flyout width must be at least 360");
+        let mut presentation = flyout_presentation(data, options.view)?;
+        let renderer = v2_render::Renderer::new(options.dark)?;
+        if options.view == View::Chats && !data.accounts.empty {
+            let start = options
+                .now
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight")
+                .and_local_timezone(*options.now.offset())
+                .single()
+                .expect("fixed offset");
+            let clock = model::Clock {
+                now: options.now,
+                day_start: start.to_utc(),
+                day_end: (start + chrono::Duration::days(1)).to_utc(),
+            };
+            let dashboard = model::project(data, &mut all_conversations(), &clock);
+            presentation.conversations = Some(crate::conversation::project(&dashboard).flyout());
         }
+        renderer.measure(&data.accounts, &mut presentation)?;
+        let scene = flyout::Scene::build(&data.accounts, presentation, dimensions[1]);
+        target.BeginDraw();
+        let background = if options.dark { 0.07 } else { 0.96 };
+        target.Clear(Some(&D2D1_COLOR_F {
+            r: background,
+            g: background,
+            b: background,
+            a: 1.,
+        }));
+        target.EndDraw(None, None)?;
+        target.SetTransform(&windows_numerics::Matrix3x2::translation(
+            (dimensions[0] - 360.) / 2.,
+            0.,
+        ));
+        renderer.paint(
+            &target,
+            &data.accounts,
+            &scene,
+            &v2_render::RenderOptions {
+                version: &data.accounts.raw.version,
+                now: std::time::SystemTime::from(options.now.to_utc()),
+                hover: None,
+                pressed: None,
+                focus: None,
+                core_note: (!data.connection.core_ok)
+                    .then(|| crate::i18n::static_text("코어에 연결할 수 없습니다")),
+                last_success: None,
+                errors: &BTreeSet::new(),
+                tooltip: None,
+                draw_window_border: true,
+            },
+        )?;
         let stream = wic.CreateStream()?;
         let wide: Vec<_> = path
             .as_os_str()
@@ -366,7 +222,7 @@ mod tests {
         assert_eq!(super::size("1280x800").unwrap(), [1280, 800]);
         assert!(super::size("1280x800x2").is_err());
         assert!(super::size("bad").is_err());
-        assert!("overview".parse::<super::View>().is_ok());
+        assert!("flyout".parse::<super::View>().is_ok());
         assert!("unknown".parse::<super::View>().is_err());
     }
     #[test]
@@ -388,7 +244,7 @@ mod tests {
             "last_used_at":at.to_utc()-chrono::Duration::hours(2),"active":false
         }]}))
         .unwrap();
-        let mut state = super::dashboard_state(super::View::Overview);
+        let mut state = super::all_conversations();
         let clock = crate::dashboard_model::Clock {
             now: at,
             day_start: at.to_utc() - chrono::Duration::hours(14),

@@ -28,7 +28,7 @@ fn exhausted_digest(state: &str) -> String {
         .collect()
 }
 
-/// 트레이를 다시 띄워도 남기는 '모두 한도 도달' 기억. 계정 ID 대신 요약값만 둔다.
+/// 계정과 한도 종류는 요약값으로만 저장한다.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExhaustedMemory {
     /// 공급자별 상태 요약값(한도로 쉬는 알림 대상 계정 목록과 모델 한도 여부).
@@ -37,6 +37,7 @@ pub struct ExhaustedMemory {
     pub resets: BTreeMap<String, i64>,
     /// 공급자별로 알릴 때의 풀 `eligible` 값. 이전 파일에는 없다.
     pub eligibles: BTreeMap<String, u64>,
+    pub accounts: BTreeMap<String, LimitPeriod>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +47,46 @@ struct ExhaustedState {
     /// 이 상태를 관측할 때 풀이 센 `eligible`. 같은 상태인지 판단에는 쓰지 않고,
     /// 코어 맥락이 없을 때 상태가 끝났는지 판단하는 기준으로만 쓴다. 모르면 None.
     eligible: Option<u64>,
+}
+
+pub(crate) const MAX_ACCOUNT_LIMITS: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitPeriod {
+    observed: i64,
+    reset: Option<i64>,
+}
+
+impl LimitPeriod {
+    fn same(self, other: Self) -> bool {
+        match (self.reset, other.reset) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= EXHAUSTED_RESET_TOLERANCE_SECS,
+            (Some(a), None) => other.observed < a,
+            _ => true,
+        }
+    }
+}
+
+/// Neither the next account nor the observation time identifies a new limit.
+#[derive(Clone, Debug)]
+struct AccountLimit {
+    key: String,
+    period: LimitPeriod,
+}
+
+fn account_digest(provider: &str, id: &str) -> String {
+    exhausted_digest(&format!("{provider}:{id}"))
+}
+
+fn limit_key(owner: &str, kind: Kind, window: &str, model_limited: bool) -> String {
+    let window = match window {
+        "primary" => "5h",
+        "secondary" => "7d",
+        other => other,
+    };
+    let scope = exhausted_digest(&format!("{kind:?}:{model_limited}:{window}"));
+    format!("{owner}{scope}")
 }
 
 impl ExhaustedState {
@@ -81,6 +122,7 @@ pub struct Notice {
     pub title: String,
     pub text: String,
     queued_at: Duration,
+    limit: Option<AccountLimit>,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +148,7 @@ pub struct Controller {
     exhausted_dispatching: Option<String>,
     // 마지막으로 저장에 성공했거나 복원한 기억. 지금 기억과 다르면 저장할 때가 된 것이다.
     exhausted_saved: ExhaustedMemory,
+    account_shown: BTreeMap<String, LimitPeriod>,
 }
 
 /// NUL-terminated shell text with no split UTF-16 surrogate pair.
@@ -136,6 +179,7 @@ impl Default for Controller {
             exhausted_queued: HashMap::new(),
             exhausted_dispatching: None,
             exhausted_saved: ExhaustedMemory::default(),
+            account_shown: BTreeMap::new(),
         }
     }
 }
@@ -221,6 +265,53 @@ impl Controller {
         self.presentation = presentation(Badge::Error, account_count);
     }
 
+    fn reconcile_limits(&mut self, snapshot: &TraySnapshot, wall: SystemTime) {
+        let now = chrono::DateTime::<chrono::Utc>::from(wall).timestamp();
+        self.account_shown
+            .retain(|_, period| period.reset.is_none_or(|r| r > now));
+        if self.account_shown.is_empty() {
+            return;
+        }
+        for a in &snapshot.accounts {
+            if matches!(a.user_state.as_str(), "paused" | "disabled") {
+                let owner = account_digest(&a.provider, &a.id);
+                self.account_shown.retain(|key, _| !key.starts_with(&owner));
+                continue;
+            }
+            // Losing the notice (including on core restart) is not recovery.
+            // Require newer positive evidence for this exact quota window.
+            if a.quota_notice.is_some() || a.health["kind"] != "ready" {
+                continue;
+            }
+            let owner = account_digest(&a.provider, &a.id);
+            for w in &a.windows {
+                if !w.used_pct.is_some_and(|pct| (0.0..99.0).contains(&pct)) {
+                    continue;
+                }
+                let Some(at) = w
+                    .observed_at
+                    .as_ref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                else {
+                    continue;
+                };
+                if at.timestamp() > now {
+                    continue;
+                }
+                for kind in [Kind::QuotaCredits, Kind::QuotaFailover] {
+                    let key = limit_key(&owner, kind, &w.name, w.name.starts_with("7d_"));
+                    if self
+                        .account_shown
+                        .get(&key)
+                        .is_some_and(|p| p.observed < at.timestamp())
+                    {
+                        self.account_shown.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn snapshot(
         &mut self,
         snapshot: &TraySnapshot,
@@ -252,6 +343,7 @@ impl Controller {
             self.unavailable(account_count);
             return;
         };
+        self.reconcile_limits(snapshot, wall);
         let mut found = Vec::new();
         let mut exhausted_providers = HashSet::new();
         let mut exhausted_contexts: HashMap<&str, Vec<&qb_tray::QuotaNotice>> = HashMap::new();
@@ -278,18 +370,13 @@ impl Controller {
                         i18n::text(title).into_owned(),
                         i18n::text(text).into_owned(),
                     );
+                    // 트레이 목록, 앱 창과 같은 이름이어야 어느 계정인지 찾아갈 수 있다.
                     let account_name = |id: &str| {
-                        snapshot
-                            .accounts
+                        view.sections
                             .iter()
-                            .find(|a| a.id == id)
-                            .and_then(|a| {
-                                a.label
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .or(a.email.as_deref())
-                            })
-                            .unwrap_or(id)
+                            .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
+                            .find(|row| row.raw.id == id)
+                            .map_or(id, |row| row.name.as_str())
                             .chars()
                             .filter(|ch| !ch.is_control())
                             .take(36)
@@ -549,7 +636,7 @@ impl Controller {
                     // 아직 보이지 않은 알림은 최신 내용으로만 바꾼다. 셸에 넘긴 알림은
                     // 다시 넣지 않는다. 셸이 거절하면 다음 읽기에서 다시 넣는다.
                     if queued {
-                        self.enqueue_message(signal, message, elapsed, false);
+                        self.enqueue_message(signal, message, elapsed, false, None);
                     }
                     self.exhausted_queued
                         .insert(provider.to_owned(), state.clone());
@@ -567,13 +654,57 @@ impl Controller {
                 };
                 // '알렸다'는 실제로 표시할 때(`dispatch`) 확정한다. 표시 전에 버려진
                 // 알림은 다음 읽기에서 다시 대기열에 들어간다.
-                if due && self.enqueue_message(signal, message, elapsed, false) {
+                if due && self.enqueue_message(signal, message, elapsed, false, None) {
                     self.exhausted_queued
                         .insert(provider.to_owned(), state.clone());
                 }
                 continue;
             }
-            self.enqueue_message(signal, message, elapsed, true);
+            if matches!(signal.kind, Kind::QuotaFailover | Kind::QuotaCredits)
+                && let Subject::Account { provider, id } = signal.subject
+                && let Some(q) = snapshot
+                    .accounts
+                    .iter()
+                    .find(|a| a.provider == provider && a.id == id)
+                    .and_then(|a| a.quota_notice.as_ref())
+            {
+                let key = limit_key(
+                    &account_digest(provider, id),
+                    signal.kind,
+                    q.window.as_deref().unwrap_or_default(),
+                    q.model_limited,
+                );
+                let period = LimitPeriod {
+                    observed: q.observed_at.timestamp(),
+                    reset: q.reset_at.map(|r| r.timestamp()),
+                };
+                if let Some(previous) = self.account_shown.get_mut(&key)
+                    && previous.same(period)
+                {
+                    // Learn an initially missing reset without moving a known one on every poll.
+                    previous.reset = previous.reset.or(period.reset);
+                    self.pending
+                        .retain(|n| n.target != target(signal) || n.kind != signal.kind);
+                    continue;
+                }
+                if self
+                    .active
+                    .as_ref()
+                    .and_then(|n| n.limit.as_ref())
+                    .is_some_and(|l| l.key == key && l.period.same(period))
+                {
+                    continue;
+                }
+                self.enqueue_message(
+                    signal,
+                    message,
+                    elapsed,
+                    false,
+                    Some(AccountLimit { key, period }),
+                );
+                continue;
+            }
+            self.enqueue_message(signal, message, elapsed, true, None);
         }
     }
 
@@ -599,10 +730,10 @@ impl Controller {
             i18n::text(title).into_owned(),
             i18n::text(text).into_owned(),
         );
-        self.enqueue_message(signal, (title, text), elapsed, true);
+        self.enqueue_message(signal, (title, text), elapsed, true, None);
     }
 
-    /// 트레이를 다시 띄워도 같은 '모두 한도 도달'을 또 알리지 않도록 이전 기억을 넣는다.
+    /// 트레이를 다시 띄워도 같은 한도 도달을 또 알리지 않도록 이전 기억을 넣는다.
     /// 이 프로세스가 이미 판단한 공급자는 덮어쓰지 않는다.
     pub fn restore_exhausted(&mut self, memory: ExhaustedMemory) {
         for (provider, digest) in &memory.digests {
@@ -619,11 +750,15 @@ impl Controller {
                     )
                 });
         }
+        self.account_shown.clone_from(&memory.accounts);
         self.exhausted_saved = memory;
     }
 
     fn exhausted_memory(&self) -> ExhaustedMemory {
-        let mut memory = ExhaustedMemory::default();
+        let mut memory = ExhaustedMemory {
+            accounts: self.account_shown.clone(),
+            ..Default::default()
+        };
         for (provider, (state, _)) in &self.exhausted_shown {
             memory
                 .digests
@@ -655,6 +790,7 @@ impl Controller {
         (title, text): (String, String),
         elapsed: Duration,
         throttled: bool,
+        limit: Option<AccountLimit>,
     ) -> bool {
         let notice_target = target(signal);
         if let Some(pending) = self
@@ -662,6 +798,7 @@ impl Controller {
             .iter_mut()
             .find(|pending| pending.target == notice_target && pending.kind == signal.kind)
         {
+            pending.limit = limit;
             // Debounce governs delivery, not the truth of a still-queued message.
             if pending.title != title || pending.text != text {
                 pending.title = title;
@@ -680,6 +817,7 @@ impl Controller {
             title,
             text,
             queued_at: elapsed,
+            limit,
         });
         true
     }
@@ -710,6 +848,7 @@ impl Controller {
                 title: automation.title.to_owned(),
                 text: automation.text,
                 queued_at: elapsed,
+                limit: None,
             }
         } else {
             // The independent automation monitor can still report a safety stop
@@ -735,10 +874,26 @@ impl Controller {
         Some(notice)
     }
 
-    /// 셸이 풍선을 실제로 표시했을 때만 부른다. '모두 한도 도달'은 이때 알린 것으로
+    /// 셸이 풍선 표시 요청을 받아들였을 때만 부른다. 한도 도달은 이때 알린 것으로
     /// 확정한다. 셸이 거절하면 `finish`만 부르므로 대기 상태가 남아 다음 읽기에서 다시 넣는다.
     pub fn shown(&mut self, notice: &Notice, elapsed: Duration) {
         self.exhausted_dispatching = None;
+        if let Some(limit) = &notice.limit {
+            if self.account_shown.len() >= MAX_ACCOUNT_LIMITS
+                && !self.account_shown.contains_key(&limit.key)
+                && let Some((oldest, _)) = self.account_shown.iter().min_by_key(|(_, p)| p.observed)
+            {
+                self.account_shown.remove(&oldest.clone());
+            }
+            // While Windows was handling this notification, a context gap could
+            // invalidate the click target and a later read could queue it again.
+            self.pending.retain(|n| {
+                !n.limit.as_ref().is_some_and(|queued| {
+                    queued.key == limit.key && queued.period.same(limit.period)
+                })
+            });
+            self.account_shown.insert(limit.key.clone(), limit.period);
+        }
         if notice.kind == Kind::QuotaExhausted
             && let Target::Provider(provider) = &notice.target
             && let Some(state) = self.exhausted_queued.remove(provider)
@@ -1274,6 +1429,159 @@ mod tests {
         c.finish();
         observe(&mut c, &s, 7_410);
         assert!(c.next(Duration::from_secs(7_410)).is_none());
+    }
+
+    #[test]
+    fn account_limit_survives_context_loss_and_rearms_after_recovery() {
+        let mut c = Controller::default();
+        let mut s = quota_snapshot("failover");
+        s.pools = None;
+        let now = chrono::Utc::now();
+        let q = s.accounts[0].quota_notice.as_mut().unwrap();
+        q.observed_at = now - chrono::Duration::minutes(60);
+        q.reset_at = None;
+        observe(&mut c, &s, 0);
+        assert!(c.next(Duration::ZERO).is_some());
+        c.finish();
+        let mut q = s.accounts[0].quota_notice.take().unwrap();
+        observe(&mut c, &s, 1800);
+        q.observed_at = now - chrono::Duration::minutes(10);
+        q.reset_at = Some(now + chrono::Duration::days(2));
+        q.window = Some("secondary".into());
+        s.accounts[0].quota_notice = Some(q.clone());
+        observe(&mut c, &s, 3600);
+        assert!(c.next(Duration::from_secs(3600)).is_none());
+        assert_eq!(
+            c.account_shown.values().next().unwrap().reset,
+            q.reset_at.map(|v| v.timestamp())
+        );
+        // A reading before the limit is not recovery. A newer usable reading is.
+        s.accounts[0].quota_notice = None;
+        s.accounts[0].windows = serde_json::from_value(json!([{
+            "name":"7d", "used_pct":20.0, "observed_at": now - chrono::Duration::hours(2)
+        }]))
+        .unwrap();
+        observe(&mut c, &s, 3610);
+        assert_eq!(c.account_shown.len(), 1);
+        s.accounts[0].windows[0].observed_at =
+            Some((now - chrono::Duration::minutes(1)).to_rfc3339());
+        observe(&mut c, &s, 3620);
+        assert!(c.account_shown.is_empty());
+        q.observed_at = now;
+        s.accounts[0].quota_notice = Some(q);
+        observe(&mut c, &s, 3630);
+        assert!(c.next(Duration::from_secs(3630)).is_some());
+    }
+
+    #[test]
+    fn account_limit_distinguishes_windows_actions_and_new_periods() {
+        let mut c = Controller::default();
+        let mut s = quota_snapshot("failover");
+        s.pools = None;
+        let first = s.accounts[0].quota_notice.clone().unwrap();
+        for (t, window, shift, model, show) in [
+            (0, "7d", 0, false, true),
+            (1800, "7d", 119, false, false),
+            (1801, "5h", 0, false, true),
+            (1802, "7d", 0, false, false),
+            (1803, "7d", 0, true, true),
+            (1804, "7d", 604800, false, true),
+        ] {
+            let q = s.accounts[0].quota_notice.as_mut().unwrap();
+            q.reset_at = first.reset_at.map(|v| v + chrono::Duration::seconds(shift));
+            q.window = Some(window.into());
+            q.model_limited = model;
+            observe(&mut c, &s, t);
+            assert_eq!(c.next(Duration::from_secs(t)).is_some(), show, "at {t}");
+            c.finish();
+        }
+        s.accounts[0].quota_notice.as_mut().unwrap().action = qb_tray::QuotaAction::Credits;
+        observe(&mut c, &s, 1805);
+        assert_eq!(
+            c.next(Duration::from_secs(1805)).unwrap().kind,
+            Kind::QuotaCredits
+        );
+    }
+
+    #[test]
+    fn account_limit_context_gap_during_shell_call_does_not_replay() {
+        let mut c = Controller::default();
+        let mut s = quota_snapshot("failover");
+        s.pools = None;
+        observe(&mut c, &s, 0);
+        let sending = c.dispatch(Duration::ZERO, || None).unwrap();
+        let notice = s.accounts[0].quota_notice.take();
+        observe(&mut c, &s, 1);
+        s.accounts[0].quota_notice = notice;
+        observe(&mut c, &s, 2);
+        c.shown(&sending, Duration::from_secs(3));
+        c.finish();
+        assert!(c.next(Duration::from_secs(4)).is_none());
+    }
+
+    #[test]
+    fn account_limit_commits_only_the_notice_accepted_by_windows() -> anyhow::Result<()> {
+        let mut c = Controller::default();
+        let mut s = quota_snapshot("failover");
+        s.pools = None;
+        observe(&mut c, &s, 0);
+        let _refused = c.dispatch(Duration::ZERO, || None).unwrap();
+        observe(&mut c, &s, 1);
+        assert!(c.pending.is_empty());
+        c.finish();
+        assert!(c.exhausted_memory_to_save().is_none());
+        observe(&mut c, &s, 2);
+        let accepted = c.dispatch(Duration::from_secs(2), || None).unwrap();
+        let old = s.clone();
+        s.accounts[0].quota_notice.as_mut().unwrap().window = Some("5h".into());
+        observe(&mut c, &s, 3);
+        c.shown(&accepted, Duration::from_secs(4));
+        c.finish();
+        let home = tempfile::tempdir()?;
+        let saved = c.exhausted_memory_to_save().unwrap();
+        crate::tray_preferences::save_notice_memory(home.path(), saved.clone())?;
+        assert_eq!(
+            crate::tray_preferences::load_notice_memory(home.path()),
+            saved
+        );
+        let bytes = std::fs::read_to_string(home.path().join("state/tray-notices.json"))?;
+        assert!(!bytes.contains("acct-alpha") && !bytes.contains("hello.sample-acct"));
+        let mut restarted = Controller::default();
+        restarted.restore_exhausted(saved);
+        observe(&mut restarted, &old, 0);
+        assert!(restarted.next(Duration::ZERO).is_none());
+        assert!(c.next(Duration::from_secs(5)).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn account_limit_is_not_a_half_hour_reminder() {
+        for action in ["failover", "credits"] {
+            for provider in ["claude", "codex"] {
+                let mut s = quota_snapshot(action);
+                for a in &mut s.accounts {
+                    a.provider = provider.into();
+                }
+                s.pools = None;
+                let mut c = Controller::default();
+                observe(&mut c, &s, 0);
+                let first = c.next(Duration::ZERO).unwrap();
+                assert_eq!(first.target, Target::Account("a".into()));
+                c.finish();
+                for at in [1799, 1800, 3601, 7200] {
+                    observe(&mut c, &s, at);
+                    assert!(
+                        c.next(Duration::from_secs(at)).is_none(),
+                        "{provider}/{action} at {at}"
+                    );
+                }
+                let saved = c.exhausted_memory();
+                let mut restarted = Controller::default();
+                restarted.restore_exhausted(saved);
+                observe(&mut restarted, &s, 0);
+                assert!(restarted.next(Duration::ZERO).is_none());
+            }
+        }
     }
 
     #[test]

@@ -198,7 +198,7 @@ pub(crate) fn codex_promo(
         let window = if block.weekly { "weekly" } else { "5-hour" };
         let reserve = block.reserve;
         let action = format!(
-            "To use it now, lower its {window} reserve in quota-baton Settings > Subscriptions"
+            "To use it now, lower its {window} Keep unused amount under Accounts in the quota-baton app"
         );
         let evidence = match (block.cause, block.remaining) {
             (ReserveCause::Crossed, Some(_)) => None,
@@ -372,7 +372,7 @@ fn claude_gate(gate: &str, fallback: &'static str) -> (&'static str, &'static st
         ),
         "paused" => (
             "Paused. Resume this account in the Quota Baton tray.",
-            "일시 중지된 계정입니다. Quota Baton 트레이에서 사용을 재개하세요.",
+            "일시정지한 계정입니다. Quota Baton 트레이에서 ‘다시 시작’을 누르세요.",
         ),
         "disabled" => (
             "Disabled. Enable this account in the Quota Baton tray.",
@@ -528,7 +528,7 @@ pub(crate) fn reserve_sentence(
         _ => format!("usage is checked again; retry after {}", until.to_rfc3339()),
     };
     format!(
-        "{message}; {account} keeps its {setting} reserve of {}% ({}), so it takes no new requests: {when}. To release it sooner, lower {setting} for this account in quota-baton Settings > Subscriptions (or config.toml)",
+        "{message}; {account} keeps its {setting} reserve of {}% ({}), so it takes no new requests: {when}. To release it sooner, lower its Keep unused amount under Accounts in the quota-baton app (or {setting} in config.toml)",
         block.reserve,
         block.detail()
     )
@@ -884,7 +884,12 @@ mod tests {
                         if kind != PromoKind::Limit {
                             let window = if weekly { "weekly" } else { "5-hour" };
                             assert!(promo.contains(window), "{label}: {promo}");
-                            assert!(promo.contains("Settings > Subscriptions"), "{label}");
+                            assert!(
+                                promo.contains(
+                                    "Keep unused amount under Accounts in the quota-baton app"
+                                ),
+                                "{label}"
+                            );
                         }
                         match cause {
                             ReserveCause::Crossed if kind != PromoKind::Limit => assert!(
@@ -922,7 +927,7 @@ mod tests {
         };
         assert_eq!(
             codex_promo(PromoKind::Reserve, "cx-39db1e", Some(&block)).unwrap(),
-            "quota-baton: account cx-39db1e has 70% of its weekly quota left, at or below the 70% you reserved, and no other Codex account can take this conversation. To use it now, lower its weekly reserve in quota-baton Settings > Subscriptions"
+            "quota-baton: account cx-39db1e has 70% of its weekly quota left, at or below the 70% you reserved, and no other Codex account can take this conversation. To use it now, lower its weekly Keep unused amount under Accounts in the quota-baton app"
         );
         assert!(codex_promo(PromoKind::Reserve, "cx-39db1e", None).is_none());
         assert_eq!(

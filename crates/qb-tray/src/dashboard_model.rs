@@ -398,6 +398,31 @@ pub struct Clock {
     pub day_end: DateTime<Utc>,
 }
 impl Clock {
+    /// The current instant with the local calendar day around it.
+    pub fn local_now() -> Self {
+        use chrono::{Local, TimeZone};
+        let now = Local::now();
+        let boundary = |date: chrono::NaiveDate| {
+            let midnight = date.and_hms_opt(0, 0, 0).expect("calendar midnight");
+            (0..=1440)
+                .find_map(|minute| {
+                    Local
+                        .from_local_datetime(&(midnight + chrono::Duration::minutes(minute)))
+                        .earliest()
+                })
+                .map(|at| at.with_timezone(&Utc))
+                .unwrap_or_else(|| now.with_timezone(&Utc))
+        };
+        Self {
+            now: now.fixed_offset(),
+            day_start: boundary(now.date_naive()),
+            day_end: boundary(
+                now.date_naive()
+                    .succ_opt()
+                    .expect("current date has successor"),
+            ),
+        }
+    }
     pub fn utc(&self) -> DateTime<Utc> {
         self.now.with_timezone(&Utc)
     }
@@ -548,13 +573,10 @@ pub struct SessionRow {
     pub last_used: Option<DateTime<Utc>>,
     pub first_seen: Option<DateTime<Utc>>,
     pub request_count: Option<u64>,
-    pub selected: bool,
     pub routing: Option<SessionRouting>,
     pub quota_wait: Option<QuotaWait>,
     pub quota_wait_known: bool,
     pub urgency_enabled: bool,
-    pub urgency_pending: bool,
-    pub urgency_failed: bool,
 }
 #[derive(Clone, Debug)]
 pub struct AccountGroup {
@@ -584,7 +606,6 @@ pub struct AccountGroup {
     pub relogin_reason: String,
     pub paused: bool,
     pub disabled: bool,
-    pub collapsed: bool,
     pub no_sessions: String,
     pub rows: Vec<SessionRow>,
 }
@@ -612,6 +633,9 @@ pub struct EventRow {
     pub account_label: Option<String>,
     pub session: Option<String>,
     pub session_label: Option<String>,
+    pub destination: Option<String>,
+    pub moved_sessions: Vec<(String, String)>,
+    pub move_count: u64,
     pub relogin: bool,
     pub notable: bool,
     pub category: EventFilter,
@@ -635,6 +659,8 @@ pub struct DetailView {
 #[derive(Clone, Debug)]
 pub struct Series {
     pub name: String,
+    /// The core's window name; `name` is its localized label.
+    pub raw_name: String,
     pub points: Vec<(DateTime<Utc>, Option<f64>)>,
     pub resets: Vec<DateTime<Utc>>,
     pub future_resets: Vec<DateTime<Utc>>,
@@ -669,6 +695,8 @@ pub struct UsageTile {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageForecastSeries {
     pub name: String,
+    /// The core's window name; `name` is its localized label.
+    pub raw_name: String,
     /// Remaining percent, projected using the core's selected rate and used_pct.
     pub points: [(DateTime<Utc>, f64); 2],
 }
@@ -686,41 +714,20 @@ pub struct DashboardView {
     pub data_at: Option<DateTime<Utc>>,
     pub connection: Connection,
     pub summaries: Vec<String>,
-    pub provider_summaries: Vec<v2::Summary>,
-    pub provider_usage: Vec<crate::provider_usage::Projection>,
     pub todo: usize,
     pub session_count: usize,
-    pub active_count: usize,
-    pub inflight_count: usize,
-    pub inflight_count_known: bool,
-    pub counters_unknown: bool,
-    pub move_cost_lines: Option<[String; 2]>,
-    pub provider_counts: [usize; 3],
     pub groups: Vec<AccountGroup>,
     /// One compact bottom group in overview; session/usage data remains elsewhere.
     pub excluded_rows: Vec<v2::AccountRow>,
     pub flat: Vec<SessionRow>,
+    pub overview_waits: Vec<SessionRow>,
     pub events: Vec<EventRow>,
     pub recent: Vec<EventRow>,
     pub event_counts: Vec<(EventFilter, usize)>,
-    pub detail: Option<DetailView>,
     pub usage: Vec<UsageTile>,
     pub empty: EmptyState,
-    pub last_session: Option<String>,
     pub truncated: bool,
-    pub event_empty: String,
     pub activity_truncated: bool,
-}
-impl DashboardView {
-    pub fn inflight_text(&self) -> String {
-        if self.inflight_count_known {
-            self.inflight_count.to_string()
-        } else if self.inflight_count > 0 {
-            format!("≥{}", self.inflight_count)
-        } else {
-            unknown()
-        }
-    }
 }
 pub fn unknown() -> String {
     "—".into()
@@ -858,7 +865,7 @@ fn in_range(s: &Session, range: Range, clock: &Clock) -> bool {
         Range::All => true,
     }
 }
-fn account_rows(view: &v2::View) -> Vec<&v2::AccountRow> {
+pub(crate) fn account_rows(view: &v2::View) -> Vec<&v2::AccountRow> {
     view.sections
         .iter()
         .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
@@ -868,7 +875,7 @@ fn account_name(view: &v2::View, id: &str) -> String {
     account_rows(view)
         .iter()
         .find(|r| r.raw.id == id)
-        .map(|r| folder(&r.name))
+        .map(|r| clean(&r.name))
         .unwrap_or_else(|| crate::i18n::static_text("알 수 없는 계정").into())
 }
 fn account_windows(a: &v2::AccountRow, clock: &Clock) -> Vec<AccountUsageWindow> {
@@ -1049,7 +1056,7 @@ fn folded_events(source: &[&ActivityEvent], accounts: &v2::View, clock: &Clock) 
     rows
 }
 
-fn session_row(
+pub(crate) fn session_row(
     s: &Session,
     accounts: &v2::View,
     clock: &Clock,
@@ -1180,46 +1187,18 @@ fn session_row(
         last_used: s.last_used_at,
         first_seen: s.first_seen_at,
         request_count: s.requests_today.filter(|_| s.counters_complete),
-        selected: state.selected.as_deref() == Some(&s.id),
         routing: s.routing.as_ref().filter(|r| r.usable()).cloned(),
         quota_wait: s.quota_wait.as_ref().filter(|w| w.waiting > 0).cloned(),
         quota_wait_known: s.quota_wait_known,
         urgency_enabled: state.session_urgency_enabled(&s.id),
-        urgency_pending: s.routing.as_ref().is_some_and(|r| {
-            matches!(&state.urgency_update, Some(UrgencyUpdate::Pending { id }) if id == &r.action_id)
-        }),
-        urgency_failed: s.routing.as_ref().is_some_and(|r| {
-            matches!(&state.urgency_update, Some(UrgencyUpdate::Finished { id, failed: true }) if id == &r.action_id)
-        }),
     }
 }
-fn compare_rows(
-    a: &SessionRow,
-    b: &SessionRow,
-    key: SortKey,
-    descending: bool,
-) -> std::cmp::Ordering {
-    let cmp = match key {
-        SortKey::Status => (a.inflight, a.active).cmp(&(b.inflight, b.active)),
-        SortKey::Session => a.label.to_lowercase().cmp(&b.label.to_lowercase()),
-        SortKey::Client => a
-            .client
-            .to_lowercase()
-            .cmp(&b.client.to_lowercase())
-            .then(a.short_id.cmp(&b.short_id)),
-        SortKey::Account => a.account.cmp(&b.account),
-        SortKey::Model => a.model.cmp(&b.model),
-        SortKey::Start => a.first_seen.cmp(&b.first_seen),
-        SortKey::LastActivity => a.last_used.cmp(&b.last_used),
-        SortKey::Requests => a.request_count.cmp(&b.request_count),
-        SortKey::Memo => a.memo.cmp(&b.memo),
-    };
-    let cmp = if descending { cmp.reverse() } else { cmp };
-    if key == SortKey::LastActivity {
-        b.inflight.cmp(&a.inflight).then(cmp).then(a.id.cmp(&b.id))
-    } else {
-        cmp.then(a.id.cmp(&b.id))
-    }
+/// Working conversations first, then the latest answer.
+fn compare_rows(a: &SessionRow, b: &SessionRow) -> std::cmp::Ordering {
+    b.inflight
+        .cmp(&a.inflight)
+        .then(b.last_used.cmp(&a.last_used))
+        .then(a.id.cmp(&b.id))
 }
 
 pub fn project(
@@ -1239,11 +1218,6 @@ pub fn project(
         .copied()
         .filter(|s| in_range(s, state.range, clock))
         .collect();
-    let provider_counts = [
-        ranged.len(),
-        ranged.iter().filter(|s| s.provider == "claude").count(),
-        ranged.iter().filter(|s| s.provider == "codex").count(),
-    ];
     let sessions: Vec<_> = ranged
         .iter()
         .copied()
@@ -1256,11 +1230,26 @@ pub fn project(
         })
         .collect();
     let needle = clean(&state.search).to_lowercase();
+    let matching_accounts: std::collections::BTreeSet<_> = account_rows(&snapshot.accounts)
+        .into_iter()
+        .filter(|a| {
+            !needle.is_empty()
+                && format!(
+                    "{} {} {}",
+                    a.name,
+                    a.raw.email.as_deref().unwrap_or_default(),
+                    a.raw.id
+                )
+                .to_lowercase()
+                .contains(&needle)
+        })
+        .map(|a| a.raw.id.as_str())
+        .collect();
     let matching: Vec<_> = sessions
         .iter()
         .copied()
         .filter(|s| {
-            if needle.is_empty() {
+            if needle.is_empty() || matching_accounts.contains(s.account.as_str()) {
                 return true;
             }
             let row = session_row(s, &snapshot.accounts, clock, state);
@@ -1281,8 +1270,7 @@ pub fn project(
         .iter()
         .map(|s| session_row(s, &snapshot.accounts, clock, state))
         .collect();
-    flat.sort_by(|a, b| compare_rows(a, b, state.sort, state.descending));
-    state.table_freeze.apply(&mut flat, |r| r.id.clone());
+    flat.sort_by(compare_rows);
     let mut groups = vec![];
     let mut excluded_rows = Vec::new();
     for a in account_rows(&snapshot.accounts).into_iter().filter(|a| {
@@ -1293,11 +1281,7 @@ pub fn project(
                 .is_none_or(|id| id == a.raw.id)
     }) {
         if a.excluded_reason.is_some() {
-            if needle.is_empty()
-                || format!("{} {}", a.name, a.raw.email.as_deref().unwrap_or_default())
-                    .to_lowercase()
-                    .contains(&needle)
-            {
+            if needle.is_empty() || matching_accounts.contains(a.raw.id.as_str()) {
                 excluded_rows.push(a.clone());
             }
             continue;
@@ -1311,18 +1295,8 @@ pub fn project(
             .filter(|s| s.account == a.raw.id)
             .map(|s| session_row(s, &snapshot.accounts, clock, state))
             .collect();
-        rows.sort_by(|a, b| compare_rows(a, b, SortKey::LastActivity, true));
-        state
-            .group_orders
-            .entry(a.raw.id.clone())
-            .or_default()
-            .frozen = state.table_freeze.frozen;
-        state
-            .group_orders
-            .entry(a.raw.id.clone())
-            .or_default()
-            .apply(&mut rows, |r| r.id.clone());
-        if !needle.is_empty() && rows.is_empty() {
+        rows.sort_by(compare_rows);
+        if !needle.is_empty() && rows.is_empty() && !matching_accounts.contains(a.raw.id.as_str()) {
             continue;
         }
         let remaining = a.usage.as_ref().and_then(|u| u.binding.as_ref());
@@ -1365,7 +1339,7 @@ pub fn project(
             ),
             id: a.raw.id.clone(),
             provider: a.raw.provider.clone(),
-            name: folder(&a.name),
+            name: clean(&a.name),
             plan: v2::plan_label(&a.raw.provider, a.raw.plan.as_deref())
                 .map(str::to_owned)
                 .unwrap_or_else(unknown),
@@ -1373,7 +1347,12 @@ pub fn project(
             chip: a.chip.as_ref().map(|c| c.text.clone()).unwrap_or_default(),
             tone: a.chip.as_ref().map_or(v2::Tone::Off, |c| c.tone),
             active: a.raw.active_sessions,
-            threshold: a.raw.extra.get("spread_threshold").and_then(|v| v.as_u64()),
+            threshold: a
+                .raw
+                .extra
+                .get("spread_threshold")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n > 0),
             bound: a.raw.bound_sessions,
             remaining: remaining
                 .and_then(|w| {
@@ -1406,7 +1385,6 @@ pub fn project(
             },
             paused: a.raw.user_state == "paused",
             disabled: a.raw.user_state == "disabled",
-            collapsed: state.collapsed.contains(&a.raw.id),
             no_sessions: if reason.is_empty() {
                 crate::i18n::static_text("연결된 세션 없음").into()
             } else {
@@ -1415,8 +1393,6 @@ pub fn project(
             rows,
         });
     }
-    state.group_headers.frozen = state.table_freeze.frozen;
-    state.group_headers.apply(&mut groups, |g| g.id.clone());
     groups.sort_by_key(|g| if g.provider == "claude" { 0 } else { 1 });
     let cutoff =
         clock.day_start - chrono::Duration::days(i64::from(state.event_days.saturating_sub(1)));
@@ -1444,20 +1420,24 @@ pub fn project(
     let mut recent = folded_events(
         &enriched
             .iter()
-            .filter(|e| e.notable || folding_barrier(e))
+            .filter(|e| {
+                (e.notable || folding_barrier(e))
+                    && state.account_filter.as_deref().is_none_or(|id| {
+                        e.account.as_deref() == Some(id) || e.account_to.as_deref() == Some(id)
+                    })
+            })
             .collect::<Vec<_>>(),
         &snapshot.accounts,
         clock,
     );
-    recent.retain(|e| e.notable);
-    state
-        .recent_freeze
-        .apply(&mut recent, |r| r.seq.to_string());
-    recent.truncate(8);
+    recent.retain(|e| e.notable || e.move_count > 0);
     let event_needle = clean(&state.event_search).to_lowercase();
     events.retain(|e| {
         state.event_filter.matches(e)
             && (event_needle.is_empty()
+                || e.moved_sessions.iter().any(|(id, label)| {
+                    id.contains(&event_needle) || label.to_lowercase().contains(&event_needle)
+                })
                 || format!(
                     "{} {} {} {}",
                     e.title,
@@ -1477,42 +1457,6 @@ pub fn project(
     } else {
         EmptyState::None
     };
-    let detail = state
-        .detail
-        .as_ref()
-        .filter(|d| state.selected.as_deref() == Some(&d.session.id))
-        .map(|d| detail_view(d, &snapshot.accounts, clock, state.detail_expired, state))
-        .or_else(|| {
-            state
-                .selected
-                .as_deref()
-                .and_then(hash)
-                .map(|id| DetailView {
-                    id: id.clone(),
-                    title: crate::i18n::format("세션 {0}", &[id[..6].to_string()]),
-                    subtitle: crate::i18n::format("세션 {0}", &[id.to_string()]),
-                    raw_prefix: None,
-                    status: crate::i18n::static_text("세션 정보를 확인하고 있습니다.").into(),
-                    status_tone: v2::Tone::Off,
-                    account_status: String::new(),
-                    facts: vec![],
-                    timeline: vec![],
-                    requests: vec![],
-                    expired: state.detail_expired,
-                })
-        });
-    let last_session = all.iter().max_by_key(|s| s.last_used_at).map(|s| {
-        crate::i18n::format(
-            "마지막 세션: {0} ({1} · {2}) · {3} · {4}",
-            &[
-                (label(s)).to_string(),
-                (client(s)).to_string(),
-                (s.id.chars().take(6).collect::<String>()).to_string(),
-                (account_name(&snapshot.accounts, &s.account)).to_string(),
-                (clock.age(s.last_used_at)).to_string(),
-            ],
-        )
-    });
     DashboardView {
         revision: snapshot.revision,
         clock: clock.clone(),
@@ -1524,33 +1468,30 @@ pub fn project(
             .iter()
             .map(|s| s.accessible_name.clone())
             .collect(),
-        provider_summaries: snapshot.accounts.summaries.clone(),
-        provider_usage: crate::provider_usage::project_snapshot(snapshot, clock),
         todo: snapshot.accounts.summaries.iter().map(|s| s.todo).sum(),
         session_count: sessions.len(),
-        active_count: sessions.iter().filter(|s| s.active).count(),
-        inflight_count: sessions.iter().filter(|s| flying(s)).count(),
-        inflight_count_known: !snapshot.sessions.truncated
-            && sessions.iter().all(|s| s.inflight_known),
-        counters_unknown: sessions.iter().any(|s| !s.counters_complete),
-        move_cost_lines: snapshot
-            .sessions
-            .move_cost
-            .as_ref()
-            .map(|cost| cost.lines_at(*clock.now.offset())),
-        provider_counts,
         groups,
         excluded_rows,
+        overview_waits: all
+            .iter()
+            .filter(|s| {
+                s.quota_wait_known
+                    && s.quota_wait.as_ref().is_some_and(|w| w.waiting > 0)
+                    && state.provider.matches(&s.provider)
+                    && state
+                        .account_filter
+                        .as_deref()
+                        .is_none_or(|id| id == s.account)
+            })
+            .map(|s| session_row(s, &snapshot.accounts, clock, state))
+            .collect(),
         flat,
         events,
         recent,
         event_counts,
-        detail,
         usage: usage_tiles(snapshot, clock),
         empty,
-        last_session,
         truncated: snapshot.sessions.truncated,
-        event_empty: crate::i18n::static_text("이 기간에는 기록할 만한 일이 없었습니다.").into(),
         activity_truncated: snapshot.activity_truncated,
     }
 }
@@ -1580,7 +1521,7 @@ pub fn reason(word: &str) -> &str {
         "auth" => crate::i18n::static_text("인증 확인 대기"),
         "store_error" => crate::i18n::static_text("저장 오류"),
         "overload" => crate::i18n::static_text("몰린 세션 나눔"),
-        "reserve_blocked" => crate::i18n::static_text("남겨 둘 사용량에 닿아 전환"),
+        "reserve_blocked" => crate::i18n::static_text("남겨 둘 양에 도달해 전환"),
         "forced" | "five_hour_far_move" => crate::i18n::static_text("쓸 수 없는 계정에서 전환"),
         "cold_rebalance" => crate::i18n::static_text("오래 쉬어 다시 배치"),
         "reset_hold_timeout" => crate::i18n::static_text("초기화를 기다렸지만 풀리지 않음"),
@@ -1590,7 +1531,7 @@ pub fn reason(word: &str) -> &str {
         _ => crate::i18n::static_text("사용 불가"),
     }
 }
-fn cache_sentence(value: Option<&str>) -> &'static str {
+pub(crate) fn cache_sentence(value: Option<&str>) -> &'static str {
     match value {
         Some("miss") => crate::i18n::static_text("다음 요청은 캐시 없이 문맥을 다시 보냈습니다"),
         Some("hit") => crate::i18n::static_text("다음 요청도 캐시를 썼습니다"),
@@ -1703,6 +1644,23 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
                 .map(|s| s[..6].to_string())
                 .unwrap_or_else(unknown)
         });
+    let mut moved_sessions = Vec::new();
+    if e.kind == "quota_reached" {
+        for (i, id) in d.sessions.iter().filter_map(|id| hash(id)).enumerate() {
+            if !moved_sessions.iter().any(|(seen, _)| *seen == id) {
+                let label = d.labels.get(i).map(|l| folder(l)).unwrap_or_default();
+                moved_sessions.push((id, label));
+            }
+        }
+    }
+    let move_count = match e.kind.as_str() {
+        "move" => 1,
+        "quota_reached" => d
+            .moved_groups
+            .unwrap_or_default()
+            .max(moved_sessions.len() as u64),
+        _ => 0,
+    };
     let mut tag = crate::i18n::static_text("정보");
     let mut tone = v2::Tone::Off;
     let mut category = EventFilter::All;
@@ -1745,7 +1703,8 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
                     category = EventFilter::Tasks;
                 }
                 let body = if d.allow_credits {
-                    crate::i18n::static_text("유료 크레딧 사용 허용을 확인하세요.").into()
+                    crate::i18n::static_text("‘한도를 다 쓰면 크레딧 사용’ 설정을 확인하세요.")
+                        .into()
                 } else if d.disabled_accounts.unwrap_or(0) > 0 {
                     crate::i18n::format(
                         "꺼진 계정 {0}개를 켜면 이어서 처리할 수 있습니다.",
@@ -1778,20 +1737,26 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
                             .to_string(),
                         ],
                     ),
-                    if d.moved_groups.unwrap_or(0) > 0 {
-                        let moved = count(d.moved_groups);
-                        if crate::i18n::language() == crate::i18n::UiLanguage::En
-                            && d.moved_groups == Some(1)
-                        {
-                            format!(
-                                "Moving 1 bound session to {b} to continue. {a} resets at {reset}."
-                            )
+                    if move_count > 0 {
+                        let destination = if e.account_to.is_some() {
+                            format!("→ {b}")
                         } else {
-                            crate::i18n::format(
-                                "연결된 세션 {0}개를 {1}로 옮겨 이어서 처리합니다. {2}는 {3}에 초기화됩니다.",
-                                &[moved, b.to_string(), a.to_string(), reset.to_string()],
-                            )
+                            crate::i18n::static_text("도착 계정 미확인").into()
+                        };
+                        let mut text = crate::i18n::format(
+                            "이동한 대화 {0}개 · {1} · {2} 초기화 {3}",
+                            &[
+                                count(Some(move_count)),
+                                destination,
+                                a.clone(),
+                                reset.clone(),
+                            ],
+                        );
+                        if d.sessions_truncated || move_count > moved_sessions.len() as u64 {
+                            text.push_str(" · ");
+                            text.push_str(crate::i18n::static_text("일부 대화만 표시"));
                         }
+                        text
                     } else {
                         crate::i18n::format(
                             "새 세션은 다른 계정에 배정합니다. {0}에 초기화됩니다.",
@@ -1945,7 +1910,7 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
                         &[p.to_string(), name.to_string(), b.to_string()],
                     ),
                     crate::i18n::format(
-                        "{0}를 쓸 수 없게 되어({1}) 다음 요청부터 {2}에서 처리합니다.",
+                        "{0} 사용 불가({1}) · 당시 배정 {2}",
                         &[
                             a.to_string(),
                             (reason(d.attention.as_deref().or(d.reason.as_deref()).unwrap_or("")))
@@ -2000,7 +1965,7 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
             tone = v2::Tone::Bad;
             category = EventFilter::Tasks;
             (
-                crate::i18n::static_text("새 대화 급증").into(),
+                crate::i18n::static_text("새 대화가 갑자기 늘어남").into(),
                 crate::i18n::static_text("클라이언트의 반복 실행을 확인하세요. 10분 동안 새 대화가 설정 한도를 넘었습니다.")
                     .into(),
             )
@@ -2071,31 +2036,31 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
                     crate::i18n::static_text("새 세션을 배정하지 않습니다."),
                 ),
                 "resume" => (
-                    crate::i18n::static_text("재개"),
+                    crate::i18n::static_text("다시 시작"),
                     crate::i18n::static_text("다시 새 세션을 받을 수 있습니다."),
                 ),
                 "drain" | "drain_on" => (
-                    crate::i18n::static_text("새 대화 받지 않음"),
+                    crate::i18n::static_text("새 대화 받기 꺼짐"),
                     crate::i18n::static_text("기존 세션은 유지하고 새 세션을 배정하지 않습니다."),
                 ),
                 "drain_off" => (
-                    crate::i18n::static_text("새 대화 받기"),
+                    crate::i18n::static_text("새 대화 받기 켜짐"),
                     crate::i18n::static_text("다시 새 세션을 받을 수 있습니다."),
                 ),
                 "credits_on" => (
-                    crate::i18n::static_text("유료 크레딧 사용 허용 켜짐"),
+                    crate::i18n::static_text("한도를 다 쓰면 크레딧 사용 켜짐"),
                     crate::i18n::static_text(
                         "구독 한도에 도달해도 유료 크레딧이 있으면 계속 처리할 수 있습니다.",
                     ),
                 ),
                 "allow_credits" if d.allow_credits => (
-                    crate::i18n::static_text("유료 크레딧 사용 허용 켜짐"),
+                    crate::i18n::static_text("한도를 다 쓰면 크레딧 사용 켜짐"),
                     crate::i18n::static_text(
                         "구독 한도에 도달해도 유료 크레딧이 있으면 계속 처리할 수 있습니다.",
                     ),
                 ),
                 "allow_credits" | "credits_off" => (
-                    crate::i18n::static_text("유료 크레딧 사용 허용 꺼짐"),
+                    crate::i18n::static_text("한도를 다 쓰면 크레딧 사용 꺼짐"),
                     crate::i18n::static_text(
                         "이제 한도에 도달하면 크레딧을 쓰지 않고 다른 계정으로 넘깁니다.",
                     ),
@@ -2147,7 +2112,15 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
         kind: e.kind.clone(),
         seq: e.seq,
         day: e.ts.map(|t| clock.day_label(t)).unwrap_or_else(unknown),
-        time: clock.time(e.ts),
+        // Each event already has a local date header. Keep the time column locale-independent.
+        time: e
+            .ts
+            .map(|t| {
+                t.with_timezone(clock.now.offset())
+                    .format("%H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(unknown),
         tag: tag.into(),
         tone,
         title: title
@@ -2156,7 +2129,18 @@ fn event_row(e: &ActivityEvent, accounts: &v2::View, clock: &Clock) -> Option<Ev
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · "),
-        body,
+        destination: e.account_to.as_ref().map(|id| account_name(accounts, id)),
+        moved_sessions,
+        move_count,
+        body: if move_count > 0 {
+            format!(
+                "{} · {}",
+                body,
+                crate::i18n::static_text("요청 결과 미확인")
+            )
+        } else {
+            body
+        },
         account: e.account.clone(),
         account_label: e.account.as_ref().map(|_| a),
         session: d.session.as_deref().and_then(hash),
@@ -2226,7 +2210,32 @@ pub fn outcome(r: &RequestSummary, accounts: &v2::View) -> String {
         _ => unknown(),
     }
 }
-fn detail_view(
+/// Today's account placements of one conversation, oldest first.
+pub(crate) fn placements_today<'a>(d: &'a SessionDetail, clock: &Clock) -> Vec<&'a Placement> {
+    let mut placements: Vec<_> = d
+        .timeline
+        .iter()
+        .filter(|t| {
+            t.at.is_some_and(|v| v >= clock.day_start && v < clock.day_end)
+        })
+        .collect();
+    placements.sort_by_key(|p| p.at);
+    placements
+}
+pub(crate) fn placement_reason(p: &Placement) -> &str {
+    if p.kind == "placed" && p.reason.as_deref() != Some("launch_model") {
+        crate::i18n::static_text("처음 배정")
+    } else {
+        reason(p.reason.as_deref().unwrap_or(""))
+    }
+}
+pub(crate) fn newest_requests(d: &SessionDetail) -> Vec<&RequestSummary> {
+    let mut requests: Vec<_> = d.recent_requests.iter().collect();
+    requests.sort_by_key(|r| std::cmp::Reverse(r.ts));
+    requests.truncate(10);
+    requests
+}
+pub(crate) fn detail_view(
     d: &SessionDetail,
     accounts: &v2::View,
     clock: &Clock,
@@ -2245,7 +2254,7 @@ fn detail_view(
         .map(|a| v2::detailed_row(a, clock.utc()));
     let account = detailed.as_ref().or(account);
     let account_text = account
-        .map(|a| format!("{} · {}", folder(&a.name), a.plan.as_deref().unwrap_or("—")))
+        .map(|a| format!("{} · {}", clean(&a.name), a.plan.as_deref().unwrap_or("—")))
         .unwrap_or_else(unknown);
     let remaining = account
         .map(|a| {
@@ -2432,15 +2441,7 @@ fn detail_view(
             .into(),
         ));
     }
-    let mut placements: Vec<_> = d
-        .timeline
-        .iter()
-        .filter(|t| {
-            t.at.is_some_and(|v| v >= clock.day_start && v < clock.day_end)
-        })
-        .collect();
-    placements.sort_by_key(|p| p.at);
-    let timeline = placements
+    let timeline = placements_today(d, clock)
         .iter()
         .map(|p| {
             format!(
@@ -2452,19 +2453,12 @@ fn detail_view(
                 } else {
                     ""
                 },
-                if p.kind == "placed" && p.reason.as_deref() != Some("launch_model") {
-                    crate::i18n::static_text("처음 배정")
-                } else {
-                    reason(p.reason.as_deref().unwrap_or(""))
-                },
+                placement_reason(p),
                 cache_sentence(p.next_turn_cache.as_deref())
             )
         })
         .collect();
-    let mut requests: Vec<_> = d.recent_requests.iter().collect();
-    requests.sort_by_key(|r| std::cmp::Reverse(r.ts));
-    requests.truncate(10);
-    let requests = requests
+    let requests = newest_requests(d)
         .into_iter()
         .map(|r| {
             crate::i18n::format(
@@ -2616,13 +2610,14 @@ fn usage_projections(
                 (100.0 - w.used_pct - rate * hours_since_as_of(end)?).clamp(0.0, 100.0);
             Some(UsageForecastSeries {
                 name: v2::window_label(&w.name),
+                raw_name: w.name.clone(),
                 points: [(start, remaining), (end, end_remaining)],
             })
         })
         .collect()
 }
 
-fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
+pub(crate) fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
     let (from, _) = usage_domain(clock);
     account_rows(&snapshot.accounts)
         .into_iter()
@@ -2671,6 +2666,7 @@ fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
                         .collect();
                     series.push(Series {
                         name: series_name(&w.name),
+                        raw_name: w.name.clone(),
                         points,
                         resets: w
                             .resets
@@ -2687,6 +2683,7 @@ fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
                 if !history.is_some_and(|h| h.windows.iter().any(|w| w.name == metric.raw.name)) {
                     series.push(Series {
                         name: series_name(&metric.raw.name),
+                        raw_name: metric.raw.name.clone(),
                         points: vec![],
                         resets: vec![],
                         future_resets: metric
@@ -2727,7 +2724,7 @@ fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
                 ),
                 id: a.raw.id.clone(),
                 provider: a.raw.provider.clone(),
-                name: folder(&a.name),
+                name: clean(&a.name),
                 plan: a.plan.clone().unwrap_or_else(unknown),
                 chip: a.chip.as_ref().map(|c| c.text.clone()).unwrap_or_default(),
                 tone: a.chip.as_ref().map_or(v2::Tone::Off, |c| c.tone),
@@ -2883,7 +2880,7 @@ mod n5c_routing_dto_tests {
         );
     }
     #[test]
-    fn n5c_projection_keeps_rate_wait_distinct_and_failure_does_not_change_confirmed_urgency() {
+    fn n5c_projection_keeps_rate_wait_distinct_from_quota_wait_and_urgency() {
         let mut snapshot = crate::dashboard_fixtures::snapshot();
         snapshot.sessions.sessions.truncate(1);
         let row = &mut snapshot.sessions.sessions[0];
@@ -2897,24 +2894,10 @@ mod n5c_routing_dto_tests {
         row.pacing_wait = Some(serde_json::from_value(serde_json::json!({
             "waiting":1,"since":crate::dashboard_fixtures::clock().utc()-chrono::Duration::seconds(42)
         })).unwrap());
-        let id = row.id.clone();
         let mut state = DashboardState::default();
         let clock = crate::dashboard_fixtures::clock();
-        project(&snapshot, &mut state, &clock);
-        assert!(
-            state
-                .activate(&crate::geometry::Target::SessionMoveNow(id.clone()))
-                .is_empty()
-        );
-        state.activate(&crate::geometry::Target::SessionUrgency(id));
-        state.apply_urgency_update(UrgencyUpdate::Finished {
-            id: "a".repeat(64),
-            failed: true,
-        });
         let view = project(&snapshot, &mut state, &clock);
         let row = &view.flat[0];
-        assert!(row.urgency_failed);
-        assert!(!row.urgency_pending);
         assert!(row.urgency_enabled);
         assert!(row.quota_wait.is_none());
         assert!(

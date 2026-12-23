@@ -15,7 +15,9 @@ static INSPECTED: Mutex<Option<Inspected>> = Mutex::new(None);
 #[cfg(all(debug_assertions, feature = "testkit"))]
 fn sandbox_path(path: &std::path::Path) -> bool {
     path.is_absolute()
-        && path.components().any(|c| c.as_os_str() == ".sandbox")
+        && path
+            .components()
+            .any(|c| c.as_os_str() == ".work" || c.as_os_str() == ".sandbox")
         && !path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -95,7 +97,7 @@ fn folder(hwnd: HWND) -> Result<Option<String>> {
         if let Some(value) = std::env::var_os("QB_TRAY_TEST_TAKEOVER_FOLDER") {
             anyhow::ensure!(
                 synthetic_picker_ready(),
-                "synthetic folder must be absolute and under .sandbox"
+                "synthetic folder must be absolute and under .work or .sandbox"
             );
             return Ok(if value == "cancel" {
                 None

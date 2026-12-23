@@ -14,10 +14,6 @@ path = "src/layout.rs"
 
 [dependencies]
 anyhow.workspace = true
-axum.workspace = true
-rand.workspace = true
-ring = "=0.17.14"
-subtle.workspace = true
 zeroize.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -38,6 +34,7 @@ default = []
 testkit = ["qb-core/testkit"]
 
 [dev-dependencies]
+axum.workspace = true
 qb-proto = { workspace = true, features = ["contract-tests"] }
 tokio = { workspace = true, features = ["test-util"] }
 qb-core = { workspace = true, features = ["testkit"] }

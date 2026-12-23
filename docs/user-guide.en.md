@@ -9,11 +9,11 @@
 
 ## Example
 
-In this example, `dana` has **36% left this week** and **0% left in its five-hour window**. The Codex session `test-harness` continues on `team`. Open **Overview** to see which account is handling each conversation.
+In this example, `dana` has **36% left this week** and **0% left in its five-hour window**. The Codex session `test-harness` continues on `team`. Open **Conversations** in the app window to see which account is handling each one.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ui-overview-dark.png">
-  <img alt="Overview shows the Codex session test-harness on team after dana reached its five-hour limit. Other conversations are grouped by account." src="assets/ui-overview-light.png">
+  <img alt="The Conversations page grouped by account. The Codex session test-harness is on team after dana reached its five-hour limit." src="assets/ui-overview-light.png">
 </picture>
 
 *Sample accounts and conversations.*
@@ -56,19 +56,21 @@ quota-baton status
 codex-qb
 ```
 
-Send a prompt, then double-click the tray icon. In **Overview**, select **Group by account**. If your session appears under the account you just added, the connection works. Repeat the login step to add a second account for switching.
+Send a prompt, then double-click the tray icon. The app window opens. Select **Conversations**. If your session shows the account you just added, the connection works. Repeat the login step to add a second account for switching.
 
-**Want the tray in English?** Open **설정 → 모든 설정…**, click the value on the **언어** row and choose **English**. Every setting is one row with an icon and its current value in that list, so you can also change the theme, the tray limit layout, notifications and placement for new sessions in **All settings** without restarting. By default the tray stacks the five-hour and weekly limits and shows each one on one line: label, remaining, gauge and reset time. Choose **Above gauge** under **Time and remaining** to put the text above each gauge, or set `limit_text = "above"` under `[tray]` in `config.toml`. The installer’s `-Lang en` flag only changes its own prompts.
+**Want the tray in English?** Choose **설정** at the bottom of the tray, then **English** under **화면 → 언어**. The tray and the app window change at once. The same page has the theme, the tray’s limit layout, alerts and placement for new conversations. By default the tray stacks the five-hour and weekly limits and shows each one on one line: label, remaining, bar and reset time. Choose **Bar below text** under **Text and bar in the tray** to put the text above each bar, or set `limit_text = "above"` under `[tray]` in `config.toml`. The installer’s `-Lang en` flag only changes its own prompts.
+
+The notification icon follows the Windows taskbar. It uses a light symbol on a dark taskbar and a dark symbol on a light taskbar, even when you choose a different theme for the app.
 
 ### Claude sign-in
 
-Read the [credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) before connecting. In the tray, add a Claude account and choose **Copy URL** or **Open browser**. You can also run `quota-baton accounts login claude` from a terminal. Start the CLI with `claude-qb`. Send a prompt and check **Overview** with **Group by account** selected. You can leave paid API access off.
+Read the [credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) before connecting. In the tray, add a Claude account. The app window opens; choose **Copy address** or **Open in browser**. You can also run `quota-baton accounts login claude` from a terminal. Start the CLI with `claude-qb`. Send a prompt and check **Conversations** with **Group by account** selected. You can leave paid API access off.
 
 On a fresh install, `claude-qb` requests a one-hour prompt cache for the main conversation unless you’ve set a cache lifetime yourself. It leaves subagent settings alone. To use the client default, run `quota-baton wire --cache-only --claude-main-cache-ttl default --apply`. See the [cache settings guide in Korean](user-guide.md#claude-qb-주-대화의-1시간-캐시).
 
 ### Manual installation
 
-For a manual installation, extract a [Windows release](https://github.com/MeroZemory/quota-baton/releases) or run `cargo build --release --workspace` with Rust 1.93+ and MSVC. Put both executables on your `PATH`. Start `quota-baton-tray.exe` to run the core. Preview the command for the clients you use.
+For a manual installation, extract a [Windows release](https://github.com/MeroZemory/quota-baton/releases) or run `cargo build --release --workspace` with Rust 1.93+ and MSVC. Keep `quota-baton.exe`, `quota-baton-tray.exe` and `quota-baton-app.exe` (the app window) in one folder and add it to your `PATH`. Start `quota-baton-tray.exe` to run the core. Preview the command for the clients you use.
 
 | Clients | Preview |
 |---|---|
@@ -99,6 +101,14 @@ For **active sessions**, a short wait for a five-hour reset can preserve the pro
 
 The proxy never switches accounts mid-stream. Once it starts sending a response to the CLI, it won’t retry the request on another account. If the CLI stops, you may need to retry in the same conversation.
 
+### Pause an account and check a conversation
+
+The tray opens on **Accounts**, showing the five-hour and weekly balances. You can switch to **Chats** at the top. Reopening the tray brings you back to your accounts. Select the two bars on the account row to pause it. New conversations and the next request in an existing conversation skip that account. Usage checks continue. Use the triangle in the same spot to resume. Both commands also have text labels in the account menu. Pausing alone keeps the row in place across refreshes and reopening the tray while the app runs. If two accounts share a name, check the ID before the name.
+
+To keep existing conversations on the account while declining new ones, choose **Stop accepting new conversations**. Turning the account off also stops usage checks and moves it to **Not used**. Accounts requiring sign-in or missing Claude Code access can also appear there.
+
+Double-click the tray icon, or choose **Open app**, for the app window. It is quota-baton’s own window, not a browser page, and closing it leaves the tray and the core running. **Accounts** compares what every account has left; choose one for its status, reserves, reset credits and sign-in. **Account settings** in the tray’s account menu opens that account directly. **Conversations** shows which account each conversation uses and what it waits for. Search it by name, number, account or model, and choose a conversation for its recent requests and today’s accounts. An account move records an assignment. Check the response in the original conversation before retrying.
+
 ### Choose when a session can switch
 
 | Policy | When a session can switch accounts |
@@ -109,7 +119,7 @@ The proxy never switches accounts mid-stream. Once it starts sending a response 
 
 To keep a long review on its current account while that account remains eligible, get the full root session ID from `quota-baton routing list` and run `quota-baton routing session <id> --mode recover`. Child agents inherit the policy.
 
-In **Overview**, **Urgent** favors switching at a five-hour limit. **Move** marks a waiting session urgent. Neither overrides the policy or guarantees an immediate switch. Claude Code cannot resume automatically.
+In **Conversations**, set a conversation to **Switch** under **At the 5-hour limit** to favor switching. It does not override the policy or guarantee an immediate switch. Claude Code cannot resume automatically.
 
 ### How repeated switches are limited
 
@@ -119,7 +129,7 @@ Switching accounts mid-conversation can use up the very quota you hoped to save.
 - **Per session**, the usual limit is one switch in ten minutes and three per hour. A newly confirmed failure can allow emergency recovery.
 - **Across all accounts**, a seventh distinct incident in ten minutes pauses switching for four minutes. Several sessions leaving the same failed account can count as one incident.
 
-**Activity** shows why a session switched accounts and which account took over. The dashboard estimates how many extra tokens the new account had to read by comparing uncached input on the next turn with earlier turns. It reports totals for the last hour and day, with a separate count for switches it couldn’t measure. These [estimates of extra input tokens](contract.md#move-protection) can warn about this overhead only after a switch. They cannot cap the total cost of switching several sessions.
+**Activity** shows why a session switched accounts and which account took over. The summary in **Accounts** estimates how many extra tokens the new account had to read by comparing uncached input on the next turn with earlier turns. It reports totals for the last hour and day, with a separate count for switches it couldn’t measure. These [estimates of extra input tokens](contract.md#move-protection) can warn about this overhead only after a switch. They cannot cap the total cost of switching several sessions.
 
 <details>
 <summary>See the limit and account switch in Activity</summary>
@@ -147,15 +157,15 @@ Click the Windows tray icon to check the five-hour and weekly limits. The filled
 <details>
 <summary>Compare forecasts and account timelines in Usage</summary>
 
-This example uses 19 hours of recorded usage from four accounts. We replaced the account names and shifted all timestamps by the same amount. The gaps between readings and the reset intervals are unchanged.
+This example shows 24 hours of recorded use of four accounts. We replaced the account names and shifted all times by the same amount. The measured values are unchanged. Output tokens were not recorded yet at that time, so the token total leaves them out.
 
-In the top two charts, **Pace** shows how much quota would remain at a steady rate. In each account chart below, the lines to the left of **Now** show past readings. Dotted lines to the right show forecasts for up to five hours.
+In the top two charts, the dashed **Even use** line shows how much quota would remain at a steady rate. **Used** counts the tokens, requests and tool calls that went through quota-baton in the last 24 hours, 7 days or 30 days, by account or by model. In each account chart below, the lines to the left of **Now** show past readings. Dotted lines to the right show forecasts for up to five hours.
 
-Forecasts change with your workload. If two accounts each have 50% left, the dashboard counts that as one full account. Plans can have different limits, so this total doesn’t tell you how many tokens you have left.
+Forecasts change with your workload. If two accounts each have 50% left, the app window counts that as one full account. Plans can have different limits, so this total doesn’t tell you how many tokens you have left.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ui-usage-dark.png">
-  <img alt="Usage compares remaining quota with an even pace and shows each account’s upcoming resets and forecast." src="assets/ui-usage-light.png">
+  <img alt="Recorded, anonymized activity. Usage compares the weekly limits left with even use, shows tokens used per hour, and charts each account’s resets and forecast." src="assets/ui-usage-light.png">
 </picture>
 
 </details>
@@ -207,7 +217,7 @@ Restart the tray to load the file. The marker disappears at the deadline or when
 
 ### Prefer accounts with more weekly quota
 
-In the tray, open **Settings → All settings… → Conversation spreading** and change **Weekly quota used**. The default is 90%. Once projected usage reaches that threshold, Quota Baton prefers other accounts for new conversations. Changes take effect on the next placement. A separate threshold applies near reset.
+In the tray, choose **Settings** and change **Hold back accounts near their weekly limit** under **Placing new conversations**. The default is 90%. Once projected usage reaches that threshold, Quota Baton prefers other accounts for new conversations. Changes take effect on the next placement. A separate threshold applies near reset.
 
 If the only eligible account has 4% left and no reserve, you can still start or resume a conversation on it. To stop assigning requests at a specific remaining percentage, set an account reserve. Requests already in flight can still use quota.
 
@@ -215,13 +225,13 @@ If a launch or resume fails, check the terminal for each account’s status, ava
 
 ### Leave quota for other work
 
-In the tray, open **Settings → All settings… → Reserve for other work** and choose **Manage** next to the account. Save a five-hour or weekly reserve. The next routing decision uses the new values. A reserve of 0% turns that limit off.
+In the tray, choose **Account settings** in the account’s menu. Next to the usage left, drag the handle or enter the five-hour or weekly amount to keep, then save. The next routing decision uses the new values. A reserve of 0% turns that limit off.
 
 For file-based configuration, under `[accounts."<account-id>"]` in `config.toml`, set `reserve_5h = 20` to keep 20% of the five-hour allowance or `reserve_7d = 10` to keep 10% of the weekly allowance. Both default to zero.
 
-If you set a reserve, the proxy checks that limit before routing requests. The proxy stops using the account at the reserve or if it can’t verify the current balance. It treats an idle window as full when the last known reset has passed or a fresh snapshot shows no active window. In-flight requests, delayed usage reports and usage outside quota-baton can still reduce the balance below the reserve.
+A reserve is a routing threshold, not the observed remaining quota. If you set a reserve, the proxy checks that limit before routing requests. The proxy stops using the account at the reserve or if it can’t verify the current balance. It treats an idle window as full when the last known reset has passed or a fresh snapshot shows no active window. In-flight requests, delayed usage reports and usage outside quota-baton can still reduce the balance below the reserve.
 
-If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (it says Settings > Subscriptions; the tray now lists that page as **Reserve for other work**).
+If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (**Keep unused** under Accounts in the quota-baton app).
 
 ## Optional Claude API fallback on Windows
 
@@ -263,15 +273,13 @@ A reset credit restores eligible limits early. It is separate from a paid credit
 
 ### Use one before it expires
 
-Automatic use is **off by default**. In the tray, open **Settings**, then **Automatic reset credit use**. Select an account and **Set up automatic use**. Type the confirmation phrase and click **Enable for this account**. This authorization also applies to future reset credits on that account.
-
-<img alt="Automatic reset credit settings with account status, setup, history and Stop all." src="assets/ui-automatic.png" width="670">
+Automatic use is **off by default**. In the app window, choose the account under **Accounts** and turn on **Use automatically before expiry** under **Reset credits**. Type the confirmation phrase and choose **Turn on for this account**. This authorization also applies to future reset credits on that account.
 
 - **Ten minutes before expiry**, the core records a reminder. It skips the credit if it misses this window. Keep the PC awake and the core running.
 - **Five minutes before expiry**, the core rechecks eligibility. At least 5% of an affected limit must be used, and its scheduled reset must come after expiry.
-- **Stop all** disables automatic use across accounts. Muting alerts does not. Neither cancels a request already sent.
+- **Stop all automatic use**, under **Settings → Stop everything**, disables it for every account. Muting alerts does not. Neither cancels a request already sent.
 
-An automatic attempt within an hour of any reset request, even a manual one, is blocked and disables automatic use for all accounts. An automatic attempt with an uncertain outcome also disables automatic use. Check **History** before enabling automatic use again.
+An automatic attempt within an hour of any reset request, even a manual one, is blocked and disables automatic use for all accounts. An automatic attempt with an uncertain outcome also disables automatic use. Check the record in the same place before turning it on again.
 
 ## Everyday commands
 
@@ -328,4 +336,4 @@ When reviewing [Codex CLI releases](https://github.com/openai/codex/releases) or
 
 ## License
 
-Available under either the [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) license. The vendored `vendor/tungstenite` retains its own license.
+Available under either the [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) license. The vendored `vendor/tungstenite` retains its own license. The app window includes components under other licenses; see [third-party notices](../THIRD-PARTY-NOTICES.md).

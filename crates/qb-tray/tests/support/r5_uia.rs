@@ -20,7 +20,7 @@ impl Drop for Apartment {
     }
 }
 
-pub fn assert_names(hwnd: HWND, rows: &[String], summaries: &[String]) -> Result<Value> {
+fn read_names(hwnd: HWND) -> Result<(i32, Vec<String>, Vec<String>)> {
     ensure!(!hwnd.0.is_null(), "owned tray HWND required");
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
     let _apartment = Apartment;
@@ -50,6 +50,22 @@ pub fn assert_names(hwnd: HWND, rows: &[String], summaries: &[String]) -> Result
             summary_names.push(name);
         }
     }
+    Ok((count, row_names, summary_names))
+}
+
+pub fn assert_section(hwnd: HWND, chats: bool) -> Result<()> {
+    let (_, _, text) = read_names(hwnd)?;
+    let is_current = |ko: &str, en: &str| text.iter().any(|label| label == ko || label == en);
+    ensure!(
+        is_current("계정, 선택됨", "Accounts, selected") != chats
+            && is_current("대화, 선택됨", "Chats, selected") == chats,
+        "owned HWND must expose only the current section as selected text"
+    );
+    Ok(())
+}
+
+pub fn assert_names(hwnd: HWND, rows: &[String], summaries: &[String]) -> Result<Value> {
+    let (count, row_names, summary_names) = read_names(hwnd)?;
     for name in rows {
         ensure!(
             row_names.contains(name),

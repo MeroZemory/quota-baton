@@ -1,5 +1,6 @@
 //! Image failures must never enter the responses health or token-refresh paths.
 use super::*;
+use crate::bindings::kernel::selection_capacity::known_plan;
 use axum::body::Body;
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -77,12 +78,18 @@ fn eligible(a: &Account) -> bool {
         ) || a.eligible_at(Some("gpt-image-2"), now))
         && !a.token_meta.refresh_uncertain
         && a.token_meta.expires_at.is_none_or(|at| at > now)
-        && a.plan.as_deref().is_some_and(|p| {
-            matches!(
-                p,
-                "plus" | "pro" | "team" | "business" | "enterprise" | "edu" | "go"
-            )
-        })
+        && a.plan.as_deref().is_some_and(paid_plan)
+}
+
+/// D23: every known plan except Free can make images. The plan names come from
+/// the one shared list, so a newly known paid plan is never left out here.
+fn paid_plan(plan: &str) -> bool {
+    plan != "free" && known_plan(Provider::Codex, plan)
+}
+
+/// All three Pro tiers are a last resort unless the account says otherwise.
+fn pro_plan(plan: &str) -> bool {
+    matches!(plan, "pro" | "prolite" | "promax")
 }
 
 enum EditAdmission {
@@ -737,7 +744,7 @@ pub(super) async fn relay(state: Arc<RelayState>, request: Request) -> Response 
                 .image_account_config
                 .get(&a.id)
                 .and_then(|c| c.images_last_resort)
-                .unwrap_or(a.plan.as_deref() == Some("pro")),
+                .unwrap_or(a.plan.as_deref().is_some_and(pro_plan)),
             bound.as_deref() != Some(a.id.as_str()),
             a.id.clone(),
         )

@@ -1,4 +1,4 @@
-//! Exercise the production HTTP DTO before projecting either dashboard tab.
+//! Exercise the production HTTP DTO before projecting accounts and usage.
 #![allow(dead_code, clippy::field_reassign_with_default)]
 #[path = "../src/client.rs"]
 mod client;
@@ -6,17 +6,12 @@ mod client;
 mod fixture;
 
 use client::r18_account_fixture as admin_fixture;
-use qb_tray::{
-    dashboard_model as m,
-    geometry::{Draw, Metrics, Scene},
-    state::{DashboardState, Tab},
-    v2,
-};
+use qb_tray::{dashboard_model as m, state::DashboardState, v2};
 
 use serde_json::json;
 
 #[tokio::test]
-async fn r13_a1_http_forecast_survives_poll_dto_flyout_and_both_dashboard_tabs() {
+async fn r13_a1_http_forecast_survives_poll_dto_flyout_and_usage() {
     use std::io::{Read, Write};
     let (clock, _) = fixture::fixture();
     let forecast = fixture::forecast(clock.utc(), false);
@@ -102,32 +97,17 @@ async fn r13_a1_http_forecast_survives_poll_dto_flyout_and_both_dashboard_tabs()
         {"id":"0123456789ab","provider":"codex","account":"cx-a1","active":true,"last_used_at":clock.utc()},
         {"id":"abcdef012345","provider":"claude","account":"cl-a1","active":true,"last_used_at":clock.utc()}
     ]})).unwrap();
-    for tab in [Tab::Overview, Tab::Usage] {
-        let mut state = DashboardState::default();
-        state.tab = tab;
-        let view = m::project(&data, &mut state, &clock);
-        for id in ["cx-a1", "cl-a1"] {
-            let group = view.groups.iter().find(|g| g.id == id).unwrap();
-            assert_eq!(group.forecast_lines, expected);
-            assert_eq!(group.forecast_tooltip, detail);
-            assert_eq!(group.forecast_warning, summary.warning);
-            let tile = view.usage.iter().find(|t| t.id == id).unwrap();
-            assert_eq!(tile.forecast_lines, expected);
-            assert_eq!(tile.forecast_tooltip, detail);
-            assert_eq!(tile.forecast_warning, summary.warning);
-            assert!(!tile.projections.is_empty());
-        }
-        let scene = Scene::build(&view, &state, [1600., 1800.], &Metrics::default());
-        assert!(scene.tooltips.iter().any(|tip| tip.text == detail));
-        for line in &expected {
-            assert!(
-                scene
-                    .draw
-                    .iter()
-                    .any(|d| matches!(d,Draw::Text{measure,..} if measure.text==*line)),
-                "{tab:?} did not draw {line}"
-            );
-        }
+    let view = m::project(&data, &mut DashboardState::default(), &clock);
+    for id in ["cx-a1", "cl-a1"] {
+        let group = view.groups.iter().find(|g| g.id == id).unwrap();
+        assert_eq!(group.forecast_lines, expected);
+        assert_eq!(group.forecast_tooltip, detail);
+        assert_eq!(group.forecast_warning, summary.warning);
+        let tile = view.usage.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(tile.forecast_lines, expected);
+        assert_eq!(tile.forecast_tooltip, detail);
+        assert_eq!(tile.forecast_warning, summary.warning);
+        assert!(!tile.projections.is_empty());
     }
 }
 

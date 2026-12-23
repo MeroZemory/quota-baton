@@ -333,6 +333,9 @@ pub struct Summary {
     pub detail: String,
     /// D28 measured-account summary; never pooled runway or placement advice.
     pub forecast_line: String,
+    pub flyout_forecast: String,
+    /// The estimate both lines above are written from.
+    pub outlook: Option<qb_core::provider_forecast::ProviderSummary>,
     pub todo: usize,
     pub eligible: Option<u64>,
     pub earliest_until: Option<DateTime<Utc>>,
@@ -362,7 +365,9 @@ pub struct AccountRow {
     pub excluded_reason: Option<&'static str>,
     pub action_notice: Option<String>,
     pub raw: Account,
+    /// `name_parts.full()`.
     pub name: String,
+    pub name_parts: AccountName,
     pub plan: Option<String>,
     pub subscription_lines: Vec<String>,
     pub outside_note: Option<String>,
@@ -496,9 +501,10 @@ pub fn project_with_paid(
             .iter()
             .filter(|a| a.provider == provider)
             .collect();
+        let display_names = account_names(&accounts);
         let mut rows: Vec<_> = accounts
             .iter()
-            .map(|a| project_row(a, account_name(a, &accounts), now))
+            .map(|a| project_row(a, display_names[&a.id].clone(), now))
             .collect();
         let summary = summarize(
             provider,
@@ -509,7 +515,7 @@ pub fn project_with_paid(
         let expand = matches!(summary.verdict, Verdict::Unavailable | Verdict::Off);
         let serving_name = rows
             .iter()
-            .filter(|r| r.raw.active_sessions > 0 && r.raw.user_state != "disabled")
+            .filter(|r| serving_activity(r))
             .max_by_key(|r| r.raw.active_sessions)
             .map(|r| r.name.clone());
         for row in &mut rows {
@@ -679,7 +685,7 @@ pub fn plan_label(provider: &str, plan: Option<&str>) -> Option<&'static str> {
 fn nonempty(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.trim().is_empty())
 }
-fn account_name(a: &Account, accounts: &[&Account]) -> String {
+fn base_account_name(a: &Account, accounts: &[&Account]) -> String {
     if let Some(label) = nonempty(a.label.as_deref()).filter(|label| {
         // Older imports stored these exact generated defaults as labels.
         // Any other value, including a real organisation name, is user-visible.
@@ -696,18 +702,106 @@ fn account_name(a: &Account, accounts: &[&Account]) -> String {
     let collisions = accounts
         .iter()
         .filter(|b| {
-            nonempty(b.email.as_deref()).is_some_and(|s| s.split('@').next() == Some(local))
+            // Case does not tell two names apart, neither here nor when shortened.
+            nonempty(b.email.as_deref())
+                .and_then(|s| s.split('@').next())
+                .is_some_and(|other| other.to_lowercase() == local.to_lowercase())
         })
         .count();
     clean(if collisions > 1 { email } else { local })
 }
+/// The single account name rule of the tray, the app window and its lists.
+/// `tag` is the part that tells look-alike accounts apart: a surface may shorten
+/// `main` (never below [`NAME_PREFIX`] characters) but always shows the whole tag.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountName {
+    pub main: String,
+    pub tag: Option<String>,
+}
+impl AccountName {
+    /// One line with the tag first, so an ellipsis at the end cannot hide it.
+    pub fn full(&self) -> String {
+        match &self.tag {
+            Some(tag) => format!("{tag} · {}", self.main),
+            None => self.main.clone(),
+        }
+    }
+}
+/// Names sharing this many leading characters can look equal once shortened.
+pub const NAME_PREFIX: usize = 6;
+
+/// What a reader can tell apart: case, outer spaces and invisible characters do
+/// not make two names different.
+fn confusable(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
+        .collect::<String>()
+        .trim_start()
+        .to_lowercase()
+        .chars()
+        .take(NAME_PREFIX)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+/// `accounts` are all accounts of one provider, whatever their state.
+pub fn account_names(accounts: &[&Account]) -> BTreeMap<String, AccountName> {
+    // Only IDs accepted by the account store are suitable for display; imported
+    // arbitrary IDs receive an opaque ordinal within their look-alike group.
+    distinct_names(accounts.iter().map(|account| {
+        let id = account.id.as_str();
+        let public_id = id.len() == 9
+            && ((account.provider == "claude" && id.starts_with("cl-"))
+                || (account.provider == "codex" && id.starts_with("cx-")))
+            && id.as_bytes()[3..]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+        (id, base_account_name(account, accounts), public_id)
+    }))
+}
+
+/// API keys follow the same rule; their IDs are always made by this app.
+pub fn key_names(keys: &[qb_core::paid::PaidKeyView]) -> BTreeMap<String, AccountName> {
+    distinct_names(keys.iter().map(|k| (k.id.as_str(), clean(&k.label), true)))
+}
+
+fn distinct_names<'a>(
+    entries: impl Iterator<Item = (&'a str, String, bool)>,
+) -> BTreeMap<String, AccountName> {
+    let mut groups: BTreeMap<String, Vec<(&str, String, bool)>> = BTreeMap::new();
+    for entry in entries {
+        groups.entry(confusable(&entry.1)).or_default().push(entry);
+    }
+    let mut result = BTreeMap::new();
+    for mut group in groups.into_values() {
+        group.sort_by(|a, b| a.0.cmp(b.0));
+        let duplicate = group.len() > 1;
+        let mut opaque = 0usize;
+        for (id, main, public_id) in group {
+            let tag = duplicate.then(|| {
+                if public_id {
+                    id.to_owned()
+                } else {
+                    opaque += 1;
+                    format!("#{opaque}")
+                }
+            });
+            result.insert(id.to_owned(), AccountName { main, tag });
+        }
+    }
+    result
+}
+
 fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
-fn account_cooling(a: &Account) -> bool {
+pub(crate) fn account_cooling(a: &Account) -> bool {
     a.health.kind == "cooling" && a.health.scope.as_deref() == Some("account")
 }
-fn quota(a: &Account) -> bool {
+pub(crate) fn quota(a: &Account) -> bool {
     account_cooling(a) && a.health.reason.as_deref() == Some("quota")
 }
 fn has_available_credits(a: &Account) -> bool {
@@ -719,7 +813,7 @@ fn has_available_credits(a: &Account) -> bool {
         )
     })
 }
-fn credit_protected(a: &Account) -> bool {
+pub(crate) fn credit_protected(a: &Account) -> bool {
     quota(a)
         && a.provider == "codex"
         && !a.allow_credits
@@ -738,7 +832,7 @@ pub fn credits_eligible_for_resume(a: &Account) -> bool {
         && has_available_credits(a)
 }
 
-fn actual_credits(a: &Account) -> bool {
+pub(crate) fn actual_credits(a: &Account) -> bool {
     a.provider == "codex" && a.credits_in_use == Some(true)
 }
 fn display_state(a: &Account) -> DisplayState {
@@ -1153,15 +1247,25 @@ fn bar_tone(a: &Account, remaining: Option<u8>, reserve: Option<u8>) -> BarTone 
 }
 
 /// The enabled C7.5 reserve that protects this account window, if any.
-fn reserve_floor(a: &Account, window: &WindowMetric) -> Option<u8> {
+pub(crate) fn reserve_floor(a: &Account, window: &WindowMetric) -> Option<u8> {
     if !window.account_scoped {
         return None;
     }
-    let floor = match window_minutes(&window.raw.name)? {
-        0..=300 => a.reserve_5h,
+    let floor = match reserve_field(window)? {
+        "5h" => a.reserve_5h,
         _ => a.reserve_7d,
     };
     (floor > 0).then_some(floor)
+}
+/// Which of the two saved reserves holds for this window.
+pub(crate) fn reserve_field(window: &WindowMetric) -> Option<&'static str> {
+    if !window.account_scoped {
+        return None;
+    }
+    Some(match window_minutes(&window.raw.name)? {
+        0..=300 => "5h",
+        _ => "7d",
+    })
 }
 fn binding(a: &Account, windows: &[WindowMetric], now: DateTime<Utc>) -> Option<WindowMetric> {
     // C5 metadata is authoritative even when the corresponding snapshot meter is absent.
@@ -1255,31 +1359,35 @@ pub fn subscription_lines(a: &Account, now: DateTime<chrono::FixedOffset>) -> Ve
     lines
 }
 
-/// Subscription facts, then what a reached reserve means: the reserve chip
-/// stays short so the account name fits beside it.
+/// Account-level policy is kept separate from measured window values.
 pub fn account_notes(a: &Account, now: DateTime<chrono::FixedOffset>) -> Vec<String> {
     let mut lines = subscription_lines(a, now);
-    if a.reserve_blocked {
-        let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
-        let floors: Vec<_> = [
-            (if en { "5h" } else { "5시간" }, a.reserve_5h),
-            (if en { "weekly" } else { "주간" }, a.reserve_7d),
-        ]
-        .into_iter()
-        .filter(|(_, n)| *n > 0)
-        .map(|(label, n)| format!("{label} {n}%"))
-        .collect();
-        let prefix = if en {
-            "No new requests · Reserve"
-        } else {
-            "새 요청 안 받음 · 예약분"
+    let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
+    let mut floors = Vec::new();
+    for (label, n) in [
+        (if en { "5h" } else { "5시간" }, a.reserve_5h),
+        (if en { "weekly" } else { "주간" }, a.reserve_7d),
+    ] {
+        if n > 0 {
+            floors.push(format!("{label} {n}%"));
+        }
+    }
+    if !floors.is_empty() {
+        // The reserve chip stays short so the account name fits beside it;
+        // this line says what reaching the reserve means.
+        let prefix = match (a.reserve_blocked, en) {
+            (true, true) => "No new requests · Keep unused",
+            (true, false) => "새 요청 안 받음 · 남겨 둘 양",
+            (false, true) => "New request cutoff · Keep unused",
+            (false, false) => "새 요청 중단 기준 · 남겨 둘 양",
         };
         lines.push(format!("{prefix}  {}", floors.join(" · ")));
     }
     lines
 }
 
-fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
+fn project_row(a: &Account, name_parts: AccountName, now: DateTime<Utc>) -> AccountRow {
+    let name = name_parts.full();
     let state = display_state(a);
     let (group, mut chip) = state_style(state);
     if a.reserve_blocked
@@ -1292,7 +1400,7 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
         // new requests here (account_notes says so below). Error, credit, pause, limit and auth chips
         // (rows 1-9) say more and stay.
         chip = Some(Chip {
-            text: crate::i18n::static_text("예약분 도달").into(),
+            text: crate::i18n::static_text("남겨 둘 양에 도달").into(),
             tone: Tone::Warn,
         });
     }
@@ -1325,7 +1433,14 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
                 }
             })
             .collect();
-        let tooltip = usage_tooltip(chosen.as_ref(), &windows, a.observed_at.as_deref(), now);
+        let mut tooltip = usage_tooltip(chosen.as_ref(), &windows, a.observed_at.as_deref(), now);
+        if windows.iter().any(|w| w.pace_remaining(now).is_some()) {
+            tooltip.push_str(if crate::i18n::language() == crate::i18n::UiLanguage::En {
+                "\nWhite tick · fraction of time until reset"
+            } else {
+                "\n흰 눈금은 초기화까지 남은 시간의 비율입니다."
+            });
+        }
         Some(Usage {
             binding: chosen,
             lines,
@@ -1361,7 +1476,13 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
     AccountRow {
         paid: None,
         projected_at: now,
-        excluded_reason: exclusion_reason(a),
+        excluded_reason: if a.user_state == "paused" {
+            let mut display_account = a.clone();
+            display_account.user_state = "active".into();
+            exclusion_reason(&display_account)
+        } else {
+            exclusion_reason(a)
+        },
         action_notice: None,
         raw: a.clone(),
         plan_tooltip: plan
@@ -1369,6 +1490,7 @@ fn project_row(a: &Account, name: String, now: DateTime<Utc>) -> AccountRow {
             .map(|p| crate::i18n::format("요금제: {0}", &[p.to_string()])),
         name_tooltip: nonempty(a.email.as_deref()).map(clean),
         name,
+        name_parts,
         plan,
         subscription_lines: account_notes(a, now.with_timezone(&Local).fixed_offset()),
         outside_note: a
@@ -1453,7 +1575,7 @@ pub(crate) fn detailed_row(row: &AccountRow, now: DateTime<Utc>) -> AccountRow {
     if row.paid.is_some() {
         return row.clone();
     }
-    project_row(&row.raw, row.name.clone(), now)
+    project_row(&row.raw, row.name_parts.clone(), now)
 }
 
 pub fn summary_forecast(
@@ -1507,6 +1629,55 @@ pub fn summary_forecast(
     forecast
 }
 
+/// 코어의 풀 합계 `eligible`은 정상(ready) 계정을 모두 센다. 남겨 둘 양(C7.5)에
+/// 닿은 계정도 들어가지만 요청은 받지 않으므로 "쓸 수 있는 계정"에서 뺀다.
+/// 계정별 `pool_eligible`에는 이미 빠져 있다.
+fn held_in_pool(a: &Account) -> bool {
+    a.user_state == "active" && a.health.kind == "ready" && !a.probe_pending && a.reserve_blocked
+}
+fn takes_requests(a: &Account) -> bool {
+    a.pool_eligible == Some(true) && !a.reserve_blocked
+}
+/// 이 계정이 남겨 둘 양 때문에 쉬고 있으면 다시 받는 시각. 닿은 한도가 모두
+/// 초기화되어야 풀리므로, 하나라도 시각을 모르면 모른다고 답한다.
+pub(crate) fn reserve_until(r: &AccountRow) -> Option<DateTime<Utc>> {
+    if !r.raw.reserve_blocked {
+        return None;
+    }
+    r.windows
+        .iter()
+        .filter(|w| at_reserve(&r.raw, w))
+        .map(|w| w.reset)
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
+}
+/// 이 한도가 남겨 둘 양에 닿아 요청을 막고 있는지.
+pub(crate) fn at_reserve(a: &Account, w: &WindowMetric) -> bool {
+    a.reserve_blocked
+        && matches!((w.remaining, reserve_floor(a, w)), (Some(left), Some(floor)) if left <= floor)
+}
+/// 켜진 계정이 다시 요청을 받을 수 있게 되는, 알려진 시각.
+pub(crate) fn back_at(r: &AccountRow) -> Option<DateTime<Utc>> {
+    let a = &r.raw;
+    if account_cooling(a) {
+        return a.health.until.as_deref().and_then(timestamp);
+    }
+    // 100%를 남기는 계정은 초기화되어도 요청을 받지 않는다.
+    let never = r
+        .windows
+        .iter()
+        .any(|w| at_reserve(a, w) && reserve_floor(a, w) == Some(100));
+    reserve_until(r).filter(|_| !never)
+}
+
+fn serving_activity(r: &AccountRow) -> bool {
+    r.raw.active_sessions > 0
+        && matches!(r.state, DisplayState::InUse | DisplayState::Credits)
+        && !r.raw.reserve_blocked
+        && r.excluded_reason.is_none()
+}
+
 fn summarize(
     provider: &str,
     rows: &[AccountRow],
@@ -1517,10 +1688,9 @@ fn summarize(
         .iter()
         .filter(|r| r.raw.user_state == "active")
         .collect();
-    let members: Vec<_> = rows
-        .iter()
-        .filter(|r| r.raw.pool_eligible == Some(true))
-        .collect();
+    let held = rows.iter().filter(|r| held_in_pool(&r.raw)).count() as u64;
+    let eligible = eligible.map(|n| n.saturating_sub(held));
+    let members: Vec<_> = rows.iter().filter(|r| takes_requests(&r.raw)).collect();
     let complete = eligible.is_some_and(|n| n > 0 && members.len() as u64 == n)
         && rows.iter().all(|r| r.raw.pool_eligible.is_some());
     let would_use = |r: &&AccountRow| {
@@ -1551,11 +1721,7 @@ fn summarize(
             None => Verdict::Unknown,
         }
     };
-    let earliest_until = active
-        .iter()
-        .filter(|r| account_cooling(&r.raw))
-        .filter_map(|r| r.raw.health.until.as_deref().and_then(timestamp))
-        .min();
+    let earliest_until = active.iter().filter_map(|r| back_at(r)).min();
     let earliest_quota = members
         .iter()
         .flat_map(|r| {
@@ -1577,10 +1743,7 @@ fn summarize(
                 )
         })
         .min();
-    let mut in_use: Vec<_> = rows
-        .iter()
-        .filter(|r| r.raw.active_sessions > 0 && r.raw.user_state != "disabled")
-        .collect();
+    let mut in_use: Vec<_> = rows.iter().filter(|r| serving_activity(r)).collect();
     in_use.sort_by(|a, b| {
         b.raw
             .active_sessions
@@ -1656,7 +1819,7 @@ fn summarize(
         if let Some(t) = earliest_until {
             let name = active
                 .iter()
-                .find(|r| r.raw.health.until.as_deref().and_then(timestamp) == Some(t))
+                .find(|r| back_at(r) == Some(t))
                 .map(|r| r.name.as_str())
                 .unwrap_or("");
             tooltip.push_str(&crate::i18n::format(
@@ -1687,8 +1850,16 @@ fn summarize(
             String::new()
         }
     );
+    let outlook = provider_forecast::outlook(provider, rows, eligible, now);
+    let (forecast_line, flyout_forecast) = provider_forecast::lines(
+        provider,
+        outlook.as_ref(),
+        now,
+        crate::i18n::language() == crate::i18n::UiLanguage::En,
+    );
     Summary {
         provider: provider.into(),
+        outlook,
         provider_label: provider_name.into(),
         verdict,
         serving_mode,
@@ -1699,13 +1870,8 @@ fn summarize(
             _ => Tone::Off,
         },
         detail,
-        forecast_line: provider_forecast::line(
-            provider,
-            rows,
-            eligible,
-            now,
-            crate::i18n::language() == crate::i18n::UiLanguage::En,
-        ),
+        forecast_line,
+        flyout_forecast,
         todo,
         eligible,
         earliest_until,
@@ -1828,7 +1994,7 @@ fn finish_row(row: &mut AccountRow, summary: &Summary, serving: Option<&str>, no
         )),
         Disabled => Some(action(
             ActionKind::Enable,
-            crate::i18n::static_text("켜기"),
+            crate::i18n::static_text("계정 켜기"),
             matches!(summary.verdict, Verdict::Unavailable | Verdict::Off),
         )),
         _ if row.group != Group::NeedsAction
@@ -1854,6 +2020,9 @@ fn finish_row(row: &mut AccountRow, summary: &Summary, serving: Option<&str>, no
         }
         _ => None,
     };
+    if !a.alerts_enabled() {
+        row.action = None;
+    }
     row.chip_tooltip = match row.state {
         InUse => Some(crate::i18n::format(
             "이 계정에서 최근 5분 안에 요청한 대화 {0}개 · 연결된 대화 {1}개",
@@ -1891,7 +2060,7 @@ fn finish_row(row: &mut AccountRow, summary: &Summary, serving: Option<&str>, no
         ),
         Paused => Some(
             crate::i18n::static_text(
-                "새 대화를 이 계정에 배정하지 않습니다. 사용량은 계속 확인합니다.",
+                "새 대화와 기존 대화의 다음 요청을 이 계정으로 보내지 않습니다. 사용량은 계속 확인합니다.",
             )
             .into(),
         ),
@@ -2044,7 +2213,7 @@ fn credits_line(a: &Account, now: DateTime<Utc>) -> Option<CreditsLine> {
             )
         } else {
             crate::i18n::format(
-                "크레딧 잔액 {0} · 유료 크레딧 사용 허용: {1}. 켜면 구독 한도에 도달해도 크레딧으로 계속 처리합니다.",
+                "크레딧 잔액 {0} · 한도를 다 쓰면 크레딧 사용: {1}. 켜면 구독 한도에 도달해도 크레딧으로 계속 처리합니다.",
                 &[
                     exact_amount.to_string(),
                     (if a.allow_credits {
@@ -2270,7 +2439,7 @@ fn menu_info(
         model_cooling_line,
         credits_line: menu_credits.map(|c| crate::i18n::format("크레딧 {0}", &[(c.exact_amount).to_string()])),
         sessions_line,
-        sessions_tooltip: crowded_threshold.map(|t| crate::i18n::format("분산 기준 {0}개에 도달해 새 세션은 다른 계정을 우선합니다. 제한이 아니며 세션은 계속 받습니다.", &[t.to_string()])),
+        sessions_tooltip: crowded_threshold.map(|t| crate::i18n::format("동시에 맡길 대화 수 {0}개에 도달해 새 세션은 다른 계정을 우선합니다. 제한이 아니며 세션은 계속 받습니다.", &[t.to_string()])),
         show_refresh_usage: a.user_state != "disabled" && a.health.kind != "needs_relogin",
         show_relogin: a.source.owned_or_adopted() && a.health.kind != "plan_without_claude_code",
         show_release_hold: quota(a) && !protected && !exhausted,
@@ -2283,6 +2452,21 @@ fn menu_info(
                     .and_then(timestamp)
                     .is_some_and(|t| t <= now + chrono::Duration::hours(1))),
         credits_enable_confirmation,
+    }
+}
+pub fn bar_key(view: &View) -> &'static str {
+    let reserve = view
+        .raw
+        .accounts
+        .iter()
+        .any(|a| a.reserve_5h > 0 || a.reserve_7d > 0);
+    match (crate::i18n::language(), reserve) {
+        (crate::i18n::UiLanguage::En, true) => {
+            "White tick · time left      Amber tick · keep unused"
+        }
+        (crate::i18n::UiLanguage::En, false) => "White tick · fraction of time until reset",
+        (_, true) => "흰 눈금  초기화까지 남은 시간 비율     주황 눈금  남겨 둘 양",
+        (_, false) => "흰 눈금은 초기화까지 남은 시간의 비율입니다.",
     }
 }
 fn usage_tooltip(
@@ -2980,7 +3164,7 @@ mod tests {
     /// hides an error, credit, pause or limit chip (rows 1-9).
     #[test]
     fn d41_reserve_chip_follows_the_chip_priority() {
-        const RESERVE: &str = "예약분 도달";
+        const RESERVE: &str = "남겨 둘 양에 도달";
         let chip_of = |edit: &dyn Fn(&mut Value)| {
             let mut a = base("a");
             a["windows"] = json!([window("5h", 75., "2026-10-22T00:00:00Z")]);
@@ -3026,6 +3210,44 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn d41_reserve_held_accounts_are_not_counted_as_usable() {
+        // 12-23 실제 상태: 한 계정은 35%가 남았지만 50%를 남기도록 되어 있고
+        // 다른 계정은 다 썼다. 코어는 앞 계정의 `pool_eligible`을 false로 주면서
+        // 풀 합계에는 센다.
+        let mut held = base("held");
+        held["pool_eligible"] = json!(false);
+        held["windows"] = json!([window("7d", 65., "2026-10-25T00:00:00Z")]);
+        held["reserve_7d"] = json!(50);
+        held["reserve_blocked"] = json!(true);
+        let mut spent = base("spent");
+        spent["pool_eligible"] = json!(false);
+        spent["health"] = json!({"kind":"cooling","scope":"account","reason":"quota",
+            "until":"2026-10-26T00:00:00Z"});
+        let v = view(vec![held.clone(), spent.clone()], 1);
+        let s = summary(&v);
+        assert_eq!((s.verdict, s.eligible), (Verdict::Unavailable, Some(0)));
+        let first = timestamp("2026-10-25T00:00:00Z");
+        assert_eq!(s.earliest_until, first);
+        let outlook = s.outlook.as_ref().unwrap();
+        assert_eq!(
+            (outlook.usable, outlook.earliest_recovery),
+            (Some(0), first)
+        );
+
+        // 쓸 수 있는 계정이 하나 더 있으면 그 계정만 센다.
+        let v = view(vec![held.clone(), spent.clone(), base("free")], 2);
+        let s = summary(&v);
+        assert_eq!((s.verdict, s.eligible), (Verdict::Available, Some(1)));
+
+        // 100%를 남기면 초기화되어도 돌아오지 않는다.
+        held["reserve_7d"] = json!(100);
+        let v = view(vec![held, spent], 1);
+        assert_eq!(
+            summary(&v).earliest_until,
+            timestamp("2026-10-26T00:00:00Z")
+        );
+    }
     /// D41/F: a reserve-blocked account shows why QB refuses it, marks the
     /// reserve floor on the protected bar and colours the bar low at the floor.
     #[test]
@@ -3040,12 +3262,14 @@ mod tests {
         a["reserve_blocked"] = json!(true);
         let v = view(vec![a.clone()], 0);
         let row = &codex(&v).rows[0];
+        assert!(row.accessible_name.contains("5시간 40%"));
+        assert!(row.accessible_name.contains("35% 남음"));
         let chip = row.chip.as_ref().expect("reserve chip");
-        assert_eq!(chip.text, "예약분 도달");
+        assert_eq!(chip.text, "남겨 둘 양에 도달");
         assert_eq!(chip.tone, Tone::Warn);
         assert_eq!(
             row.subscription_lines,
-            ["새 요청 안 받음 · 예약분  5시간 40%"]
+            ["새 요청 안 받음 · 남겨 둘 양  5시간 40%"]
         );
         assert!(row.accessible_name.contains("새 요청 안 받음"));
         let lines = &row.usage.as_ref().unwrap().lines;
@@ -3062,7 +3286,11 @@ mod tests {
         a["windows"] = json!([window("5h", 69., "2026-10-22T00:00:00Z")]);
         let v = view(vec![a], 1);
         let row = &codex(&v).rows[0];
-        assert!(row.chip.as_ref().is_none_or(|c| c.text != "예약분 도달"));
+        assert!(
+            row.chip
+                .as_ref()
+                .is_none_or(|c| c.text != "남겨 둘 양에 도달")
+        );
         let line = &row.usage.as_ref().unwrap().lines[0];
         assert_eq!((line.reserve_floor, line.bar_tone), (None, BarTone::Ok));
     }
@@ -3520,7 +3748,7 @@ mod tests {
                 .map(|r| r.raw.id.as_str())
                 .collect::<Vec<_>>(),
             [
-                "z-inuse", "a-ready", "z-ready", "z-sooner", "a-later", "no-time"
+                "z-inuse", "a-ready", "z-ready", "z-sooner", "a-later", "no-time", "p-paused"
             ]
         );
     }
@@ -3577,7 +3805,7 @@ mod tests {
                 assert!(m.sessions_line.starts_with(&format!("활성 {count}")));
                 assert!(!m.sessions_line.contains('/'));
                 assert_eq!(m.sessions_line.contains("몰림"), count >= threshold);
-                assert_eq!(m.sessions_tooltip, (count >= threshold).then(|| format!("분산 기준 {threshold}개에 도달해 새 세션은 다른 계정을 우선합니다. 제한이 아니며 세션은 계속 받습니다.")));
+                assert_eq!(m.sessions_tooltip, (count >= threshold).then(|| format!("동시에 맡길 대화 수 {threshold}개에 도달해 새 세션은 다른 계정을 우선합니다. 제한이 아니며 세션은 계속 받습니다.")));
             }
         }
     }
@@ -3734,7 +3962,7 @@ mod n10_outside_usage_tests {
                     );
                     assert_eq!(before.plan, after.plan);
                     assert!(before.outside_note.is_none());
-                    let compact = user_state != "active" || health == "needs_relogin";
+                    let compact = user_state == "disabled" || health == "needs_relogin";
                     assert_eq!(after.excluded_reason.is_some(), compact);
                     assert_eq!(after.outside_note.as_deref(), (!compact).then_some(note));
                     assert_eq!(after.accessible_name.contains(note), !compact);

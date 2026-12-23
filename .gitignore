@@ -1,2 +1,4 @@
 .sandbox/
 target/
+crates/qb-app/gen/
+__pycache__/

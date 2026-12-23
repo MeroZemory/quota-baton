@@ -18,14 +18,8 @@ use windows::{
 };
 
 pub struct Renderer {
-    text: Text,
+    pub(crate) text: Text,
     palette: Palette,
-}
-pub struct LoginStatus {
-    pub message: String,
-    pub countdown: Option<String>,
-    pub copy_ready: bool,
-    pub retry: bool,
 }
 pub struct Tooltip {
     pub rect: Rect,
@@ -40,7 +34,6 @@ pub struct RenderOptions<'a> {
     pub core_note: Option<&'a str>,
     pub last_success: Option<SystemTime>,
     pub errors: &'a BTreeSet<String>,
-    pub login: Option<&'a LoginStatus>,
     pub tooltip: Option<&'a Tooltip>,
     pub draw_window_border: bool,
 }
@@ -108,13 +101,7 @@ impl Renderer {
         self.text.phase_stats()
     }
 
-    pub(crate) fn dashboard_text(&self) -> &Text {
-        &self.text
-    }
-    pub(crate) fn dashboard_palette(&self) -> Palette {
-        self.palette
-    }
-    pub(crate) fn dashboard_line(
+    pub(crate) fn line(
         &self,
         target: &ID2D1RenderTarget,
         from: [f32; 2],
@@ -188,35 +175,6 @@ impl Renderer {
         Ok(out)
     }
     pub fn measure(&self, view: &v2::View, p: &mut g::Presentation) -> Result<()> {
-        if let g::Overlay::CodexLogin(card) = &p.overlay {
-            let mut body_style = style(13., false, 20.);
-            body_style.wrap = Wrap::KeepAll;
-            let body = self
-                .text
-                .measure(
-                    &self.takeover_wrap(&card.body)?,
-                    bounds(r(0., 0., 288., 65536.)),
-                    body_style,
-                )?
-                .total_lines
-                .max(1);
-            let code = if let Some(code) = &card.code {
-                let mut code_style = style(20., true, 28.);
-                code_style.wrap = Wrap::KeepAll;
-                self.text
-                    .measure(
-                        &self.wrap_tokens(code, 20, true)?,
-                        bounds(r(0., 0., 288., 65536.)),
-                        code_style,
-                    )?
-                    .total_lines
-                    .max(1)
-                    * 2
-            } else {
-                0
-            };
-            p.credits_body_lines = body + code;
-        }
         if let g::Overlay::TakeoverCard { body, .. }
         | g::Overlay::ResetCredits { body, .. }
         | g::Overlay::ResetCreditStatus { body, .. } = &p.overlay
@@ -254,10 +212,10 @@ impl Renderer {
             s.wrap = Wrap::KeepAll;
             let lines = self
                 .text
-                .measure(&summary.forecast_line, bounds(r(0., 0., 312., 65536.)), s)?
+                .measure(&summary.flyout_forecast, bounds(r(0., 0., 312., 65536.)), s)?
                 .total_lines;
             p.subtitle_lines
-                .insert(summary.forecast_line.clone(), lines.max(1));
+                .insert(summary.flyout_forecast.clone(), lines.max(1));
         }
         for row in view
             .sections
@@ -343,6 +301,10 @@ impl Renderer {
                     .total_lines;
                 p.subtitle_lines.insert(line.clone(), lines.max(1));
             }
+            p.text_widths.insert(
+                g::text_key(&row.name, 15, true),
+                self.width(&row.name, 15, true)?,
+            );
             let mut labels = vec![row.name.as_str()];
             if let Some(plan) = &row.plan {
                 labels.push(plan);
@@ -384,7 +346,7 @@ impl Renderer {
             }
         }
         for text in [
-            crate::i18n::static_text("켜기"),
+            crate::i18n::static_text("계정 켜기"),
             crate::i18n::static_text("다시 로그인"),
             crate::i18n::static_text("크레딧으로 계속"),
             crate::i18n::static_text("크레딧 사용 끄기"),
@@ -459,6 +421,52 @@ impl Renderer {
             .draw(target, text, bounds(rect), s, rgb(color, alpha))?;
         Ok(())
     }
+    // Native adaptation of Lucide pause/play, https://lucide.dev/icons/pause
+    // and https://lucide.dev/icons/play. See LICENSE-Lucide bundled with --help.
+    fn pause_icon(
+        &self,
+        target: &ID2D1RenderTarget,
+        area: Rect,
+        resume: bool,
+        pending: bool,
+        alpha: f32,
+    ) -> Result<()> {
+        let x = (area.left + area.right) * 0.5;
+        let y = (area.top + area.bottom) * 0.5;
+        let p = self.palette;
+        if pending {
+            self.stroke(
+                target,
+                r(x - 6., y - 6., 12., 12.),
+                p.secondary,
+                1.5,
+                6.,
+                alpha,
+            )?;
+            self.line(target, [x, y - 4.], [x, y], p.secondary, 1.5, alpha)?;
+            return self.line(target, [x, y], [x + 3., y + 2.], p.secondary, 1.5, alpha);
+        }
+        if resume {
+            self.fill(
+                target,
+                r(x - 13., y - 13., 26., 26.),
+                p.chips[0].0,
+                alpha,
+                13.,
+            )?;
+            let points = [[x - 4., y - 6.], [x + 6., y], [x - 4., y + 6.]];
+            for (i, a) in points.iter().enumerate() {
+                self.line(target, *a, points[(i + 1) % 3], p.accent, 2., alpha)?;
+                self.fill(target, r(a[0] - 1., a[1] - 1., 2., 2.), p.accent, alpha, 1.)?;
+            }
+        } else {
+            for dx in [-5., 1.5] {
+                self.fill(target, r(x + dx, y - 6., 3.5, 12.), p.secondary, alpha, 0.9)?;
+            }
+        }
+        Ok(())
+    }
+
     fn icon(
         &self,
         target: &ID2D1RenderTarget,
@@ -547,10 +555,6 @@ impl Renderer {
         let width = self.width(&b.label, font as u8, bold)?;
         let glyph = match &b.target {
             g::Target::AddProvider(_) if !small => Some("\u{e710}"),
-            g::Target::LoginCopy if b.label == crate::i18n::static_text("주소 복사") => {
-                Some("\u{e8c8}")
-            }
-            g::Target::LoginOpen => Some("\u{e8a7}"),
             _ => None,
         };
         let total_width = width + if glyph.is_some() { 22. } else { 0. };
@@ -575,7 +579,7 @@ impl Renderer {
         let text_rect = r(
             text_x,
             b.visual.top,
-            width.min((b.visual.right - text_x - 4.).max(0.)),
+            (width.ceil() + 2.).min((b.visual.right - text_x - 2.).max(0.)),
             b.visual.bottom - b.visual.top,
         );
         self.text(
@@ -633,6 +637,59 @@ impl Renderer {
     ) -> Result<()> {
         self.fill(target, scene.rect, self.palette.surface, 1., 8.)?;
         self.header(target, view, scene, o)?;
+        if !view.empty {
+            let chats = scene.conversations.is_some();
+            let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
+            for (is_chat, label, action) in [
+                (
+                    false,
+                    if en { "Accounts" } else { "계정" },
+                    g::Target::Accounts,
+                ),
+                (
+                    true,
+                    if en { "Chats" } else { "대화" },
+                    g::Target::Conversations,
+                ),
+            ] {
+                let bounds = g::section_bounds(is_chat);
+                let left = bounds.left;
+                let width = bounds.right - bounds.left;
+                let active = chats == is_chat;
+                let mut font = style(12., true, 20.);
+                font.align = Align::Center;
+                if active || o.hover == Some(&action) || o.pressed == Some(&action) {
+                    self.fill(
+                        target,
+                        r(left, 6., width, 30.),
+                        self.palette.chips[0].0,
+                        1.,
+                        6.,
+                    )?;
+                }
+                if active {
+                    self.fill(
+                        target,
+                        r(left + 8., 34., width - 16., 2.),
+                        self.palette.accent,
+                        1.,
+                        1.,
+                    )?;
+                }
+                self.text(
+                    target,
+                    r(left, 11., width, 22.),
+                    label,
+                    font,
+                    if active {
+                        self.palette.accent
+                    } else {
+                        self.palette.text
+                    },
+                    1.,
+                )?;
+            }
+        }
         self.clip(target, scene.list, || self.list(target, view, scene, o))?;
         self.footer(target, scene, o)?;
         if let Some(popup) = &scene.popup {
@@ -686,6 +743,63 @@ impl Renderer {
         }
         Ok(())
     }
+    fn brand_icon(&self, target: &ID2D1RenderTarget) -> Result<()> {
+        use windows::Win32::Graphics::{
+            Direct2D::{
+                Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT},
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
+        let (mut dpi_x, mut dpi_y) = (96., 96.);
+        // SAFETY: both outputs are valid for the duration of the call.
+        unsafe { target.GetDpi(&mut dpi_x, &mut dpi_y) };
+        let scale = dpi_x / 96.;
+        let desired = 20. * scale;
+        let size = [16u32, 20, 24, 32, 40]
+            .into_iter()
+            .min_by_key(|&n| (n as f32 - desired).abs().round() as u32)
+            .unwrap_or(20);
+        let frame = crate::tray_icon::pixels::frame(size, self.palette.dark)
+            .expect("supported header icon size");
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.,
+            dpiY: 96.,
+        };
+        // Snap both edges to whole pixels. Only upscale past the largest frame.
+        let side = if desired > 40. {
+            desired.round()
+        } else {
+            size as f32
+        };
+        let start = |center: f32| (center * scale - side * 0.5).round() / scale;
+        let dest = bounds(r(start(25.), start(21.), side / scale, side / scale));
+        // SAFETY: frame has size * size pixels, four premultiplied bytes each.
+        // The bitmap stays on the creating render target and outlives the draw.
+        unsafe {
+            let bitmap = target.CreateBitmap(
+                D2D_SIZE_U {
+                    width: size,
+                    height: size,
+                },
+                Some(frame.as_ptr().cast()),
+                size * 4,
+                &props,
+            )?;
+            target.DrawBitmap(
+                &bitmap,
+                Some(&dest),
+                1.,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        Ok(())
+    }
     fn header(
         &self,
         target: &ID2D1RenderTarget,
@@ -694,11 +808,27 @@ impl Renderer {
         o: &RenderOptions<'_>,
     ) -> Result<()> {
         let p = self.palette;
+        self.brand_icon(target)?;
+        let b = &scene.header.dashboard;
+        if o.hover == Some(&b.target) || o.pressed == Some(&b.target) {
+            self.fill(target, b.visual, p.chips[0].0, 1., 6.)?;
+        }
+        let mut link = style(13., true, 20.);
+        link.align = Align::Trailing;
+        self.text(target, r(230., 11., 92., 20.), &b.label, link, p.accent, 1.)?;
+        self.icon(
+            target,
+            r(329., 14., 14., 14.),
+            "\u{e8a7}",
+            14.,
+            p.accent,
+            1.,
+        )?;
         self.text(
             target,
             scene.header.title,
             "quota-baton",
-            style(14., true, 20.),
+            style(17., true, 24.),
             p.text,
             1.,
         )?;
@@ -751,7 +881,7 @@ impl Renderer {
                     r(x, y, verdict_width, 18.),
                     verdict,
                     style(13., false, 18.),
-                    p.text,
+                    p.tone(summary.tone),
                     1.,
                 )?;
                 let detail_left = x + verdict_width + 12.;
@@ -804,14 +934,14 @@ impl Renderer {
         for (summary, area) in view.summaries.iter().zip(&scene.header.forecasts) {
             let mut s = style(12., false, 16.);
             s.wrap = Wrap::KeepAll;
-            self.text(target, *area, &summary.forecast_line, s, p.secondary, 1.)?;
+            self.text(target, *area, &summary.flyout_forecast, s, p.secondary, 1.)?;
         }
         if let Some(b) = scene.header.note {
             self.text(
                 target,
                 b,
                 if scene.core_ok {
-                    view.note.as_deref().unwrap_or("")
+                    view.note.as_deref().unwrap_or_else(|| v2::bar_key(view))
                 } else {
                     o.core_note
                         .unwrap_or(crate::i18n::static_text("코어 상태를 읽지 못했습니다"))
@@ -832,8 +962,121 @@ impl Renderer {
     ) -> Result<()> {
         let p = self.palette;
         let alpha = if scene.core_ok { 1. } else { 0.5 };
-        if let Some(login) = &scene.login {
-            return self.login(target, login, o);
+        if let Some(feed) = &scene.conversations {
+            let top = scene.list.top - scene.offset;
+            self.text(
+                target,
+                r(17., top + 10., 326., 29.),
+                &feed.title,
+                style(20., true, 28.),
+                p.text,
+                1.,
+            )?;
+            let mut note = style(12., false, 16.);
+            note.wrap = Wrap::KeepAll;
+            self.text(
+                target,
+                r(17., top + 39., 326., 33.),
+                &feed.subtitle,
+                note,
+                p.secondary,
+                1.,
+            )?;
+            for (index, item) in feed.items.iter().enumerate() {
+                let card = g::conversation_rect(scene, index);
+                let y = card.top;
+                let selected = g::Target::Conversation(item.id.clone());
+                if o.hover == Some(&selected) || o.pressed == Some(&selected) {
+                    self.overlay(target, card, 6., o.pressed == Some(&selected))?;
+                }
+                self.text(
+                    target,
+                    r(18., y + 6., 157., 25.),
+                    &item.name,
+                    style(17., true, 24.),
+                    p.text,
+                    1.,
+                )?;
+                let mut identity = style(12., false, 18.);
+                identity.align = Align::Trailing;
+                self.text(
+                    target,
+                    r(175., y + 8., 154., 19.),
+                    &item.identity,
+                    identity,
+                    p.secondary,
+                    1.,
+                )?;
+                self.icon(
+                    target,
+                    r(333., y + 11., 12., 12.),
+                    "\u{e76c}",
+                    12.,
+                    p.accent,
+                    1.,
+                )?;
+                self.text(
+                    target,
+                    r(18., y + 32., 324., 22.),
+                    &item.status,
+                    style(14., true, 21.),
+                    if item.waiting { p.warning } else { p.accent },
+                    1.,
+                )?;
+                self.text(
+                    target,
+                    r(18., y + 55., 324., 19.),
+                    &item.reason,
+                    style(13., false, 18.),
+                    p.secondary,
+                    1.,
+                )?;
+                self.text(
+                    target,
+                    r(18., y + 78., 324., 21.),
+                    &item.action,
+                    style(14., true, 20.),
+                    p.text,
+                    1.,
+                )?;
+                let mut note = style(13., false, 18.);
+                note.wrap = Wrap::KeepAll;
+                self.text(
+                    target,
+                    r(18., y + 100., 324., 37.),
+                    &item.note,
+                    note,
+                    p.secondary,
+                    1.,
+                )?;
+                self.fill(
+                    target,
+                    r(16., card.bottom - 1., 328., 1.),
+                    p.divider,
+                    1.,
+                    0.,
+                )?;
+            }
+            let y = top + 74. + feed.items.len() as f32 * g::CONVERSATION_HEIGHT;
+            self.fill(target, r(0., y, 360., 76.), p.footer, 1., 0.)?;
+            if scene.core_ok {
+                for (i, s) in view.summaries.iter().take(2).enumerate() {
+                    let y = y + 11. + i as f32 * 28.;
+                    self.text(
+                        target,
+                        r(18., y, 75., 20.),
+                        &s.provider_label,
+                        style(13., true, 19.),
+                        p.text,
+                        1.,
+                    )?;
+                    let mut a = style(13., false, 19.);
+                    a.align = Align::Trailing;
+                    let status = format!("{}  {}", s.verdict.text(), s.detail);
+                    self.text(target, r(93., y, 249., 20.), &status, a, p.secondary, 1.)?;
+                }
+            }
+            return Ok(());
         }
         if let Some(empty) = &scene.empty {
             self.text(
@@ -876,12 +1119,21 @@ impl Renderer {
                 .iter()
                 .find(|s| s.provider == section.provider);
             if section.provider != v2::EXCLUDED_GROUP_KEY {
+                let band = section.label;
+                let (fill, edge) = p.group(&section.provider);
+                self.fill(target, band, edge, alpha, 0.)?;
+                let inner = Rect {
+                    top: band.top + 1.,
+                    bottom: band.bottom - 1.,
+                    ..band
+                };
+                self.fill(target, inner, fill, alpha, 0.)?;
                 self.text(
                     target,
-                    r(16., section.label.top + 12., 328., 16.),
+                    r(16., band.top + 7., 328., 18.),
                     v2::provider_label(&section.provider),
-                    style(12., true, 16.),
-                    p.secondary,
+                    style(14., true, 18.),
+                    p.text,
                     alpha,
                 )?;
             }
@@ -891,6 +1143,25 @@ impl Renderer {
             for b in section.rows.iter().chain(&section.disabled_rows) {
                 if let Some(row) = account(view, &b.id) {
                     self.row(target, row, b, o, alpha)?;
+                    if b.disabled_slot || row.paid.is_some() {
+                        continue;
+                    }
+                    let action = match row.raw.user_state.as_str() {
+                        "active" => g::Target::Pause(row.raw.id.clone()),
+                        "paused" => g::Target::Resume(row.raw.id.clone()),
+                        _ => continue,
+                    };
+                    let pending = scene.core_ok
+                        && scene
+                            .targets
+                            .iter()
+                            .any(|t| t.target == action && !t.enabled);
+                    let area = g::pause_bounds(b);
+                    let resume = matches!(action, g::Target::Resume(_));
+                    if o.hover == Some(&action) || o.pressed == Some(&action) {
+                        self.overlay(target, area, 6., o.pressed == Some(&action))?;
+                    }
+                    self.pause_icon(target, area, resume, pending, alpha)?;
                 }
             }
             if let Some(b) = section.disclosure {
@@ -970,7 +1241,7 @@ impl Renderer {
             ([9., 9.], [11., 7.]),
             ([12., 12.], [13.5, 10.5]),
         ] {
-            self.dashboard_line(
+            self.line(
                 target,
                 [x + from[0], y + from[1]],
                 [x + to[0], y + to[1]],
@@ -1054,7 +1325,11 @@ impl Renderer {
             target,
             b.name,
             &row.name,
-            style(13., !disabled && b.compact_reason.is_none(), 18.),
+            if b.compact_reason.is_some() {
+                style(13., false, 18.)
+            } else {
+                style(15., !disabled, 20.)
+            },
             if disabled { p.secondary } else { p.text },
             alpha,
         )?;
@@ -1098,7 +1373,7 @@ impl Renderer {
         }
         if let (Some(chip), Some(rect)) = (&row.chip, b.chip) {
             let (bg, fg) = p.chip(chip.tone);
-            self.fill(target, rect, bg, alpha, 10.)?;
+            self.fill(target, rect, bg, alpha, 5.)?;
             self.text(
                 target,
                 r(rect.left + 8., rect.top, rect.right - rect.left - 16., 20.),
@@ -1123,8 +1398,11 @@ impl Renderer {
                     alpha,
                 )?;
             } else {
+                let mut label_width: f32 = 0.;
+                for line in &usage.lines {
+                    label_width = label_width.max(self.width(&line.window.label, 12, false)?);
+                }
                 for (line, boxes) in usage.lines.iter().zip(&b.usage_lines) {
-                    let label_width = self.width(&line.window.label, 12, false)?;
                     self.text(
                         target,
                         r(
@@ -1271,7 +1549,7 @@ impl Renderer {
             )?;
         }
         if let Some(button) = &b.reset_credit_action {
-            self.button(target, button, true, true, o)?;
+            self.button(target, button, false, true, o)?;
         }
         if let Some(button) = &b.button {
             let accent = row.action.as_ref().is_some_and(|a| a.accent);
@@ -1636,9 +1914,7 @@ impl Renderer {
         let credit = credit_id
             .and_then(|id| account(view, id))
             .and_then(|row| row.menu.credits_enable_confirmation.as_ref());
-        let title = if let Some(card) = &d.login_card {
-            card.title.as_str()
-        } else if let Some(title) = &d.title_text {
+        let title = if let Some(title) = &d.title_text {
             title.as_str()
         } else if d.reset_title {
             crate::i18n::static_text(
@@ -1662,37 +1938,7 @@ impl Renderer {
         };
         self.text(target, d.title, title, style(14., true, 20.), p.text, 1.)?;
         self.clip(target, d.body, || {
-            if let Some(card) = &d.login_card {
-                let mut top = d.body.top - d.body_offset;
-                if let Some(code) = &card.code {
-                    let mut code_style = style(20., true, 28.);
-                    code_style.wrap = Wrap::KeepAll;
-                    let code = self.wrap_tokens(code, 20, true)?;
-                    let metrics =
-                        self.text
-                            .measure(&code, bounds(r(0., 0., 288., 65536.)), code_style)?;
-                    let height = metrics.total_lines.max(1) as f32 * 40.;
-                    self.text(
-                        target,
-                        r(d.body.left, top, 288., height),
-                        &code,
-                        code_style,
-                        p.text,
-                        1.,
-                    )?;
-                    top += height;
-                }
-                let mut body_style = style(13., false, 20.);
-                body_style.wrap = Wrap::KeepAll;
-                self.text(
-                    target,
-                    r(d.body.left, top, 288., d.body_height.max(20.)),
-                    &self.takeover_wrap(&card.body)?,
-                    body_style,
-                    p.text,
-                    1.,
-                )?;
-            } else if let Some(body) = &d.takeover_body {
+            if let Some(body) = &d.takeover_body {
                 let mut s = style(13., false, 20.);
                 s.wrap = Wrap::KeepAll;
                 self.text(
@@ -1763,94 +2009,6 @@ impl Renderer {
         }
         Ok(())
     }
-    fn login(
-        &self,
-        target: &ID2D1RenderTarget,
-        b: &g::LoginBox,
-        o: &RenderOptions<'_>,
-    ) -> Result<()> {
-        let p = self.palette;
-        let title = crate::i18n::format(
-            "{0} 로그인",
-            &[(v2::provider_label(&b.provider)).to_string()],
-        );
-        self.text(target, b.title, &title, style(15., true, 20.), p.text, 1.)?;
-        let message = o.login.map_or(
-            crate::i18n::static_text("브라우저에서 로그인을 마치면 자동으로 완료됩니다."),
-            |l| l.message.as_str(),
-        );
-        let mut s = style(13., false, 20.);
-        s.wrap = Wrap::KeepAll;
-        self.text(target, b.status, message, s, p.text, 1.)?;
-        if let Some(countdown) = o.login.and_then(|l| l.countdown.as_deref()) {
-            self.text(
-                target,
-                b.countdown,
-                countdown,
-                style(12., false, 16.),
-                p.secondary,
-                1.,
-            )?;
-        }
-        let center = windows_numerics::Vector2 {
-            X: (b.ring.left + b.ring.right) / 2.,
-            Y: (b.ring.top + b.ring.bottom) / 2.,
-        };
-        let track = self.text.solid_brush(target, rgb(p.track, 1.))?;
-        let accent = self.text.solid_brush(target, rgb(p.accent, 1.))?;
-        unsafe {
-            target.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: center,
-                    radiusX: 7.,
-                    radiusY: 7.,
-                },
-                &track,
-                2.,
-                None,
-            )
-        };
-        let angle = o
-            .now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
-            .fract() as f32
-            * std::f32::consts::TAU;
-        for segment in 0..24 {
-            let point = |i: f32| {
-                let angle = angle + i * std::f32::consts::FRAC_PI_2 / 24.;
-                windows_numerics::Vector2 {
-                    X: center.X + 7. * angle.cos(),
-                    Y: center.Y + 7. * angle.sin(),
-                }
-            };
-            unsafe {
-                target.DrawLine(
-                    point(segment as f32),
-                    point(segment as f32 + 1.),
-                    &accent,
-                    2.,
-                    None,
-                )
-            };
-        }
-        for original in &b.buttons {
-            let mut button = original.clone();
-            if matches!(button.target, g::Target::LoginCopy) {
-                button.enabled = o.login.is_some_and(|l| l.copy_ready || l.retry);
-                if o.login.is_some_and(|l| l.retry) {
-                    button.label = crate::i18n::static_text("다시 시도").into();
-                }
-            }
-            // Open needs the same validated URL; an ended login offers Retry only.
-            if matches!(button.target, g::Target::LoginOpen) {
-                button.enabled = o.login.is_some_and(|l| l.copy_ready && !l.retry);
-            }
-            self.button(target, &button, false, false, o)?;
-        }
-        Ok(())
-    }
 }
 
 fn paid_remaining(fraction: f64) -> String {
@@ -1876,11 +2034,7 @@ fn menu_glyph(action: &g::MenuAction) -> &'static str {
         g::MenuAction::Disable | g::MenuAction::PaidDisable => "\u{e7e8}",
         g::MenuAction::Enable => "\u{e8fb}",
         g::MenuAction::Delete => "\u{e74d}",
-        g::MenuAction::OpenSettings | g::MenuAction::PaidSettings => "\u{e713}",
-        g::MenuAction::OpenDashboard => "\u{e9d9}",
-        g::MenuAction::OpenResetAutomation => "\u{e787}",
-        g::MenuAction::OpenConfig => "\u{e8a5}",
-        g::MenuAction::OpenLogs => "\u{e838}",
+        g::MenuAction::OpenAccount | g::MenuAction::PaidSettings => "\u{e713}",
         g::MenuAction::AddClaude | g::MenuAction::AddCodex | g::MenuAction::AddPaid => "\u{e710}",
         _ => "",
     }
@@ -1982,10 +2136,10 @@ mod n10_outside_note_render_tests {
         }
     }
 
-    /// Two accounts often differ only at the start of their names, so no chip
-    /// or folded reason may cut that part, in either language.
+    /// Two accounts with one label differ only by the ID in front of it, so no
+    /// chip or folded reason may cut that ID, in either language.
     #[test]
-    fn long_chips_keep_similar_account_names_apart() -> Result<()> {
+    fn long_chips_keep_same_label_accounts_apart() -> Result<()> {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         }
@@ -2029,11 +2183,11 @@ mod n10_outside_note_render_tests {
         for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
             crate::i18n::with_language(language, || -> Result<()> {
                 for (case, user_state, health, blocked) in &cases {
-                    let accounts: Vec<_> = [("cl-000001", "Team 1 · Research"), ("cl-000002", "Team 2 · Research")]
+                    let accounts: Vec<_> = ["cl-8a652c", "cl-8d41f3"]
                         .iter()
-                        .map(|(id, label)| {
+                        .map(|id| {
                             serde_json::json!({
-                                "id":id, "provider":"claude", "label":label, "plan":if *case == "free plan" { "free" } else { "max_20x" },
+                                "id":id, "provider":"claude", "label":"Research", "plan":if *case == "free plan" { "free" } else { "max_20x" },
                                 "user_state":user_state, "health":health, "active_sessions":1,
                                 "source":{"kind":"oauth"}, "reserve_5h":45, "reserve_blocked":blocked
                             })
@@ -2046,28 +2200,28 @@ mod n10_outside_note_render_tests {
                     p.expanded.insert(v2::EXCLUDED_GROUP_KEY.into(), true);
                     renderer.measure(&view, &mut p)?;
                     let scene = g::Scene::build(&view, p, 1200.);
-                    let boxes = scene.row("cl-000001").expect(case);
+                    let boxes = scene.row("cl-8a652c").expect(case);
                     let row = view
                         .sections
                         .iter()
                         .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
-                        .find(|r| r.raw.id == "cl-000001")
+                        .find(|r| r.raw.id == "cl-8a652c")
                         .expect(case);
                     let (size, bold) = if row.excluded_reason.is_some() {
                         (13, false)
                     } else {
-                        (13, true)
+                        (15, true)
                     };
                     let full = renderer.width(&row.name, size, bold)?;
-                    let start = renderer.width("Team 1 · R…", size, bold)?;
+                    let id = renderer.width("cl-8a652c · R…", size, bold)?;
                     let width = boxes.name.right - boxes.name.left;
                     println!(
-                        "{language:?} {case}: {:?} name {width:.0}/{full:.0} (start {start:.0}) plan {}",
+                        "{language:?} {case}: {:?} name {width:.0}/{full:.0} (id {id:.0}) plan {}",
                         row.chip.as_ref().map(|c| c.text.as_str()),
                         boxes.plan.is_some()
                     );
-                    assert_eq!(row.name, "Team 1 · Research", "{case}");
-                    if width < start {
+                    assert!(row.name.starts_with("cl-8a652c"), "{case}: {}", row.name);
+                    if width < id {
                         cut.push(format!("{language:?} {case}: {width} of {full}"));
                     }
                     if matches!(*case, "reserve" | "in use") {
@@ -2077,10 +2231,7 @@ mod n10_outside_note_render_tests {
                 Ok(())
             })?;
         }
-        assert!(
-            cut.is_empty(),
-            "names cut too short to tell apart: {cut:#?}"
-        );
+        assert!(cut.is_empty(), "names cut into the ID: {cut:#?}");
         Ok(())
     }
 
@@ -2219,7 +2370,6 @@ mod n10_outside_note_render_tests {
                         core_note: None,
                         last_success: None,
                         errors: &errors,
-                        login: None,
                         tooltip: None,
                         draw_window_border: false,
                     };
@@ -2350,7 +2500,7 @@ mod r19_immutable_metrics_tests {
         cases.extend(
             view.summaries
                 .iter()
-                .map(|s| (s.forecast_line.clone(), 312., 65536., false, true)),
+                .map(|s| (s.flyout_forecast.clone(), 312., 65536., false, true)),
         );
         for row in view
             .sections
@@ -2532,7 +2682,7 @@ mod r19_immutable_metrics_tests {
                 let input = serde_json::json!({"accounts":[{
                     "id":"sample-acct","provider":"codex","plan":"plus",
                     "label":"sample long account name ".repeat(8),
-                    "source":{"kind":"oauth"},"user_state":"paused",
+                    "source":{"kind":"oauth"},"user_state":"disabled",
                     "health":{"kind":"ready"},"allow_credits":false
                 }]})
                 .to_string();
@@ -2608,79 +2758,6 @@ mod r26_native_metrics_tests {
                             .all(|button| button.visual.top >= d.body.bottom
                                 && button.visual.bottom <= d.card.bottom)
                     );
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod r261_login_native_metrics_tests {
-    use super::*;
-    use crate::v2_session::login_flow::{Action, Card};
-    #[test]
-    fn native_login_code_url_and_long_identity_wrap_in_both_themes_and_languages() -> Result<()> {
-        for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
-            crate::i18n::with_language(language, || -> Result<()> {
-                for dark in [false, true] {
-                    let renderer = Renderer::new(dark)?;
-                    let view = v2::project("{\"accounts\":[]}", std::time::SystemTime::UNIX_EPOCH)
-                        .unwrap();
-                    let card = Card {
-                        title: crate::i18n::static_text("Codex 계정 추가").into(),
-                        body: format!(
-                            "{}\nhttps://auth.openai.com/codex/device\n{}",
-                            "synthetic-long-existing-account@example.invalid ".repeat(20),
-                            crate::i18n::static_text("브라우저에서 코드를 입력해 주세요.")
-                        ),
-                        code: Some("W".repeat(128)),
-                        actions: vec![
-                            (
-                                Action::CopyGuide,
-                                crate::i18n::static_text("안내문 복사").into(),
-                                true,
-                            ),
-                            (
-                                Action::Open,
-                                crate::i18n::static_text("인증 페이지 열기").into(),
-                                true,
-                            ),
-                            (
-                                Action::Change,
-                                crate::i18n::static_text("로그인 방법 변경").into(),
-                                true,
-                            ),
-                            (
-                                Action::Cancel,
-                                crate::i18n::static_text("취소").into(),
-                                true,
-                            ),
-                        ],
-                    };
-                    for cap in [240., 480., 800.] {
-                        let mut p = g::Presentation {
-                            overlay: g::Overlay::CodexLogin(card.clone()),
-                            ..Default::default()
-                        };
-                        renderer.measure(&view, &mut p)?;
-                        assert!(p.credits_body_lines > 12);
-                        let scene = g::Scene::build(&view, p, cap);
-                        let d = scene.dialog.unwrap();
-                        for button in d.buttons {
-                            assert!(
-                                renderer.width(&button.label, 13, false)?
-                                    <= button.visual.right - button.visual.left - 8.
-                            );
-                        }
-                        for line in renderer
-                            .wrap_tokens(card.code.as_ref().unwrap(), 20, true)?
-                            .split('\n')
-                        {
-                            assert!(renderer.width(line, 20, true)? <= 288.);
-                        }
-                    }
                 }
                 Ok(())
             })?;

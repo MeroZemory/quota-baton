@@ -22,6 +22,7 @@ pub mod admin_state;
 pub mod admin_takeover;
 pub use admin_account::{AdminAccount, AdminSubscription};
 pub mod admin_warning;
+pub mod consumption;
 pub mod history_response;
 pub mod native_reset;
 pub mod reset_automation;

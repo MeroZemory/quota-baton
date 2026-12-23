@@ -1,6 +1,6 @@
 # Synthetic full-workflow smoke. No real registry, user PATH, or process mutation.
 [CmdletBinding()]
-param([string]$EvidenceDir = 'C:/_projects/SampleUser/quota-baton/.sandbox/reports/R17.1-evidence/upgrade/pwsh')
+param([string]$EvidenceDir = (Join-Path $PSScriptRoot '../.work/R17.1-evidence/upgrade/pwsh'))
 $ErrorActionPreference = 'Stop'
 # Resolve built-ins while the real process module lookup environment is intact.
 foreach ($fixtureModuleName in @('Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Security', 'Microsoft.PowerShell.Management')) {
@@ -13,7 +13,7 @@ $installer = Join-Path $project 'install.ps1'
 $uninstaller = Join-Path $project 'uninstall.ps1'
 $EvidenceDir = [IO.Path]::GetFullPath($EvidenceDir)
 [void][IO.Directory]::CreateDirectory($EvidenceDir)
-$fixture = Join-Path $project ('.sandbox/installer-upgrade-' + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $project ('.work/installer-upgrade-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixture)
 $saved = @{}
 foreach ($name in @('USERPROFILE','LOCALAPPDATA','APPDATA','QB_HOME','PATH','PATHEXT','TEMP','TMP')) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -94,6 +94,7 @@ function MockCli([string[]]$Arguments, [string]$Executable) {
 function CopyFixturePayload([string]$source, [string]$destination) {
     [void](Contained $source); [void](Contained $destination)
     if ($scenario.Failure -eq 'swap' -and $destination.EndsWith('quota-baton-tray.exe')) { throw 'synthetic tray copy failure' }
+    if ($scenario.Failure -eq 'swap-app' -and $destination.EndsWith('quota-baton-app.exe')) { throw 'synthetic app copy failure' }
     [IO.File]::Copy($source, $destination)
 }
 function Get-CimInstance {
@@ -183,9 +184,9 @@ function Invoke-FixtureScript([string]$path, [hashtable]$parameters, [switch]$Pl
                 elseif ($member -eq 'SetEnvironmentVariable') { $replacement='(SetMockUserPath ' + $node.Arguments[1].Extent.Text + ')' }
             }
             if ($expression -eq '[IO.File]' -and $member -eq 'Copy' -and $node.Arguments[0].Extent.Text -eq '$staged') { $replacement='(CopyFixturePayload $staged $destination)' }
-        } elseif ($node.InvocationOperator -eq 'Ampersand' -and $node.CommandElements[0].Extent.Text -eq '$exe') {
-            if ($node.Extent.Text -match 'unwire --apply') { $replacement="MockCli @('unwire','--apply')" }
-            elseif ($node.Extent.Text -match '@Arguments') { $replacement='MockCli $Arguments $exe' }
+        } elseif ($node.InvocationOperator -eq 'Ampersand' -and $node.CommandElements[0].Extent.Text -in @('$exe','$program')) {
+            # InvokeSettingsScriptCli is the only place either script runs the CLI.
+            if ($node.Extent.Text -ceq '& $program @arguments') { $replacement='MockCli $arguments $program' }
             else { throw ('Unexpected direct native invocation: ' + $node.Extent.Text) }
         }
         if ($null -ne $replacement) { $edits.Add([pscustomobject]@{ Start=$node.Extent.StartOffset; End=$node.Extent.EndOffset; Text=$replacement }) }
@@ -206,9 +207,9 @@ function Invoke-FixtureScript([string]$path, [hashtable]$parameters, [switch]$Pl
 function New-Scenario([string]$name, [string]$failure='') {
     $directory=Join-Path $fixture $name
     [void][IO.Directory]::CreateDirectory($directory)
-    foreach ($name in @('quota-baton.exe','quota-baton-tray.exe')) { [IO.File]::WriteAllText((Join-Path $directory $name), 'old:' + $name) }
+    foreach ($name in @('quota-baton.exe','quota-baton-tray.exe','quota-baton-app.exe')) { [IO.File]::WriteAllText((Join-Path $directory $name), 'old:' + $name) }
     $checkHome = if ($env:QB_HOME) { $env:QB_HOME } else { Join-Path $env:LOCALAPPDATA 'quota-baton' }
-    $state=[pscustomobject]@{ Install=$directory; Exe=(Join-Path $directory 'quota-baton.exe'); Tray=(Join-Path $directory 'quota-baton-tray.exe'); CheckHome=([IO.Path]::GetFullPath($checkHome)); Failure=$failure; UserPath='C:\synthetic-unrelated'; Targets=$realTargets; InputPath=$env:PATH; InputPathExt=$env:PATHEXT; InputPathExtPresent=(Test-Path Env:PATHEXT); LockedPath=$null; LockHandle=$null; LockReleased=$false; NextPid=100; Events=(New-Object 'System.Collections.Generic.List[string]'); Processes=(New-Object 'System.Collections.Generic.List[object]') }
+    $state=[pscustomobject]@{ Install=$directory; Exe=(Join-Path $directory 'quota-baton.exe'); Tray=(Join-Path $directory 'quota-baton-tray.exe'); App=(Join-Path $directory 'quota-baton-app.exe'); CheckHome=([IO.Path]::GetFullPath($checkHome)); Failure=$failure; UserPath='C:\synthetic-unrelated'; Targets=$realTargets; InputPath=$env:PATH; InputPathExt=$env:PATHEXT; InputPathExtPresent=(Test-Path Env:PATHEXT); LockedPath=$null; LockHandle=$null; LockReleased=$false; NextPid=100; Events=(New-Object 'System.Collections.Generic.List[string]'); Processes=(New-Object 'System.Collections.Generic.List[object]') }
     $state.Processes.Add([pscustomobject]@{ ProcessId=10; ExecutablePath=$state.Exe; CreationDate='old-core' })
     $state.Processes.Add([pscustomobject]@{ ProcessId=11; ExecutablePath=$state.Tray; CreationDate='old-tray' })
     $state.Processes.Add([pscustomobject]@{ ProcessId=999; ExecutablePath='C:\unrelated\quota-baton.exe'; CreationDate='unrelated' })
@@ -254,7 +255,7 @@ try {
     }
     $env:PATH=$herdrBin+';'+$npmBin
     $payload=Join-Path $fixture 'payload'; [void][IO.Directory]::CreateDirectory($payload)
-    foreach ($name in @('quota-baton.exe','quota-baton-tray.exe')) { [IO.File]::WriteAllText((Join-Path $payload $name),'new:'+$name) }
+    foreach ($name in @('quota-baton.exe','quota-baton-tray.exe','quota-baton-app.exe')) { [IO.File]::WriteAllText((Join-Path $payload $name),'new:'+$name) }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip=Join-Path $fixture 'release.zip'; [IO.Compression.ZipFile]::CreateFromDirectory($payload,$zip)
     [IO.File]::WriteAllText(($zip+'.sha256'),(Get-FileHash -LiteralPath $zip).Hash)
@@ -503,6 +504,44 @@ try {
         $locked.Dispose(); $script:locked=$null
         Write-Host 'Expected locked uninstall refusal recorded; no partial-install retry attempted.'
     }
+    Case 'app-window-is-replaced-closed-rolled-back-and-removed' {
+        $scenario=New-Scenario 'app-upgrade'
+        $scenario.Processes.Add([pscustomobject]@{ProcessId=15;ExecutablePath=$scenario.App;CreationDate='old-app'})
+        $refused=$false
+        try { Invoke-FixtureScript $installer @{ZipPath=$zip;InstallDir=$scenario.Install;Yes=$true;Lang='en';NoStart=$true} } catch { $refused=$_.Exception.Message -match 'NoStart: installed processes are running' }
+        Assert $refused 'NoStart ignored running processes'
+        Invoke-FixtureScript $installer @{ZipPath=$zip;InstallDir=$scenario.Install;Yes=$true;Lang='en'}
+        Assert ([IO.File]::ReadAllText($scenario.App) -eq 'new:quota-baton-app.exe') 'App was not replaced'
+        $backup=@(Get-ChildItem -LiteralPath $scenario.Install -Filter 'quota-baton-app.exe.old-*')
+        Assert ($backup.Count -eq 1 -and [IO.File]::ReadAllText($backup[0].FullName) -eq 'old:quota-baton-app.exe') 'App rollback half missing'
+        Assert ($scenario.Events.Contains('stop:quota-baton-app.exe')) 'Open app window kept running the old image'
+        Assert (@($scenario.Events | Where-Object { $_ -match '^start:quota-baton-app' }).Count -eq 0) 'Installer opened the app window'
+        # The pair of an older generation goes with its app half.
+        [IO.File]::WriteAllText((Join-Path $scenario.Install 'quota-baton-app.exe.old-200101010000000000000'),'old rollback')
+        Invoke-FixtureScript $installer @{ZipPath=$zip;InstallDir=$scenario.Install;Yes=$true;Lang='en'}
+        Assert (@(Get-ChildItem -LiteralPath $scenario.Install -Filter 'quota-baton-app.exe.old-*').Count -eq 1) 'App rollback generations pile up'
+        $scenario.Processes.Add([pscustomobject]@{ProcessId=16;ExecutablePath=$scenario.App;CreationDate='app'})
+        Invoke-FixtureScript $uninstaller @{InstallDir=$scenario.Install;Lang='en'}
+        Assert (@($scenario.Processes | Where-Object { $_.ProcessId -eq 16 }).Count -eq 0) 'Uninstall left the app running'
+        Assert (-not (Test-Path -LiteralPath $scenario.Install)) 'Uninstall left the app installed'
+
+        $scenario=New-Scenario 'app-swap-failure' 'swap-app'
+        $failed=$false
+        try { Invoke-FixtureScript $installer @{ZipPath=$zip;InstallDir=$scenario.Install;Yes=$true;Lang='en'} } catch { $failed=$_.Exception.Message -match 'synthetic app copy failure' }
+        Assert $failed 'App swap failure injection did not execute'
+        foreach ($name in @('quota-baton.exe','quota-baton-tray.exe','quota-baton-app.exe')) { Assert ([IO.File]::ReadAllText((Join-Path $scenario.Install $name)) -eq ('old:'+$name)) "App copy failure did not restore $name" }
+    }
+    Case 'package-without-app-window-retires-the-installed-one' {
+        $older=Join-Path $fixture 'older'; [void][IO.Directory]::CreateDirectory($older)
+        foreach ($name in @('quota-baton.exe','quota-baton-tray.exe')) { [IO.File]::WriteAllText((Join-Path $older $name),'new:'+$name) }
+        $olderZip=Join-Path $fixture 'older.zip'; [IO.Compression.ZipFile]::CreateFromDirectory($older,$olderZip)
+        [IO.File]::WriteAllText(($olderZip+'.sha256'),(Get-FileHash -LiteralPath $olderZip).Hash)
+        $scenario=New-Scenario 'app-downgrade'
+        Invoke-FixtureScript $installer @{ZipPath=$olderZip;InstallDir=$scenario.Install;Yes=$true;Lang='en'}
+        Assert (-not (Test-Path -LiteralPath $scenario.App)) 'Newer app stayed beside an older core'
+        Assert (@(Get-ChildItem -LiteralPath $scenario.Install -Filter 'quota-baton-app.exe.old-*').Count -eq 1) 'Retired app was not kept for rollback'
+        Assert ([IO.File]::ReadAllText($scenario.Tray) -eq 'new:quota-baton-tray.exe') 'Older package was not installed'
+    }
     Case 'late-setup-failure-finally-restores-tray' {
         $scenario=New-Scenario 'late-failure' 'late'
         $failed=$false
@@ -577,7 +616,7 @@ try {
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $EvidenceDir 'result.json') -Encoding UTF8
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name,$saved[$name],'Process') }
     Stop-Transcript | Out-Null
-    $sandbox=[IO.Path]::GetFullPath((Join-Path $project '.sandbox')).TrimEnd('\')+'\'
+    $sandbox=[IO.Path]::GetFullPath((Join-Path $project '.work')).TrimEnd('\')+'\'
     Assert (([IO.Path]::GetFullPath($fixture)).StartsWith($sandbox,[StringComparison]::OrdinalIgnoreCase)) 'Unsafe fixture cleanup'
     Remove-Item -LiteralPath $fixture -Recurse -Force
 }

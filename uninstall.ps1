@@ -61,8 +61,8 @@ if (Test-Path -LiteralPath $InstallDir) {
     if (-not (Test-Path -LiteralPath $exe)) { Fail (Korean 'm5') 'Cannot unwire: installed quota-baton.exe is missing; installation retained.' }
     & $exe unwire --apply
     if ($LASTEXITCODE -ne 0) { Fail (Korean 'm6') 'Unwire failed; installation retained.' }
-    # Tray first, including our renamed rollback images. Never kill by image name.
-    foreach ($name in @('quota-baton-tray.exe', 'quota-baton.exe')) {
+    # Tray first (it opens the app and starts the core), including our renamed rollback images. Never kill by image name.
+    foreach ($name in @('quota-baton-tray.exe', 'quota-baton-app.exe', 'quota-baton.exe')) {
         $paths = @((Join-Path $InstallDir $name)) + @(Get-ChildItem -LiteralPath $InstallDir -File | Where-Object { $_.Name -match ('^' + [regex]::Escape($name) + '\.old-(?:\d{21}|\d{8}-\d{6})$') } | ForEach-Object { $_.FullName })
         $processes = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'quota-baton%'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath -in $paths })
         foreach ($process in $processes) {
@@ -85,6 +85,13 @@ $entries = @($userPath -split ';')
 $kept = @($entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\', '/') -ine $InstallDir })
 if ($kept.Count -ne $entries.Count) { [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User') }
 if ($RemoveData) {
-    if ((($null -eq $PSCmdlet -and -not $WhatIfPreference) -or ($null -ne $PSCmdlet -and $PSCmdlet.ShouldProcess($dataDir, (Message (Korean 'm13') 'Remove quota-baton account data')))) -and (Test-Path -LiteralPath $dataDir)) { Remove-Item -LiteralPath $dataDir -Recurse -Force }
+    if ((($null -eq $PSCmdlet -and -not $WhatIfPreference) -or ($null -ne $PSCmdlet -and $PSCmdlet.ShouldProcess($dataDir, (Message (Korean 'm13') 'Remove quota-baton account data')))) -and (Test-Path -LiteralPath $dataDir)) {
+        # The app window's browser processes keep files open for a moment after the window is stopped.
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (Test-Path -LiteralPath $dataDir) {
+            try { Remove-Item -LiteralPath $dataDir -Recurse -Force }
+            catch { if ([DateTime]::UtcNow -gt $deadline) { throw }; Start-Sleep -Milliseconds 200 }
+        }
+    }
 } else { Say "$(Korean 'm14') $(Korean 'm15') $(Korean 'm16'): $dataDir" "Account data kept: $dataDir" }
 Say (Korean 'm17') 'Uninstall complete.'

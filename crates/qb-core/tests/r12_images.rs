@@ -343,6 +343,60 @@ async fn eligible_known_paid_only_and_real_credentials() {
     assert_eq!(h.state.bindings.count(), 0);
 }
 
+/// 2026-12-23: `prolite` and `promax` were missing from a private plan list, so
+/// a usable account was skipped and the client was told to wait for a reset.
+#[tokio::test]
+async fn every_paid_plan_takes_image_requests() {
+    for plan in [
+        "go",
+        "plus",
+        "pro",
+        "prolite",
+        "promax",
+        "team",
+        "business",
+        "enterprise",
+        "edu",
+    ] {
+        let h = Harness::new(&[Some(plan)], false).await;
+        h.fake
+            .state
+            .push(ScriptedResponse::json(StatusCode::OK, "{\"data\":[]}"));
+        let response = h.request(GENERATE, "{}").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{plan}");
+        assert_eq!(h.fake.state.requests().len(), 1, "{plan}");
+    }
+    let h = Harness::new(&[Some("not_a_plan")], false).await;
+    Harness::code(
+        h.request(GENERATE, "{}").send().await.unwrap(),
+        StatusCode::BAD_REQUEST,
+        "image_generation_no_eligible_account",
+    )
+    .await;
+    assert!(h.fake.state.requests().is_empty());
+}
+
+#[tokio::test]
+async fn every_pro_tier_is_a_last_resort_for_images() {
+    for plan in ["pro", "prolite", "promax"] {
+        // Equal tiers fall back to the account ID, so surround the ordinary one.
+        let h = Harness::new(&[Some(plan), Some(plan), Some("plus"), Some(plan)], false).await;
+        let ordinary = h.store.load(&h.ids()[2]).unwrap();
+        h.fake
+            .state
+            .push(ScriptedResponse::json(StatusCode::OK, "{\"data\":[]}"));
+        let response = h.request(GENERATE, "{}").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{plan}");
+        let requests = h.fake.state.requests();
+        assert_eq!(requests.len(), 1, "{plan}");
+        assert_eq!(
+            requests[0].headers["authorization"],
+            format!("Bearer {}", h.store.tokens(&ordinary).unwrap().access_token),
+            "{plan}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn free_unknown_paused_drain_relogin_and_expired_are_excluded() {
     let h = Harness::new(

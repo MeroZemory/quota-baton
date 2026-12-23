@@ -2,8 +2,6 @@
 
 use qb_tray::client;
 #[cfg(windows)]
-mod dashboard_persistence;
-#[cfg(windows)]
 mod notices;
 #[cfg(windows)]
 mod theme;
@@ -18,7 +16,7 @@ use qb_tray::{parse_state_at, render_png};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "quota-baton-tray")]
+#[command(name = "quota-baton-tray", after_long_help = include_str!("../LICENSE-Lucide"))]
 #[command(group(clap::ArgGroup::new("render_mode").args(["render_png", "render_snapshot"])))]
 struct Args {
     /// Render a deterministic review image and exit.
@@ -31,7 +29,7 @@ struct Args {
     out: Option<std::path::PathBuf>,
     #[arg(long, default_value = "ko", requires = "render_snapshot", value_parser = ["ko", "en"])]
     lang: String,
-    #[arg(long, default_value = "overview", requires = "render_snapshot", value_parser = ["overview", "usage", "events", "flyout", "menu"])]
+    #[arg(long, default_value = "flyout", requires = "render_snapshot", value_parser = ["flyout", "accounts", "chats", "menu"])]
     view: String,
     #[arg(long, default_value = "1280x800", requires = "render_snapshot")]
     size: String,
@@ -45,8 +43,7 @@ struct Args {
     now: Option<String>,
     #[arg(long, requires = "render_png")]
     expand_disabled: bool,
-    /// Review state to paint: list, menu:<id>, confirm-delete:<id>, login:claude,
-    /// or login:codex.
+    /// Review state to paint: list, menu:<id>, or confirm-delete:<id>.
     #[arg(long, default_value = "list", requires = "render_png")]
     state: String,
     #[arg(long, requires = "no_supervise", conflicts_with = "open_flyout_live")]

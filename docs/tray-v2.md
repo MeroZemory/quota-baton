@@ -13,7 +13,7 @@ All sizes are DIPs at 100 % scale; multiply by the monitor scale. Coordinates ar
 ## 1. Theme
 
 - **Config key.** Add `[tray] theme = "light" | "dark" | "system"` to `config.toml`. The default is `"light"`. The tray reads it at startup and again when the file changes (the same watcher as the other config, or the next flyout open).
-  - `system` follows `AppsUseLightTheme`.
+  - `system` follows `AppsUseLightTheme` for app surfaces. The notification icon and the app window’s taskbar icon follow `SystemUsesLightTheme` (the app window when it opens or its theme changes), falling back to the app registry value when unavailable. The caption icon follows the window theme.
   - An unknown value means `light`, with one warn log line.
 - Apply theme changes from the **Theme** row in **All settings** to open windows immediately.
 
@@ -43,31 +43,31 @@ All sizes are DIPs at 100 % scale; multiply by the monitor scale. Coordinates ar
 
 ## 3. Colour tokens
 
-The light theme is the default. The dark theme applies only on opt-in. Contrast is WCAG 2.x against the background the token sits on.
+The light theme is the default. The dark theme applies only on opt-in. The values below follow `v2_colors::Palette`.
 
 | Token | Light | Dark | Notes |
 |---|---|---|---|
-| surface | #FFFFFF | #202020 | |
-| surface-footer | #F7F7F7 | #1B1B1B | footer |
-| popup | #FFFFFF | #2C2C2C | menus, tooltips, dialog |
-| border (`DWMWA_BORDER_COLOR`) | #D9D9D9 | #3A3A3A | |
-| popup-border, menu separator | #D4D4D4 | #474747 | |
-| text | #1A1A1A | #F3F3F3 | 17.4:1 / 14.7:1 |
-| secondary | #5F6368 | #A8A8A8 | 6.05:1 on white, 5.65:1 on footer / 6.9:1 |
-| text-disabled | #A3A3A3 | #727272 | disabled controls only, never for information |
-| divider | #EBEBEB | #313131 | |
-| track | #E3E6EA | #3A3A3A | bar background |
-| bar-ok / bar-low / bar-crit | #2E7D32 / #B7791F / #C42B1C | #5DBB63 / #E0A84A / #EF6F61 | bar-ok green (user, 2026-10-19: remaining bars go green → amber → red as they drain). Bars are non-text, and the number is always printed next to them. |
-| bar-paused | #A3A3A3 | #727272 | |
-| dot-ok / dot-warn / dot-bad / dot-off | #2C7A4B / #B7791F / #C42B1C / #8A8F95 | #6CCB8F / #E0A84A / #EF6F61 / #8A8A8A | Each dot always has a verdict word next to it. |
-| chip-use bg/fg | #E8F1FB / #005FB8 | #1D3346 / #60CDFF | 5.5:1 / 7.2:1 |
-| chip-warn bg/fg | #FBF0DC / #8A560A | #3D2F14 / #E8B864 | 5.4:1 / 7.1:1 |
-| chip-bad bg/fg | #FCEBE9 / #B42318 | #432020 / #F08A80 | 5.7:1 / 5.9:1 |
-| chip-off bg/fg | #EEF0F2 / #50555B | #2E2E2E / #B5B5B5 | 6.6:1 |
-| warn-text / bad-text | #8A560A / #B42318 | #E8B864 / #F08A80 | 6.2:1 / 6.6:1 on white |
-| accent / on-accent | #005FB8 / #FFFFFF | #60CDFF / #000000 | 6.3:1 |
-| btn-bg / btn-border | #FBFBFB / #D1D1D1 | #2D2D2D / #3D3D3D | |
-| check-border | #8A8A8A | #9A9A9A | |
+| surface | #FFFFFF | #182635 | |
+| surface-footer | #F3F6FA | #121D29 | footer |
+| popup | #FFFFFF | #1C3042 | menus, tooltips, dialog |
+| border (`DWMWA_BORDER_COLOR`) | #CBD7E2 | #354B5F | |
+| popup-border, menu separator | #BDCDDD | #4B6276 | |
+| text | #16293B | #F0F5FA | |
+| secondary | #4A6174 | #B2C6D8 | |
+| text-disabled | #8496A7 | #8096AA | disabled controls only, never for information |
+| divider | #E1E9F0 | #304459 | |
+| track | #DFE8EF | #354B5F | bar background |
+| bar-ok / bar-low / bar-crit | #08786E / #A96509 / #C03832 | #4AC7B4 / #EFB655 / #FF8076 | bar-ok green (user, 2026-10-19: remaining bars go green → amber → red as they drain). Bars are non-text, and the number is always printed next to them. |
+| bar-paused | #8496A7 | #8096AA | |
+| dot-ok / dot-warn / dot-bad / dot-off | #08786E / #A96509 / #C03832 / #6C8296 | #52D6BD / #EFB655 / #FF8076 / #8B9EAF | Each dot always has a verdict word next to it. |
+| chip-use bg/fg | #E3EFFF / #1557BD | #1E4062 / #89C1FF | |
+| chip-warn bg/fg | #FFF0D2 / #86500A | #493719 / #F7C16A | |
+| chip-bad bg/fg | #FFEBE9 / #AE2C26 | #532C33 / #FFADA6 | |
+| chip-off bg/fg | #EDF2F7 / #44596E | #2A3B4D / #C3D1DF | |
+| warn-text / bad-text | #86500A / #AE2C26 | #F7C16A / #FFADA6 | |
+| accent / on-accent | #1557BD / #FFFFFF | #89C1FF / #000000 | |
+| btn-bg / btn-border | #F8FAFD / #C4D1DD | #24384A / #4A6279 | |
+| check-border | #8B9EAF | #A4B9CD | |
 | hover overlay | #000000 @ 4.5 % | #FFFFFF @ 6 % | |
 | pressed overlay | #000000 @ 3 % | #FFFFFF @ 4 % | |
 | focus-outer / focus-inner | #000000 / #FFFFFF | #FFFFFF / #000000 | |
@@ -85,21 +85,29 @@ The light theme is the default. The dark theme applies only on opt-in. Contrast 
 - **Shape.** Width 360. Corners `DWMWCP_ROUND`. The DWM border is the border token, with the system shadow. The background is surface, solid.
 - **Height.** Height = header + list + 8 (list bottom padding) + 48 (footer). It is capped at 80 % of the work area. Past the cap only the list scrolls, and the header and footer stay fixed. Draw the overlay scroll thumb as in the old spec §3.
 - **Anchor.** The bottom edge stays above the taskbar, so a height change moves the top edge.
-- **Order freeze.** While the flyout is open, do not reorder rows or collapse an expanded disclosure on data updates. Values update in place. A new account appears at the end of its section, and sorting is applied on the next open. This avoids rows jumping under the pointer.
+- **Order freeze.** While the flyout is open, do not reorder rows or collapse an expanded disclosure on data updates. Values update in place. A new account appears at the end of its section, and the next open retains the order for surviving IDs in the same group. This avoids rows jumping under the pointer.
 
-## 5. Header (fixed, not scrolling)
+## 5. Header and views
+
+The flyout opens on Accounts. It restores the visible account and position when possible, including after a visit to Chats. An account notification opens the corresponding row. A summary notification starts at the top. Opening a menu does not switch the underlying view.
+
+The header switches between Accounts and Chats when accounts are present. Chats lists conversations waiting now, then today's recorded reassignments. If neither applies, it shows recent conversations. A recorded reassignment never confirms delivery or a reply. Everything beyond the tray opens in the app window (`qb-app`), at the place the action names: an account, a key, a conversation, adding or signing in again, or a section of Settings.
+
+In the account view, Pause and Resume use a fixed 34 × 32 DIP target beside the row menu. Two bars pause the account. A triangle resumes the account. Hover, keyboard focus and accessibility names describe the action. The row menu retains these actions and the distinct controls for stopping new assignments and disabling the account. The account layout below also applies on startup when there are no accounts.
+
+### 5.1 Account header (fixed, not scrolling)
 
 ```
 y 0   ┌ title row, 40 high: padding 12 top, 16 left; "quota-baton" line box y 12–32
       ├ [core banner, 28, only when the core is unreachable or unhealthy]
-      ├ summary line "Claude", 28
-      ├ summary line "Codex", 28
-      ├ [note line, 20, only when a provider is "사용 불가"]
+      ├ Claude summary, 28, then forecast (at least 32) and 6 gap
+      ├ Codex summary, 28, then forecast (at least 32) and 6 gap
+      ├ bar key or alert, 20
       ├ 8 padding
       └ 1 DIP divider, full width (x 0–360), divider token
 ```
-- Overview fixture: 40 + 28 + 28 + 20 + 8 + 1 = 125.
-- With no accounts at all (§10), the summary lines and the padding are omitted, so the header is 41.
+- Accounts with two short forecasts use 40 + 2 × (28 + 32 + 6) + 20 + 8 + 1 = 201. Longer forecasts wrap. A change between one and two lines preserves the first account’s position.
+- The empty view (§10) and the inline login omit account summaries, forecasts, the key and padding. The header is 41. A disconnected core retains its 97-DIP header. Keep all three login actions visible even at a 360-DIP height cap.
 
 ### 5.1 Summary line (one per provider, always Claude then Codex)
 
@@ -125,7 +133,7 @@ y 0   ┌ title row, 40 high: padding 12 top, 16 left; "quota-baton" line box y 
   - **Several in use**: `<name of the one with most active_sessions> 외 N개 사용 중`.
   - **None in use**: `계정 N개 준비됨`, where N is the number of eligible accounts.
 - **To-do count N.** The number of the provider's rows in the **needs-action** group (§6.2, red chips). Optional fixes ("켜기", "크레딧으로 계속") are not counted.
-- **Note line.** It is shown when at least one provider has verdict 5. The text is "사용 불가인 동안 새 요청은 오류로 끝납니다.", at x 32 (aligned with the provider names), 12/16 secondary.
+- **Note line.** At x 32 explain the white time reference and, when present, the amber reserve. If the core state calls for an availability warning, replace the key with the warning in the same slot.
 - **Core banner.** It replaces the two summary lines and the note.
   - **When.** The core is unreachable, or `/health` reports false.
   - **Banner line.** 28 high: "코어에 연결할 수 없습니다" in 13/18 bad-text.
@@ -160,10 +168,10 @@ Derive one display state per active or paused account. The first matching row wi
 | 11 | `drain=true` | 새 대화 안 받음 (off) | ready | none |
 | 12 | otherwise (ready, idle) | **no chip** | ready | none, or pacing |
 
-- **Reserve reached (D41).** When `reserve_blocked=true` and the row would be 10, 11 or 12 (in use, draining or idle), the chip is 예약분 도달 / Reserve reached (warn) and a note line under the name reads 새 요청 안 받음 · 예약분 / No new requests · Reserve followed by the reserved percentages; the group is unchanged. The chip stays short so the account name fits beside it. Rows 1–9 keep their own chip: an error, credit, pause, limit or auth chip says more than the reserve. On a usage bar whose account window has an enabled reserve (`reserve_5h` for windows up to five hours, `reserve_7d` otherwise; model windows have none), draw a reserve tick at the reserve's remaining percentage: the pace marker's shape (a 2 DIP tick with a dark 1 DIP outline, 3 DIP above and below the bar) filled with warn-text instead of white, so it shows on the track and on every fill. The pace marker is drawn after it. Colour the bar at least Low once remaining is at or below the reserve.
+- **Reserve reached (D41).** When `reserve_blocked=true` and the row would be 10, 11 or 12 (in use, draining or idle), the chip is 예약분 도달 / Reserve reached (warn) and the reserve line under the name starts with 새 요청 안 받음 / No new requests instead of 새 요청 중단 기준 / New request cutoff; the group is unchanged. The chip stays short so the account name fits beside it. Rows 1–9 keep their own chip: an error, credit, pause, limit or auth chip says more than the reserve. On a usage bar whose account window has an enabled reserve (`reserve_5h` for windows up to five hours, `reserve_7d` otherwise; model windows have none), draw a reserve tick at the reserve's remaining percentage: the pace marker's shape (a 2 DIP tick with a dark 1 DIP outline, 3 DIP above and below the bar) filled with warn-text instead of white, so it shows on the track and on every fill. The pace marker is drawn after it. Colour the bar at least Low once remaining is at or below the reserve.
 - **Snapshots.** `quota-baton debug snapshot` keeps `reserve_5h`, `reserve_7d` and `reserve_blocked` for each account, so `--render-snapshot` shows the chip and the ticks.
 - **Model-scoped coolings.** They never produce a chip. They appear only in the menu info block.
-- **Sort order.** Sort by group: in-use, then needs-action, then ready, then waiting, then paused.
+- **Initial sort order.** Before the first display, sort by group: in-use, then needs-action, then ready, then waiting, then paused.
   - **Waiting** rows are ordered by soonest `health.until`.
   - **Other groups** are ordered by name.
 - **Disabled accounts** never appear here. They go under the disclosure (§6.6).
@@ -193,7 +201,7 @@ Overview fixture heights:
 3. **Name** at x 16, 13/18 600.
 4. **Plan** 6 after the name, 12/16 secondary. It is hidden when unknown.
 
-- **Rule.** The chip never shrinks. The plan is left out when it would cut the name below 150 (about 20 characters); the row menu always lists it. Otherwise the name is trimmed and keeps at least 8 to the chip. Folded rows follow the same rule with their reason text.
+- **Rule.** The chip never shrinks. The plan is left out when it would cut the name below 150 (an account ID and a short label); the row menu always lists it. Otherwise the name is trimmed and keeps at least 8 to the chip. Folded rows follow the same rule with their reason text.
 - **Name.** Use `label` when it is set. Otherwise use the local part of `email`. If two accounts of the same provider share the local part, show the full email for both. If there is no email, show "이름 없는 계정".
 - **Plan labels.**
   - **Claude**: `pro` → Pro, `max_5x` → Max (5×), `max_20x` → Ultra (10×), `max` (tier unknown) → Max. Parenthesized multipliers compare Pro weekly usage; legacy raw keys remain unchanged. Labels do not infer entitlement, remove reported windows, or change routing/forecast capacity.
@@ -330,7 +338,7 @@ A toggle shows "변경 중…" in place of its label while its PATCH is pending 
 
 ### 8.3 Quit confirmation window, from [종료]
 
-A separate native window (dialog template 264) built on the reset dialogs' style. Quitting needs the configured language's phrase typed into it; there is no tray-only close.
+A separate native window (dialog template 264) built on the reset dialogs' style. Quitting needs the configured language's phrase typed into it; there is no tray-only close. Full design: `.sandbox/research/tray-quit/design.md` (main checkout).
 
 - **Entry.** Click, Enter or Space on [종료], or its UIA Invoke. The list hides first. While the window is open, a tray-icon click, double click, notification click or a second quit request brings it to the front; there is never a second window.
 - **Text, by the tray's language setting.**
@@ -387,7 +395,7 @@ A separate native window (dialog template 264) built on the reset dialogs' style
 | Chip 사용 중 | `이 계정에서 최근 5분 안에 요청한 대화 N개 · 연결된 대화 M개` |
 | Chip 한도 도달 | `<window> 한도에 도달했습니다. <time>에 초기화되면 다시 사용합니다.` |
 | Chip 크레딧 사용 중 | `구독 한도에 도달해 유료 크레딧으로 처리하고 있습니다.` |
-| Chip 일시정지 / 새 대화 안 받음 | `새 대화를 이 계정에 배정하지 않습니다. 사용량은 계속 확인합니다.` / `이미 연결된 대화만 계속 처리합니다.` |
+| Chip 일시정지 / 새 대화 안 받음 | `기존 대화의 다음 요청도 이 계정을 건너뜁니다. 사용량은 계속 확인합니다.` / `이미 연결된 대화만 계속 처리합니다.` |
 | Credits line | `크레딧 잔액 19,395.23 · 유료 크레딧 사용 허용: 꺼짐. 켜면 구독 한도에 도달해도 크레딧으로 계속 처리합니다.` |
 | Plan | `요금제: Ultra (10×)` |
 | Name trimmed with an ellipsis | full email |
@@ -450,7 +458,9 @@ The tray computes nothing that the core does not expose. The following are addit
 **Rules.**
 - Use the same vocabulary as the flyout. `<acct>` is the short name as in §6.3.
 - Times follow §14.
-- Debounce: one notification per account and kind per 30 min. A situation change (for example credits → all exhausted) is a new kind.
+- An account reaching a limit triggers one notification for the affected provider, account, quota window, model scope and action. Switching to another account and starting paid credit use are distinct actions. A different destination, a later observation or a gap in the core’s notice context alone does not trigger another notification. A different window, a new reset period or confirmed recovery followed by another limit can trigger one. Reset times within 120 seconds count as the same reset. Missing times alone cannot establish a new period. Pausing or disabling an account clears its notification history.
+  - Record the delivered state only after Windows accepts the notification. Store opaque keys and timestamps in `state/tray-notices.json` alongside the provider state. Older files lack account history, so the first reading after upgrading can announce an existing limit once. The tray retains up to 8,192 account records and drops the oldest at capacity.
+- Other account notifications retain the 30-minute interval per account and kind.
 - Exception, "all accounts reached their limit" (including the per-model variant): one notification per provider per unchanged state, not per account and not every 30 min.
   - The state is present while the core sends an exhausted `quota_notice` for the provider. The core already excludes accounts it cannot use (reserve-held, not entitled to the model, draining), so the pool's `eligible` count, which counts health only, is used only when no exhausted context exists. The core drops the context on its own restart and on account state changes, so a missing context alone does not end the state. Without a context the state ends only when no limited alertable account remains, the set of limited alertable accounts differs from the announced one, or `eligible` is above its value when the state was announced; the next exhaustion is then announced again. An account that becomes usable without a health change (for example a released reserve) and is exhausted again with the same accounts and reset is not announced again.
   - The state is the set of limited alertable accounts, whether it is model-limited, and the earliest reset. Resets within 120 s of the last announced reset are the same state; if either reset is unknown, only the rest of the state is compared. A changed state is announced once, no sooner than 30 min after the previous one.
@@ -504,7 +514,7 @@ The other states vary this fixture. Each state's numbers are in `S.<state>` in `
 
 - **Q1 (resolved by the R5 user decision).** Every off-to-on attempt requires confirmation; off never does. The mandatory rule in §6.4 supersedes the original mockup assumption.
 - **Q2.** Claude Max tier: confirm the core can read `max_5x` / `max_20x` from the OAuth profile or usage response. Until it can, show "Max" or hide the plan.
-- **Q3 (settled).** The settings page offers the theme choice and writes `[tray] theme`; `config.toml` stays the single owner.
+- **Q3 resolved.** General settings writes the same `[tray] theme` key.
 - **Q4.** Opening `config.toml` directly instead of the folder is a behaviour change from R1. The fallback is notepad.
 
 
@@ -579,7 +589,7 @@ and status name both the origin and the refresher explicitly. Unknown source
 modes must not claim an owner.
 
 After all provider main lists, show one `배정 안 함 (n)` / `Not used (n)` group
-for paused or disabled accounts, accounts needing re-login, Claude Free and the
+for disabled accounts, accounts needing re-login, Claude Free and the
 durable `plan_without_claude_code` state. Temporary cooling stays in the main
 list. Codex Free, absent plan/usage information and an unavailable pool alone
 do not prove an exclusion. Removed accounts disappear with the core snapshot;
@@ -595,9 +605,26 @@ confirmation retain their existing availability and complete explanation.
 The tray group starts collapsed, even when every account is excluded. Remember
 explicit mouse/keyboard disclosure choices per user; disk reads and writes run
 on the tray worker. Programmatic account reveal does not overwrite that choice.
-The dashboard overview shows the same compact accounts after its main account
-groups. A recovered account returns to the main list immediately, while relative
-ordering within each list remains stable during an open flyout.
+A recovered account returns to the main list immediately, while relative
+ordering within each provider stays stable. The excluded list follows provider,
+display name and account ID order.
+
+### Pause and conversation handoff (2026-12-21)
+
+Pause keeps a full row in its usual group through refresh and reopening unless
+an independent exclusion applies. Pause skips the account for subsequent requests
+even from existing conversations. Drain keeps existing bindings. Turning the
+account off also stops quota checks. Resume does not clear other restrictions.
+
+Use the two bars for Pause and the triangle for Resume in the same 34 × 32
+target beside the menu. Keep a text state, localized focus and hover guidance,
+an accessible name and both actions in the menu as applicable. Opening the
+menu must never toggle the account. Ignore pending and mismatched releases.
+
+The tray header opens the app window. The account menu opens that account there.
+A quota event may hold several session IDs and no common destination. Only
+confirmed IDs link to detail. A move alone cannot prove a response succeeded.
+
 
 ### R27 reset-credit interaction
 
@@ -624,7 +651,7 @@ Claude uses the same Checking→confirmation→result flow. More than one grant 
 
 ## 20. Quota bar references (D34)
 
-Keep the flyout and dashboard Overview bars at 328 × 4 and 64 × 4 device-independent pixels respectively. Draw a white vertical reference for each window and pink (`#ff80ce`) ticks for qualifying earlier deadlines. Use [C9.2](contract.md#pace) for the values. Preserve the white line when ticks overlap. Group nearby expiries in the hover target, retaining each deadline in the tooltip. No permanent labels or buttons are needed.
+Keep the flyout bars at 328 × 4 device-independent pixels. Draw a white vertical reference for each window and pink (`#ff80ce`) ticks for qualifying earlier deadlines. Use [C9.2](contract.md#pace) for the values. Preserve the white line when ticks overlap. Group nearby expiries in the hover target, retaining each deadline in the tooltip. No permanent labels or buttons are needed.
 
 A visible surface may request read-only details for an active, ready Codex account with quota windows, a positive count and missing or stale dates. Throttle these lookups to avoid a request on each repaint. Hover grants no spending authority.
 
@@ -640,10 +667,10 @@ Use the tray palette, readable account names and clear keyboard focus across bot
 
 Launch the built tray on a clean Windows desktop using its normal activation context. A development process may load a newer common-controls library and hide an unavailable entry point. Verify that the tray starts and can open settings and the quit confirmation (§8.3) before replacing an installed copy.
 
-Use synthetic accounts for consent and expiry checks. Inspect Korean and English text, light and dark palettes, and 100%, 150% and 200% scaling. Include an unbroken account name, the complete safety warning and a history long enough to scroll. Verify that changing the selected account or opening history clears partial consent. With settings closed, check for one reminder, one mock redemption and one completion notification. On a live installation only open and close the unselected settings view.
+Use synthetic accounts for consent and expiry checks. Inspect Korean and English text, light and dark palettes, and 100%, 150% and 200% scaling. Include an unbroken account name, the complete safety warning and a history long enough to scroll. With the app window closed, check for one reminder, one mock redemption and one completion notification. On a live installation only open and close the unselected settings view.
 
 ## Expiring reset credit controls (D38)
 
-Ordinary notices and automation notices share one Windows notification icon. Wait for the shell’s hide, timeout or click callback before submitting another notice. If a callback never arrives, release the slot after 30 seconds. Recheck reminder eligibility at dispatch. A click on an automation notice opens settings. Invalidating a stale account target must leave its slot occupied until the shell finishes.
+Ordinary notices and automation notices share one Windows notification icon. Wait for the shell’s hide, timeout or click callback before submitting another notice. If a callback never arrives, release the slot after 30 seconds. Recheck reminder eligibility at dispatch. A click on an automation notice opens that part of Settings. Invalidating a stale account target must leave its slot occupied until the shell finishes.
 
-Settings → 리셋권 자동 사용 opens a modeless all-account view. Keep the selected account, next observed expiry, consent scope, irreversibility, recent history and a separate global stop visible. Enabling applies to future grants and cannot call the one-credit endpoint. Paste, a stale selection or a previous approval cannot enable it. Show a conditional reminder at ten minutes before expiry and a warning on forced stops, including while the dialog is closed. Expired or cancelled reminders are suppressed. The [core](contract.md#reset-credits) owns admission, scheduling and the durable stop.
+The app window turns this on per account, next to that account’s reset credits. Settings holds the global stop, the reason for a forced stop and the record of every account. The tray only watches and notifies. Enabling applies to future grants and cannot call the one-credit endpoint. Paste, a stale selection or a previous approval cannot enable it. Show a conditional reminder at ten minutes before expiry and a warning on forced stops, including while the app window is closed. Expired or cancelled reminders are suppressed. The [core](contract.md#reset-credits) owns admission, scheduling and the durable stop.

@@ -78,6 +78,7 @@ function Korean([string]$key) {
         m62 = '7IOIIOyLpO2WiSDtjIzsnbzsnZgg7Iuc7J6RIOyghCDsoJDqsoDsnYQg7JmE66OM7ZaI7Iq164uI64ukLg=='
         m63 = '642w7J207YSwIO2PtOuNlOuCmCDshKTsuZgg66Gc6re4IOqyveuhnOyXkCDsnqzrtoTshJ0g7KeA7KCQIOuYkOuKlCDsnpjrqrvrkJwg6rK966Gc6rCAIOyeiOyKteuLiOuLpC4='
         m64 = '7IOIIOuNsOydtO2EsCDtj7TrjZTsl5Ag67O07Zi465CcIOygkeq3vCDqtoztlZzsnYQg7ISk7KCV7ZaI7Iq164uI64ukLg=='
+        m65 = '7J20IOuyhOyghOyXkOuKlCDslbEg7LC9KHF1b3RhLWJhdG9uLWFwcC5leGUp7J20IOyXhuyKteuLiOuLpC4g7J2066+4IOyEpOy5mOuQnCDslbEg7LC97J2AIOuhpOuwsSDtjIzsnbzroZwg7Jiu6rmB64uI64ukLg=='
     }
     return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text[$key]))
 }
@@ -271,7 +272,7 @@ function ResolveClient([string]$provider) {
 }
 function RetainRollbackGenerations([string]$directory) {
     try {
-        $backups = @(Get-ChildItem -LiteralPath $directory -File -ErrorAction Stop | Where-Object { $_.Name -match '^quota-baton(?:-tray)?\.exe\.old-(?:\d{21}|\d{8}-\d{6})$' })
+        $backups = @(Get-ChildItem -LiteralPath $directory -File -ErrorAction Stop | Where-Object { $_.Name -match '^quota-baton(?:-tray|-app)?\.exe\.old-(?:\d{21}|\d{8}-\d{6})$' })
         # Legacy timestamps have second precision: normalize missing fractions to zero.
         $generations = @($backups | ForEach-Object { (($_.Name -split '\.old-')[1]).Replace('-', '').PadRight(21, '0') } | Sort-Object -Descending -Unique -ErrorAction Stop)
         foreach ($backup in $backups) {
@@ -449,6 +450,7 @@ $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
 if ($InstallDir -eq [IO.Path]::GetPathRoot($InstallDir).TrimEnd('\') -or $InstallDir.Contains('"')) { Fail (Korean 'm21') 'Unsafe InstallDir.' }
 $exe = Join-Path $InstallDir 'quota-baton.exe'
 $tray = Join-Path $InstallDir 'quota-baton-tray.exe'
+$app = Join-Path $InstallDir 'quota-baton-app.exe'
 $scratch = $null
 $trayRepairRequired = $false
 $retentionRequired = $false
@@ -486,11 +488,17 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead([IO.Path]::GetFullPath($ZipPath))
     try {
-        # Select the two fixed payload names; never execute a downloaded script,
+        # Select the fixed payload names; never execute a downloaded script,
         # or extract arbitrary archive paths (including traversal or reparse links).
         $payload = @{}
-        foreach ($name in @('quota-baton.exe', 'quota-baton-tray.exe')) {
+        $names = @('quota-baton.exe', 'quota-baton-tray.exe', 'quota-baton-app.exe')
+        foreach ($name in $names) {
             $entries = @($archive.Entries | Where-Object { $_.Name -eq $name })
+            if ($name -eq 'quota-baton-app.exe' -and $entries.Count -eq 0) {
+                # Releases before 0.14.0 have no app window. -Version still installs them.
+                Say (Korean 'm65') 'This version has no app window (quota-baton-app.exe). An installed one is kept as a rollback file.'
+                continue
+            }
             if ($entries.Count -ne 1 -or $entries[0].Length -eq 0) { Fail "$(Korean 'm29') $(Korean 'm4') $(Korean 'm30') $(Korean 'm31') $(Korean 'm32'): $name" "Missing or ambiguous payload: $name" }
             $payload[$name] = $entries[0]
         }
@@ -512,7 +520,8 @@ try {
         }
         $oldCore = @(OwnedProcesses $exe)
         $oldTray = @(OwnedProcesses $tray)
-        if ($NoStart -and ($oldCore.Count -or $oldTray.Count)) { Fail (Korean 'm39') 'NoStart: installed processes are running; close them before replacing binaries.' }
+        $oldApp = @(OwnedProcesses $app)
+        if ($NoStart -and ($oldCore.Count -or $oldTray.Count -or $oldApp.Count)) { Fail (Korean 'm39') 'NoStart: installed processes are running; close them before replacing binaries.' }
         if (-not $scratch) {
             $scratch = Join-Path ([IO.Path]::GetTempPath()) ('quota-baton-install-' + [guid]::NewGuid().ToString('N'))
             [void][IO.Directory]::CreateDirectory($scratch)
@@ -527,7 +536,7 @@ try {
         $stamp = [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfffffff')
         $installLog = Join-Path $InstallDir 'install.log'
         if ($installLog.StartsWith(([IO.Path]::GetFullPath($scratch).TrimEnd('\', '/') + '\'), [StringComparison]::OrdinalIgnoreCase)) { Fail (Korean 'm63') 'Installer log and ACL backups must be outside temporary staging.' }
-        foreach ($name in @('quota-baton.exe', 'quota-baton-tray.exe')) {
+        foreach ($name in @($names | Where-Object { $payload.ContainsKey($_) })) {
             [IO.Compression.ZipFileExtensions]::ExtractToFile($payload[$name], (Join-Path $scratch $name), $false)
         }
         $dataDir = PrepareInstallerDataHome $dataDir
@@ -539,7 +548,7 @@ try {
         $renamed = @{}
         $installed = @()
         try {
-            foreach ($name in @('quota-baton.exe', 'quota-baton-tray.exe')) {
+            foreach ($name in $names) {
                 $destination = Join-Path $InstallDir $name
                 $staged = Join-Path $scratch $name
                 if (Test-Path -LiteralPath $destination) {
@@ -548,6 +557,7 @@ try {
                     [IO.File]::Move($destination, $backup)
                     $renamed[$destination] = $backup
                 }
+                if (-not $payload.ContainsKey($name)) { continue }
                 # Track before Copy: failure may leave a partial destination.
                 $installed += $destination
                 [IO.File]::Copy($staged, $destination)
@@ -576,6 +586,8 @@ try {
         # Arm BEFORE the first stop: a multi-tray stop may fail part way through.
         $trayRepairRequired = $true
         foreach ($process in $oldTray) { StopOwned $process @($tray, ($tray + '.old-' + $stamp)) }
+        # An open window still runs the replaced image; the new tray opens the new one.
+        foreach ($process in $oldApp) { StopOwned $process @($app, ($app + '.old-' + $stamp)) }
     }
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $present = @($userPath -split ';' | Where-Object { [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\', '/') -ieq $InstallDir }).Count -gt 0

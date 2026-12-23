@@ -1,4 +1,4 @@
-//! System app theme. Invoke from the tray worker, then publish the cached value.
+//! Read Windows themes at startup or on the worker, never in window callbacks.
 use windows::{
     Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
     core::w,
@@ -20,6 +20,16 @@ fn dark_value(value: Option<u32>) -> bool {
 }
 
 pub fn system_dark() -> bool {
+    windows_dark(false)
+}
+
+/// The notification area follows the Windows shell even when the user forces
+/// the app to light or dark. Older systems may only publish the app value.
+pub fn taskbar_dark() -> bool {
+    windows_dark(true)
+}
+
+fn windows_dark(shell: bool) -> bool {
     #[cfg(all(debug_assertions, feature = "testkit"))]
     match TEST_THEME.load(std::sync::atomic::Ordering::Acquire) {
         1 => return false,
@@ -34,20 +44,27 @@ pub fn system_dark() -> bool {
             _ => {}
         }
     }
+    let system = shell
+        .then(|| read_light(w!("SystemUsesLightTheme")))
+        .flatten();
+    dark_value(system.or_else(|| read_light(w!("AppsUseLightTheme"))))
+}
+
+fn read_light(name: windows::core::PCWSTR) -> Option<u32> {
     let mut value = 1u32;
     let mut size = std::mem::size_of::<u32>() as u32;
     let result = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
+            name,
             RRF_RT_REG_DWORD,
             None,
             Some((&mut value as *mut u32).cast()),
             Some(&mut size),
         )
     };
-    dark_value((result.is_ok() && size == 4).then_some(value))
+    (result.is_ok() && size == 4 && value <= 1).then_some(value)
 }
 
 #[cfg(test)]

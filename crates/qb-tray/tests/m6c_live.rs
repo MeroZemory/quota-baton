@@ -204,11 +204,9 @@ fn live_scene(hwnd: HWND, state: &str) -> anyhow::Result<geometry::Scene> {
         p.pending_ids.insert(id.into());
     }
     p.overlay = match state {
-        "settings" => Overlay::Settings,
         "add-menu" => Overlay::Add,
         s if s.starts_with("menu:") => Overlay::RowMenu(s[5..].into()),
         s if s.starts_with("confirm-credits:") => Overlay::CreditsConfirm(s[16..].into()),
-        s if s.starts_with("login:") => Overlay::Login(s[6..].into()),
         _ => Overlay::None,
     };
     NAVIGATION.with(|n| {
@@ -804,8 +802,6 @@ fn m6c_live_spawned_core_clicks_and_captures() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("M6C_HOME is required"))?;
     let _upstream = prepare_home(&home)?;
-    let explorer_log = home.join("explorer-hook.log");
-    let login_log = home.join("login-hook.log");
     let delay_file = home.join("admin-delay");
     let shell_log = home.join("tray-shell.jsonl");
     let error_log = home.join("tray-error.log");
@@ -814,12 +810,6 @@ fn m6c_live_spawned_core_clicks_and_captures() -> anyhow::Result<()> {
         n.home = home.clone();
         n.log = shell_log.clone();
     });
-    unsafe {
-        std::env::set_var("QB_TRAY_TEST_EXPLORER_LOG", &explorer_log);
-    }
-    unsafe {
-        std::env::set_var("QB_TRAY_TEST_LOGIN_LOG", &login_log);
-    }
     unsafe {
         std::env::set_var("QB_TRAY_TEST_ERROR_LOG", &error_log);
     }
@@ -913,24 +903,6 @@ fn m6c_live_spawned_core_clicks_and_captures() -> anyhow::Result<()> {
     );
     let mut rows = qb_tray::parse_state(&serde_json::to_string(&state)?)?;
     let last_id = rows.last().map(|row| row.id.clone()).unwrap();
-    let settings = footer(&rows, FooterAction::Settings)?;
-    click_target(hwnd, &rows, "list", settings, WM_LBUTTONUP)?;
-    let logs = target(hwnd, &rows, "settings", |t| {
-        matches!(
-            t,
-            Target::Menu {
-                action: MenuAction::OpenLogs,
-                ..
-            }
-        )
-    })?;
-    click_target(hwnd, &rows, "settings", logs, WM_LBUTTONUP)?;
-    thread::sleep(Duration::from_millis(150));
-    anyhow::ensure!(
-        explorer_log.exists(),
-        "settings log-folder test hook was not called"
-    );
-    send(hwnd, WM_KEYDOWN, WPARAM(0x1b), LPARAM(0))?;
     let row_menu = target(
         hwnd,
         &rows,
@@ -1176,81 +1148,5 @@ fn m6c_live_spawned_core_clicks_and_captures() -> anyhow::Result<()> {
         "owned quit tray window still exists"
     );
     fs::rename(&shell_log, evidence.join("first-tray-shell.jsonl"))?;
-    let tray = Command::new(&tray_bin)
-        .env("QB_HOME", &home)
-        .env("QB_TRAY_TEST_NO_BROWSER", "1")
-        .env("QB_TRAY_TEST_KEEP_OPEN", "1")
-        .env("QB_TRAY_TEST_DELAY_FILE", &delay_file)
-        .env("QB_TRAY_TEST_SHELL_LOG", &shell_log)
-        .args([
-            "--no-supervise",
-            "--open-flyout-live",
-            "--now",
-            "2030-01-01T00:00:00Z",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    children.tray = tray;
-    reset_navigation();
-    let hwnd = (0..100)
-        .find_map(|_| {
-            let found = window(children.tray.id());
-            if found.is_none() {
-                thread::sleep(Duration::from_millis(100));
-            }
-            found
-        })
-        .ok_or_else(|| anyhow::anyhow!("login flyout window not found"))?;
-    thread::sleep(Duration::from_secs(1));
-    responsive(hwnd)?;
-    responsive(hwnd)?;
-    let add = footer(&rows, FooterAction::Add)?;
-    click_target(hwnd, &rows, "list", add, WM_LBUTTONUP)?;
-    let codex = target(hwnd, &rows, "add-menu", |t| {
-        matches!(
-            t,
-            Target::Menu {
-                action: MenuAction::AddCodex,
-                ..
-            }
-        )
-    })?;
-    click_target(hwnd, &rows, "add-menu", codex, WM_LBUTTONUP)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if fs::read_to_string(&login_log)
-            .map(|value| value.starts_with("pending "))
-            .unwrap_or(false)
-        {
-            break;
-        }
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "add-account did not start a pending login"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-    thread::sleep(Duration::from_millis(200));
-    capture_checked(hwnd, &evidence.join("login-panel.png"))?;
-    responsive(hwnd)?;
-    let cancel = target(hwnd, &rows, "login:codex", |t| {
-        matches!(t, Target::LoginCancel)
-    })?;
-    click_target(hwnd, &rows, "login:codex", cancel, WM_LBUTTONUP)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if fs::read_to_string(&login_log)
-            .map(|value| value.trim() == "cancelled")
-            .unwrap_or(false)
-        {
-            break;
-        }
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "login cancel did not reach the live tray"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
     Ok(())
 }

@@ -14,40 +14,6 @@ BEGIN
     CONTROL "", 2, "Button", 0x0001000B, 0, 0, 1, 1
     CONTROL "", 105, "Button", 0x0801000B, 0, 0, 1, 1
 END
-// Modeless settings. Runtime layout uses device-independent pixels. Native
-// list strings expose the same identity and state as the owner-drawn rows.
-262 DIALOG 0, 0, 390, 275
-STYLE 0x82C808C0
-CAPTION "quota-baton"
-FONT 10, "Segoe UI"
-BEGIN
-    LTEXT "", 415, 0, 0, 1, 1, 0x00000080
-    LTEXT "", 401, 0, 0, 1, 1, 0x00000080
-    CONTROL "", 408, "Button", 0x0001000B, 0, 0, 1, 1
-    LTEXT "", 416, 0, 0, 1, 1, 0x00000080
-    CONTROL "", 409, "Button", 0x0001000B, 0, 0, 1, 1
-    CONTROL "", 402, "ListBox", 0x00210151, 0, 0, 1, 1
-    CONTROL "", 418, "Static", 0x0000000D, 0, 0, 1, 1
-    LTEXT "", 417, 0, 0, 1, 1, 0x00000080
-    LTEXT "", 420, 0, 0, 1, 1, 0x00000080
-    LTEXT "", 421, 0, 0, 1, 1, 0x00000080
-    LTEXT "", 422, 0, 0, 1, 1, 0x00000080
-    LTEXT "", 423, 0, 0, 1, 1, 0x00000080
-    LTEXT "", 424, 0, 0, 1, 1, 0x00000080
-    LTEXT "", 425, 0, 0, 1, 1, 0x00000080
-    CONTROL "", 403, "Edit", 0x00210844, 0, 0, 1, 1
-    CONTROL "", 410, "Button", 0x0001000B, 0, 0, 1, 1
-    CONTROL "", 407, "Button", 0x0001000B, 0, 0, 1, 1
-    LTEXT "", 404, 0, 0, 1, 1, 0x00000080
-    CONTROL "", 405, "Edit", 0x08010080, 0, 0, 1, 1
-    CONTROL "", 411, "Button", 0x0001000B, 0, 0, 1, 1
-    CONTROL "", 406, "Button", 0x0801000B, 0, 0, 1, 1
-    CONTROL "", 419, "Static", 0x0000000D, 0, 0, 1, 1
-    CONTROL "", 413, "Button", 0x0001000B, 0, 0, 1, 1
-    CONTROL "", 414, "Button", 0x0001000B, 0, 0, 1, 1
-    CONTROL "", 412, "Button", 0x0001000B, 0, 0, 1, 1
-    CONTROL "", 2, "Button", 0x0001000B, 0, 0, 1, 1
-END
 // Typed quit confirmation. Layout is measured after localization. Keep the
 // instruction immediately before the native edit: it names the field.
 264 DIALOG 0, 0, 272, 160

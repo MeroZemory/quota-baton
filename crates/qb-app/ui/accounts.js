@@ -1,0 +1,436 @@
+"use strict";
+// Accounts: every account on the left, everything about the selected one on the right.
+(() => {
+    const {t, h, icon, button, fmt} = QB;
+    const W = QB.words;
+    const pages = QB.pages = QB.pages || {};
+    const account = id => QB.state.accounts.find(a => a.id === id);
+    QB.accountName = id => { const a = account(id); return a ? QB.nameText(a.name) : t("삭제된 계정","Removed account"); };
+    QB.accountLink = id => { const a = account(id);
+        return a ? h("button.link", {type:"button", "data-key":`to:${id}`, onclick:() => QB.go({page:"accounts", account:id})}, QB.providerMark(a.provider), QB.name(a.name))
+            : h("span.muted", null, t("삭제된 계정","Removed account")); };
+
+    // The two rows every account shows. Which window is which comes from the host's fields, not from its name.
+    QB.mainWindows = a => { const week = a.windows.find(w => w.reserve_field === "7d") || a.windows.find(w => w.name === "7d"); return [a.windows.find(w => w !== week && w.reserve_field === "5h") || a.windows.find(w => w !== week), week]; };
+    const crowdedAt = a => a.effective_spread_threshold !== null && a.active_conversations >= a.effective_spread_threshold;
+    const idle = a => ["paused", "disabled"].includes(a.user_state);
+    const tone = (a, w) => idle(a) || w.stale ? "off" : w.limited === "quota" ? "limit" : w.limited === "reserve" || w.remaining_pct < 30 ? w.remaining_pct < 10 ? "bad" : "warn" : "ok";
+    const say = w => w.remaining_pct === null ? t("확인 전","Unknown") : `${w.remaining_pct}%`;
+    QB.bar = (a, w, cls = "", full = true) => h("div.bar", {class:`${tone(a, w)} ${cls}`, role:"img", "aria-label":[
+            `${W.window(w)} ${t("남은 사용량","left")} ${say(w)}`,
+            w.reserve_pct ? `${W.keep()} ${w.reserve_pct}%` : "",
+            w.pace_pct !== null ? t(`고르게 쓸 때 ${w.pace_pct}%`, `even use ${w.pace_pct}%`) : ""].filter(Boolean).join(", ")},
+        h("i.fill", {vars:{"--v":`${w.remaining_pct ?? 0}%`}}),
+        w.reserve_pct ? h("i.kept", {vars:{"--v":`${w.reserve_pct}%`}}) : null,
+        full && w.goal_pct !== null && h("i.tick.goal", {vars:{"--v":`${w.goal_pct}%`}, title:w.goal_tooltip || t(`직접 정한 주간 목표 ${w.goal_pct}%`, `Your own weekly goal ${w.goal_pct}%`)}),
+        full && w.expiry_marks.map(m => h("i.tick.credit", {vars:{"--v":`${m.pct}%`}, title:QB.pick(m.tooltip)})),
+        w.pace_pct !== null && !w.stale && h("i.tick.pace", {vars:{"--v":`${w.pace_pct}%`}, title:t(`고르게 썼다면 지금 ${w.pace_pct}%`, `Even use would leave ${w.pace_pct}% now`)}));
+
+    // One short line under the name: state first, then the one fact that matters for it.
+    const status = a => {
+        const [label] = W.state(a.state, a.state_text);
+        const waiting = QB.state.conversations.filter(c => c.account === a.id && c.waiting).length;
+        const limited = a.windows.find(w => w.limited);
+        const extra = {in_use:crowdedAt(a) ? t(`대화 ${a.active_conversations}개로 몰림`, `${a.active_conversations} active, crowded`) : t(`대화 ${a.active_conversations}개`, `${a.active_conversations} active`),
+            drain:a.active_conversations ? t(`하던 대화 ${a.active_conversations}개`, `${a.active_conversations} active`) : ""}[a.state];
+        const name = ["quota", "reserve"].includes(a.state) && limited ? `${W.window(limited)} ${a.state === "quota" ? t("한도 소진","limit reached") : t("남겨 둘 양 도달","kept amount reached")}` : label;
+        return [name, idle(a) && !a.login.ok ? t("다시 로그인 필요","sign in again") : "", a.pacing_until && new Date(a.pacing_until) > QB.now() ? t("요청 간격 조절 중","slowed down") : "", extra, waiting ? t(`${waiting}개 대기`, `${waiting} waiting`) : ""].filter(Boolean).join(" · ");
+    };
+    // Problems a person has to fix: what to press, or where to go when it cannot be fixed here.
+    const relogin = a => () => QB.go({page:"accounts", account:a.id, add:"relogin"});
+    const fix = a => {
+        if (["relogin", "link_stale"].includes(a.state) && a.can.relogin) return {text:t("다시 로그인…","Sign in again…"), icon:"login", go:relogin(a)};
+        if (a.state === "store_error") return {text:t("기록 폴더 열기","Open log folder"), icon:"folder", go:() => QB.run("open_file", {which:"logs"}, t("기록 폴더를 열었습니다.","Opened the log folder."))};
+        if (["payment", "permission", "link_stale"].includes(a.state)) return {text:t("다시 확인","Check again"), icon:"refresh", go:() => QB.run("account", {id:a.id, operation:"refresh_usage"}, t("다시 확인했습니다.","Checked again."))};
+        return null;
+    };
+    QB.needsYou = a => a.user_state === "active" && !!fix(a);
+    const advice = a => ({relogin:t("다시 로그인하면 바로 쓸 수 있습니다.", "Sign in again to use it."),
+        link_stale:a.can.relogin ? t("다시 로그인하면 바로 쓸 수 있습니다.", "Sign in again to use it.") : t("로그인을 관리하는 앱(CLIProxyAPI)에서 이 계정에 다시 로그인하세요.", "Sign in to this account again in the app that manages it (CLIProxyAPI)."),
+        store_error:t("디스크 공간과 폴더 권한을 확인하세요. 자세한 내용은 기록 폴더에 있습니다.", "Check disk space and folder permissions. Details are in the log folder."),
+        payment:t("서비스 사이트에서 결제 수단을 고친 뒤 ‘다시 확인’을 누르세요.", "Fix the payment method on the provider’s site, then choose Check again."),
+        permission:t("조직 관리자에게 접근 권한을 확인한 뒤 ‘다시 확인’을 누르세요.", "Ask the organization’s admin about access, then choose Check again."),
+        plan_without_claude_code:t("유료 요금제로 바꾸면 쓸 수 있습니다.", "It can be used on a paid plan."),
+        auth:t("quota-baton이 로그인을 다시 확인하고 있습니다. 잠시 기다리세요.", "quota-baton is checking the sign-in again. Wait a moment.")})[a.state] || t("이 문제가 풀릴 때까지 요청을 보내지 않습니다.", "No requests are sent until this is resolved.");
+    const chip = a => { const [label, kind, glyph] = W.state(a.state, a.state_text); return h("span.chip", {class:kind}, icon(glyph), label); };
+
+    // What is true now, and what happens next. Written from facts only.
+    QB.story = a => {
+        const limited = a.windows.find(w => w.limited);
+        const when = a.state_until && fmt.whenLong(a.state_until);
+        const waiting = QB.state.conversations.filter(c => c.account === a.id && c.waiting).length;
+        const others = a.next_account
+            ? t(`그때까지 새 대화는 ${QB.accountName(a.next_account)} 계정이 받습니다.`, `Until then, new conversations go to ${QB.accountName(a.next_account)}.`)
+            : t("이어받을 계정이 없으면 그때까지 기다립니다.", "If no other account can take over, requests wait until then.");
+        const stay = waiting ? t(` 대화 ${waiting}개는 옮기지 않고 초기화를 기다립니다.`, ` ${QB.count(waiting, "conversation")} ${waiting === 1 ? "stays" : "stay"} here and ${waiting === 1 ? "waits" : "wait"} for the reset.`) : "";
+        const kept = a.windows.filter(w => w.reserve_pct > 0);
+        // contract C7.5: a conversation already here follows the rule for a genuine limit on that window.
+        const ongoing = t("하던 대화는 5시간 한도면 대화마다 정한 대로 기다리거나 옮기고, 주간 한도면 옮길 계정을 찾습니다.", "Current conversations wait or switch at the 5-hour limit, as set for each, and look for another account at the weekly limit.");
+        const full = kept.find(w => w.reserve_pct === 100);
+        const stop = kept.length
+            ? t(`남은 사용량이 ${kept.map(w => `${W.window(w)} ${w.reserve_pct}%`).join(" 또는 ")}까지 줄면 새 대화는 다른 계정에서 시작합니다. ${ongoing}`,
+                `When ${kept.map(w => `${w.reserve_pct}% of the ${W.window(w).toLowerCase()} limit`).join(" or ")} is left, new conversations start on another account. ${ongoing}`)
+            : a.credits?.allowed ? t("한도를 다 쓰면 허용한 유료 크레딧으로 이어 갑니다.", "When a limit is used up, it continues on the paid credits you allowed.")
+            : t(`한도를 다 쓰면 새 대화는 다른 계정에서 시작합니다. ${ongoing} 받을 계정이 없으면 초기화를 기다립니다.`, `When a limit is used up, new conversations start on another account. ${ongoing} If no account can take them, they wait for the reset.`);
+        switch (a.state) {
+        case "in_use": return [t(`대화 ${a.active_conversations}개가 이 계정을 쓰고 있습니다.`, `${QB.count(a.active_conversations, "conversation")} ${a.active_conversations === 1 ? "is" : "are"} using this account.`), stop];
+        case "ready": return [t("새 대화를 받을 수 있습니다.", "Ready for new conversations."), stop];
+        case "quota": return [t(`${W.window(limited)} 한도를 다 썼습니다. ${when}에 초기화됩니다.`, `The ${W.window(limited).toLowerCase()} limit is used up. It resets ${when}.`), others + stay];
+        case "reserve": return full ? [t("전부 남겨 두도록 설정해 이 계정을 쓰지 않습니다.", "Everything is kept, so this account is not used."), t("남겨 둘 양을 낮추면 다시 씁니다.", "Lower the kept amount to use it again.")]
+            : [t(`${W.window(limited)} 사용량이 ${limited.remaining_pct}% 남아, 남겨 둘 ${limited.reserve_pct}%에 닿았습니다. ${when}에 초기화됩니다.`,
+                `${limited.remaining_pct}% of the ${W.window(limited).toLowerCase()} limit is left, at the ${limited.reserve_pct}% you keep. It resets ${when}.`), others + stay];
+        case "credits": return [t(`${limited ? W.window(limited) + " " : ""}한도를 다 써서, 허용한 유료 크레딧으로 이어 가고 있습니다.`, "The limit is used up, so it continues on the paid credits you allowed."),
+            when ? t(`${when}에 초기화되면 다시 구독 사용량을 씁니다.`, `After the reset ${when}, it uses the subscription again.`) : ""];
+        case "paused": {
+            const held = a.windows.find(w => w.remaining_pct !== null && w.remaining_pct <= w.reserve_pct);
+            if (held) return [t("일시정지 중이라 이 계정으로 요청을 보내지 않습니다.", "Paused. No requests are sent with this account."),
+                t(`다시 시작해도 바로 쓰지는 않습니다. ${W.window(held)} 사용량이 ${held.remaining_pct ? `남겨 둘 ${held.reserve_pct}%에 이미 닿아` : "0%라"} ${fmt.whenLong(held.reset_at)} 초기화 뒤부터 씁니다.`,
+                    `Resuming does not use it right away: the ${W.window(held).toLowerCase()} limit is ${held.remaining_pct ? `already at the ${held.reserve_pct}% you keep` : "used up"}, so it is used after the reset ${fmt.whenLong(held.reset_at)}.`)];
+        }
+        // falls through
+        case "paused-free": return [t("일시정지 중이라 이 계정으로 요청을 보내지 않습니다.", "Paused. No requests are sent with this account."),
+            t("‘다시 시작’을 누를 때까지 그대로입니다. 이 계정의 대화는 다음 요청부터 다른 계정이 이어받고, 한도 알림도 보내지 않습니다.", "It stays paused until you choose Resume. Its conversations continue on another account from their next request, and limit alerts are off.")];
+        case "disabled": return [t("꺼져 있어 이 계정으로 요청을 보내지 않습니다.", "Off. No requests are sent with this account."), t("켜면 다시 씁니다. 로그인은 그대로 보관합니다.", "Turn it on to use it again. The sign-in is kept.")];
+        case "drain": return [a.active_conversations ? t(`하던 대화 ${a.active_conversations}개만 계속합니다. 새 대화는 받지 않습니다.`, `${QB.count(a.active_conversations, "current conversation")} can continue. No new ones start here.`)
+            : t("새 대화를 받지 않습니다.", "No new conversations start here."), t("아래 ‘새 대화 받기’를 켜면 다시 받습니다.", "Turn on “Take new conversations” below to change this.")];
+        case "relogin": case "link_stale": return [t("로그인이 만료되었거나 거절되어 요청을 보내지 않습니다.", "The sign-in expired or was refused, so no requests are sent."), advice(a)];
+        default: return [t(`${W.state(a.state, a.state_text)[0]}: 이 계정으로 요청을 보내지 않습니다.`, `${W.state(a.state, a.state_text)[0]}: no requests are sent with this account.`), advice(a)];
+        }
+    };
+    // When new requests stop: at the kept amount if there is one, else at 0%. The host's
+    // forecast is about 0%, so the kept amount is reached earlier at the same rate.
+    const stopAt = w => {
+        const f = w.forecast;
+        if (w.stale || w.limited || f?.outcome !== "runs_out" || !f.exhaustion_at) return null;
+        const keep = w.reserve_pct > 0 && w.reserve_pct < w.remaining_pct ? w.reserve_pct : 0;
+        const now = QB.now();
+        return {window:w, kept:keep > 0, at:new Date(now + (new Date(f.exhaustion_at) - now) * (w.remaining_pct - keep) / w.remaining_pct).toISOString()};
+    };
+    const forecast = (w, off) => {
+        if (w.stale) return t(`${fmt.ago(w.observed_at)} 확인`, `checked ${fmt.ago(w.observed_at)}`);
+        const f = w.forecast;
+        if (!f || w.limited || off) return "";
+        const stop = stopAt(w);
+        if (stop?.kept) return [icon("shield"), t(`${fmt.whenLong(stop.at)}쯤 남겨 둘 양에 닿음`, `reaches the kept amount around ${fmt.whenLong(stop.at)}`)];
+        if (f.line) return f.line;
+        return f.outcome === "runs_out" ? [icon("clock"), t(`${fmt.whenLong(f.exhaustion_at)}쯤 0%`, `0% around ${fmt.whenLong(f.exhaustion_at)}`)] : w.reset_at ? [icon("check"), t("초기화까지 충분", "lasts until the reset")] : "";
+    };
+
+    /* ---------- left: the list ---------- */
+    const cell = (a, w) => h("span.cell", null,
+        h("span.nums", null, h("b", {class:w.limited === "quota" ? "zero" : ""}, say(w)), w.reset_at && h("small", {title:t(`${fmt.whenLong(w.reset_at)} 초기화`, `Resets ${fmt.whenLong(w.reset_at)}`)}, icon("refresh"), h("span.sr", null, t("초기화 ","resets ")), fmt.soon(w.reset_at))),
+        QB.bar(a, w, "", false));
+    // The icon and the bars already say in use, ready, paused and used up. Words are left for the rest.
+    const loud = a => ["in_use", "ready", "paused", "disabled", "quota"].includes(a.state) ? (idle(a) && !a.login.ok ? t("다시 로그인 필요","Sign in again") : "")
+        : a.state === "reserve" ? t("남겨 둘 양 도달","Kept amount reached") : W.state(a.state, a.state_text)[0];
+    const counts = a => {
+        const waiting = QB.state.conversations.filter(c => c.account === a.id && c.waiting).length;
+        const crowded = crowdedAt(a);
+        return [a.active_conversations > 0 && h("span.count", {class:crowded ? "crowded" : "", title:crowded ? t(`대화 ${a.active_conversations}개로 몰림`, `${a.active_conversations} active, crowded`) : t(`대화 ${a.active_conversations}개`, `${a.active_conversations} active`)}, icon("chat"), String(a.active_conversations)),
+            waiting > 0 && h("span.count", {title:t(`대화 ${waiting}개가 초기화를 기다림`, `${waiting} waiting for the reset`)}, icon("hourglass"), String(waiting))];
+    };
+    const listRow = (a, selected) => {
+        const [, kind, glyph] = W.state(a.state, a.state_text);
+        const [five, week] = QB.mainWindows(a);
+        const text = loud(a);
+        return h("button.acct", {type:"button", "data-key":`acct:${a.id}`, "aria-current":a.id === selected ? "true" : undefined, class:idle(a) ? "idle" : "", onclick:() => QB.go({page:"accounts", account:a.id})},
+            h("span.dot", {class:kind, title:status(a)}, icon(glyph), h("span.sr", null, `${status(a)}. `)),
+            h("span.who", null, h("span.whoname", null, QB.name(a.name), counts(a)), text && h("small", {class:`say ${kind}`}, text)),
+            five ? cell(a, five) : h("span.cell"), week ? cell(a, week) : h("span.cell"));
+    };
+    const keyRow = (k, selected) => {
+        const [text, kind] = QB.keyState(k);
+        return h("button.acct.keyrow", {type:"button", "data-key":`key:${k.id}`, "aria-current":k.id === selected ? "true" : undefined, class:k.enabled ? "" : "idle",
+            onclick:() => QB.go({page:"accounts", key:k.id})},
+            h("span.dot", {class:kind}, icon("key")), h("span.who", null, h("span.name", null, h("b", null, k.label)), h("small", null, text)),
+            h("span.spend", null, k.effective_daily ? [h("b", null, QB.money(k.daily_spent || 0)), h("small", {title:t("오늘 쓴 돈 / 하루 한도","Spent today / daily limit")}, ` / ${QB.money(k.effective_daily)}`)]
+                : h("small", null, "—")));
+    };
+    const list = (state, route) => {
+        const group = p => {
+            const items = state.accounts.filter(a => a.provider === p.provider);
+            return [h("div.ghead", null, h("h2", null, QB.providerMark(p.provider), h("span", {"aria-hidden":"true"}, W.provider(p.provider))), h("span", {title:p.usable === null ? t("사용 가능한 수 확인 전","Not known yet") : t(`${p.total}개 중 ${p.usable}개 사용 가능`, `${p.usable} of ${p.total} available`)}, h("b", null, p.usable === null ? "?" : String(p.usable)), `/${p.total}`, h("small", null, t(" 사용 가능", " available"))),
+                h("span.col", null, t("5시간 남음", "5-hour left")), h("span.col", null, t("주간 남음", "Weekly left"))), items.map(a => listRow(a, route.account))];
+        };
+        return h("nav.list", {"aria-label":t("계정 목록","Accounts"), onkeydown:e => {
+                if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+                const rows = [...e.currentTarget.querySelectorAll(".acct")];
+                const next = rows[rows.indexOf(document.activeElement) + (e.key === "ArrowDown" ? 1 : -1)];
+                if (next) { e.preventDefault(); next.focus(); }
+            }},
+            h("div.tools", null,
+                h("button.acct.sum", {type:"button", "data-key":"acct:all", "aria-current":!route.account && !route.key && !route.add ? "true" : undefined, onclick:() => QB.go({page:"accounts", summary:true})},
+                    t("전체 요약", "Summary")),
+                h("p.legend.bars", null, h("span", null, h("i.lg.pace", {"aria-hidden":"true"}), t("고르게 썼다면", "even use")), h("span", null, h("i.lg.kept", {"aria-hidden":"true"}), t("남겨 둘 양", "kept"))),
+                button(t("계정 추가","Add account"), () => QB.go({page:"accounts", add:"subscription"}), {icon:"plus", key:"add"})),
+            state.providers.filter(p => p.total).map(group),
+            h("div.ghead", null, h("h2", null, t("Claude API 키", "Claude API keys")), h("span", null, t("구독으로 처리할 수 없을 때만 · 쓴 만큼 요금", "Only when no subscription can serve · pay per use")),
+                button(t("키 추가","Add key"), () => QB.go({page:"accounts", add:"key"}), {icon:"plus", key:"addkey", kind:"small"})),
+            state.keys.map(k => keyRow(k, route.key)));
+    };
+
+    /* ---------- right: one account ---------- */
+    const legend = (a, rare) => {
+        const has = {kept:a.windows.some(w => w.reserve_pct), pace:a.windows.some(w => w.pace_pct !== null && !w.stale), credit:a.windows.some(w => w.expiry_marks.length), goal:a.windows.some(w => w.goal_pct !== null)};
+        const one = (cls, text) => h("span", null, h("i", {class:`lg ${cls}`, "aria-hidden":"true"}), text);
+        return h("span.legend", null, !rare && has.kept && one("kept", W.keep()), !rare && has.pace && one("pace", t("고르게 썼다면 지금", "even use would leave")),
+            has.credit && one("credit", t("리셋권 만료까지 고르게", "even use to a reset credit’s expiry")), has.goal && one("goal", t("직접 정한 목표", "your own goal")));
+    };
+    const usage = a => {
+        const key = `keep:${a.id}`;
+        // Before the first reading there are no rows, but the amount to keep can already be set.
+        const rows = [...a.windows, ...["5h", "7d"].filter(f => !a.windows.some(w => w.reserve_field === f) && (!a.windows.some(w => w.reserve_field) || a[`reserve_${f}`]))
+            .map(f => ({name:f, reserve_field:f, reserve_pct:a[`reserve_${f}`], remaining_pct:null, reset_at:null, unread:true, goal_pct:null, expiry_marks:[], pace_pct:null}))];
+        const mine = rows.filter(w => w.reserve_field);
+        const saved = Object.fromEntries(mine.map(w => [w.reserve_field, w.reserve_pct]));
+        const draft = () => QB.drafts.get(key) || Object.fromEntries(Object.entries(saved).map(([k, v]) => [k, String(v)]));
+        const valid = v => /^\d{1,3}$/.test(v) && Number(v) <= 100;
+        const effect = w => {
+            const v = draft()[w.reserve_field];
+            if (!valid(v)) return [t("0에서 100 사이의 정수를 입력하세요.", "Enter a whole number from 0 to 100."), "bad"];
+            const n = Number(v);
+            if (n === 0) return ["", ""];
+            if (n === 100) return [t("이 계정을 쓰지 않습니다", "This account is not used"), "warn"];
+            if (w.remaining_pct === null) return ["", ""];
+            return w.remaining_pct <= n ? [idle(a) ? t("이미 닿음", "Already reached") : t("이미 닿음", "Already reached"), "warn"]
+                : [QB.drafts.has(key) ? t(`${w.remaining_pct - n}%p 더 씀`, `${w.remaining_pct - n} points to use`) : "", ""];
+        };
+        const notes = {};
+        const foot = h("div.savebar", {hidden:!QB.drafts.has(key)});
+        const refresh = () => {
+            for (const w of mine) { const [text, kind] = effect(w); notes[w.name].textContent = text; notes[w.name].className = `effect ${kind}`; }
+            const bad = Object.values(draft()).some(v => !valid(v));
+            foot.hidden = !QB.drafts.has(key);
+            save.disabled = bad;
+        };
+        const input = w => (e => {
+            const next = {...draft(), [w.reserve_field]:e.target.value.trim()};
+            if (mine.every(x => next[x.reserve_field] === String(saved[x.reserve_field]))) QB.drafts.delete(key); else QB.drafts.set(key, next);
+            e.target.setAttribute("aria-invalid", String(!valid(next[w.reserve_field])));
+            refresh();
+        });
+        const save = button(t("저장","Save"), async () => {
+            const d = draft();
+            // A limit with no row here keeps its saved number.
+            const values = {reserve_5h:Number(d["5h"] ?? a.reserve_5h), reserve_7d:Number(d["7d"] ?? a.reserve_7d)};
+            if (await QB.run("reserve", {id:a.id, ...values}, t("남겨 둘 양을 저장했습니다. 다음 요청부터 적용됩니다.", "Saved. It applies from the next request."), {draft:key})) { QB.drafts.delete(key); QB.redraw(); }
+        }, {kind:"primary", key:"keep:save"});
+        foot.append(h("span", null, t("저장하지 않은 변경", "Unsaved change")), button(t("되돌리기","Undo"), () => { QB.drafts.delete(key); QB.redraw(); }, {key:"keep:undo"}), save);
+        const [more, moreText] = QB.info(t("한도 막대","Limit bars"), [legend(a), h("span", null, t("남겨 둘 양에 닿으면 새 대화는 다른 계정에서 시작하고, 하던 대화는 한도를 다 썼을 때와 똑같이 움직입니다. 이미 보낸 요청은 끝까지 가므로 조금 더 줄 수 있습니다. 0%는 다 쓰기, 100%는 이 계정을 쓰지 않기입니다.", "At the kept amount, new conversations start on another account and current ones act as if the limit were used up. Requests already sent finish, so slightly less may be left. 0% uses everything; 100% never uses this account."))]);
+        const table = h("div.limits", {role:"table", "aria-label":t("남은 사용량과 남겨 둘 양", "Usage left and kept amount")},
+            h("div.lrow.lhead", {role:"row"}, h("span", {role:"columnheader"}, h("span.sr", null, t("한도","Limit"))), h("span", {role:"columnheader"}, t("남은 사용량","Usage left"), more), h("span", {role:"columnheader"}, icon("shield"), W.keep())),
+            rows.map(w => h("div.lrow", {role:"row"},
+                h("span.lname", {role:"rowheader"}, W.window(w)),
+                h("div.left", {role:"cell"}, h("div.nums", null, h("b", {class:w.limited === "quota" ? "zero" : ""}, say(w)),
+                        h("span.when", {title:t("초기화","Resets")}, w.reset_at ? [icon("refresh"), h("span.sr", null, t("초기화 ","resets ")), fmt.whenLong(w.reset_at)] : w.remaining_pct === null ? "" : t("시작 전", "not started"))),
+                    QB.bar(a, w, "big"), h("small", {class:w.forecast?.outcome === "runs_out" && !w.limited ? "soon" : ""}, forecast(w, idle(a)))),
+                h("div.keepin", {role:"cell"}, w.reserve_field && QB.number(`keep:${a.id}:${w.name}`, draft()[w.reserve_field], {label:`${W.window(w)} ${W.keep()}`, oninput:input(w), describedby:`eff-${w.name}`}),
+                    w.reserve_field && (notes[w.name] = h("small.effect", {id:`eff-${w.name}`, "aria-live":"polite"}))))));
+        refresh();
+        for (const m of a.model_windows || []) table.append(h("div.lrow.model", {role:"row"}, h("span.lname", {role:"rowheader"}, m.label), h("div.left", {role:"cell"}, h("div.nums", null, h("b", null, say(m)), h("span.when", null, [icon("refresh"), h("span.sr", null, t("초기화 ","resets ")), fmt.whenLong(m.reset_at)]))), h("span", {role:"cell"})));
+        return h("section.sec.first", null, moreText, table, a.windows.some(w => w.expiry_marks.length || w.goal_pct !== null) && h("p.marks", null, legend(a, true)), foot);
+    };
+    const newWork = a => {
+        const key = `spread:${a.id}`;
+        const all = QB.state.settings.spread_threshold;
+        const running = a.effective_spread_threshold;
+        const open = QB.drafts.has(key) || a.spread_threshold !== null;
+        const value = QB.drafts.get(key) ?? String(a.spread_threshold ?? all);
+        const save = button(t("저장","Save"), async () => {
+            const n = QB.drafts.get(key) ?? value;
+            if (!/^[1-9]\d{0,2}$/.test(n)) return QB.notice(t("1 이상의 정수를 입력하세요.", "Enter a whole number, 1 or more."), "bad");
+            if (await QB.run("account_spread", {id:a.id, spread_threshold:Number(n)}, t("저장했습니다.", "Saved."), {draft:key})) { QB.drafts.delete(key); QB.redraw(); }
+        }, {kind:"primary", key:"spread:save"});
+        save.hidden = !QB.drafts.has(key);
+        return QB.section([t("새 대화", "New conversations")],
+            QB.row([icon("chatplus"), t("새 대화 받기", "Take new conversations")], QB.toggle(t("새 대화 받기", "Take new conversations"), !a.drain, on => QB.run("account", {id:a.id, operation:on ? "undrain" : "drain"},
+                on ? t("새 대화를 다시 받습니다.", "New conversations can start here again.") : t("새 대화를 받지 않습니다. 하던 대화는 계속합니다.", "No new conversations start here. Current ones continue.")), {key:"drain"}),
+                idle(a) ? t("이 계정을 다시 쓰기 시작한 뒤의 설정입니다. 꺼도 하던 대화는 계속합니다.", "Applies once this account is in use again. Turning it off lets current conversations continue.") : t("꺼도 하던 대화는 계속합니다. 대화까지 멈추려면 위의 ‘일시정지’를 쓰세요.", "Turning this off lets current conversations continue. To stop those too, use Pause above.")),
+            QB.row([icon("layers"), t("동시에 맡길 대화 수", "Conversations at once")], h("div.inline", null,
+                QB.choices(t("동시에 맡길 대화 수", "Conversations at once"), [["all", t(`공통 (${all}개)`, `Shared (${all})`)], ["own", t("따로 정하기", "Own number")]], open ? "own" : "all", async v => {
+                    if (v === "own") { QB.drafts.set(key, String(a.spread_threshold ?? all)); QB.redraw(); document.getElementById(`spread:${a.id}`)?.focus(); return; }
+                    QB.drafts.delete(key);
+                    if (a.spread_threshold === null) return QB.redraw();
+                    QB.run("account_spread", {id:a.id, spread_threshold:null}, t("모든 계정과 같은 값을 씁니다.", "Uses the same number as all accounts."));
+                }, {key:"spread"}),
+                open && QB.number(`spread:${a.id}`, value, {unit:t("개",""), label:t("이 계정에 동시에 맡길 대화 수", "Conversations at once on this account"), oninput:e => {
+                    const v = e.target.value.trim(); if (v === String(a.spread_threshold)) QB.drafts.delete(key); else QB.drafts.set(key, v); save.hidden = !QB.drafts.has(key); }}), save,
+                running !== null && running !== undefined && running !== (a.spread_threshold ?? all) && h("small.badtext", null, t(`실행 중인 값 ${running}`, `running with ${running}`))),
+                t("이만큼 차면 새 대화를 여유 있는 다른 계정에 먼저 맡깁니다. 막는 한도는 아닙니다.", "Once this many are running, new conversations prefer an account with room. It is not a hard cap.")));
+    };
+    const creditFlip = a => async on => {
+            const c = a.credits;
+            if (on && !await QB.ask({title:t("이 계정의 유료 크레딧을 쓸까요?", "Use this account’s paid credits?"), confirm:t("유료 크레딧 사용", "Use paid credits"),
+                body:[h("p.target", null, "Codex ", QB.name(a.name)), h("p", null, t("한도를 다 쓴 뒤에도 하던 대화와 새 대화가 크레딧으로 이어집니다. 크레딧은 실제 비용이 드는 잔액입니다.", "After the limit is used up, current and new conversations continue on credits. Credits are a balance that costs real money.")),
+                    h("p", null, t(`현재 남은 크레딧: ${c.unlimited ? "무제한" : c.balance === null ? "확인 전" : fmt.num(c.balance)}. 끌 때까지 계속 적용됩니다.`, `Credits left: ${c.unlimited ? "unlimited" : c.balance === null ? "not checked" : fmt.num(c.balance)}. This stays on until you turn it off.`))], acknowledge:t("이해했습니다", "I understand")})) return;
+            QB.run("account", {id:a.id, operation:on ? "credits_on" : "credits_off", accept_paid:on || undefined}, on ? t("한도를 다 쓰면 크레딧을 씁니다.", "Credits are used once the limit is reached.") : t("크레딧을 쓰지 않습니다.", "Credits are not used."));
+    };
+    const credits = a => {
+        const c = a.credits;
+        if (!c) return null;
+        const flip = creditFlip(a);
+        return QB.section([t("유료 크레딧", "Paid credits")],
+            QB.row([icon("coins"), t("한도를 다 쓰면 크레딧 사용", "Use credits after the limit")], QB.toggle(t("한도를 다 쓰면 크레딧 사용", "Use credits after the limit"), c.allowed, flip, {key:"credits"}),
+                c.allowed ? t("한도를 다 쓴 뒤 크레딧으로 이어 갑니다.", "Continues on credits after the limit.") : t("꺼져 있어 크레딧을 쓰지 않습니다. 한도를 다 쓰면 다른 계정을 씁니다.", "Off, so credits are protected. After the limit another account is used.")),
+            QB.row([icon("wallet"), t("남은 크레딧", "Credits left")], h("span", null, h("b", null, c.unlimited ? t("무제한","Unlimited") : c.balance === null ? t("확인 전","Not checked") : fmt.num(c.balance)), c.per_hour ? t(` · 시간당 약 ${c.per_hour} 사용`, ` · about ${c.per_hour} an hour`) : "")));
+    };
+    const consent = () => t("동의합니다", "I agree");
+    const resets = a => {
+        const r = a.reset;
+        if (!r || r.state === "unsupported") return null;
+        const check = button(t("리셋권 확인", "Check reset credits"), () => QB.run("reset_refresh", {id:a.id}, t("리셋권을 확인했습니다. 쓰지는 않았습니다.", "Checked. No credit was used.")), {key:"reset:check", icon:"refresh"});
+        if (r.state === "unknown" || r.count === null || r.count === undefined) return QB.section([t("리셋권", "Reset credits")], QB.row([icon("ticket"), t("보유", "Held")], h("div.inline", null, h("span", null, t("확인 전","Not checked")), check), t("확인만으로는 쓰지 않습니다.", "Checking never uses one.")));
+        if (r.unknown) return QB.section(t("리셋권", "Reset credits"), h("p.warnbox", null, t("마지막 리셋권을 썼는지 아직 확인되지 않았습니다. 확인하기 전에는 다시 쓸 수 없습니다.", "It is not known yet whether the last credit was used. Check before using another.")), QB.row([icon("ticket"), t("보유", "Held")], check));
+        // The host prepares what would happen (which credit, what it changes). Nothing is used before the phrase.
+        const use = async grant => {
+            const r1 = await QB.run("reset_preview", {id:a.id, grant_id:grant}, "");
+            if (!r1) return;
+            if (r1.choices) {
+                let pick = (r1.choices.find(x => x.recommended && x.usable) || r1.choices.find(x => x.usable))?.id;
+                if (!pick) return QB.notice(QB.errorText("reset_refused"), "bad");
+                const ok = await QB.ask({title:t("어느 리셋권을 쓸까요?", "Which reset credit?"), confirm:t("다음","Next"), body:r1.choices.map(x => h("label.ack", null, h("input", {type:"radio", name:"grant", value:x.id, checked:x.id === pick, disabled:!x.usable, onchange:() => { pick = x.id; }}),
+                    h("span", null, h("b", null, x.label), x.recommended && t(" · 추천"," · recommended"), h("br"), h("small.muted", null, x.detail))))});
+                return ok ? use(pick) : undefined;
+            }
+            const p = r1.preview;
+            const answer = await QB.ask({title:p.title, confirm:t("리셋권 1개 사용", "Use one reset credit"), danger:true, phrase:consent(),
+                body:[h("p.target", null, `${W.provider(a.provider)} `, QB.name(a.name)), p.body.split("\n").map(x => h("p", null, x)), h("p", null, t("쓴 리셋권은 되돌릴 수 없습니다.", "A used credit cannot be restored."))]});
+            if (answer) QB.run("reset_use", {id:a.id, preview_token:p.token, phrase:answer}, t("리셋권 1개를 써서 한도를 초기화했습니다.", "Used one reset credit. The limits were reset."), {unknown:QB.errorText("reset_unknown")});
+        };
+        const flip = async on => {
+            if (!on) return QB.run("reset_auto", {action:"disable", id:a.id}, t("자동 사용을 껐습니다. 이미 보낸 요청은 취소되지 않습니다.", "Automatic use is off. A request already sent is not cancelled."));
+            const answer = await QB.ask({title:t("만료 직전 리셋권을 자동으로 쓸까요?", "Use expiring reset credits automatically?"), confirm:t("이 계정에서 켜기", "Turn on for this account"), phrase:consent(),
+                body:[h("p.target", null, `${W.provider(a.provider)} `, QB.name(a.name)), h("ol", null,
+                    h("li", null, t("만료 10분 전에 알립니다. 알림을 꺼도 자동 사용은 계속됩니다.", "You are alerted 10 minutes before expiry. Muting alerts does not stop automatic use.")),
+                    h("li", null, t("만료 5분 전에 한도를 다시 확인합니다. 만료 뒤에 초기화될 한도 중 하나라도 5% 이상 썼으면 1개를 씁니다.", "Limits are rechecked 5 minutes before expiry. If any limit that resets after expiry is at least 5% used, one credit is used.")),
+                    h("li", null, t("리셋권을 쓴 뒤 1시간 안에 또 쓰려 하면 막고, 모든 계정의 자동 사용을 끕니다.", "A second attempt within one hour is blocked and turns automatic use off for every account."))),
+                    h("p", null, t("앞으로 받는 리셋권에도 적용됩니다. 쓴 리셋권은 되돌릴 수 없습니다.", "This also covers future credits. A used credit cannot be restored."))]});
+            if (answer) QB.run("reset_auto", {action:"enable", id:a.id, binding:r.auto?.binding, auto_revision:QB.state.reset_auto?.revision, phrase:answer}, t("자동 사용을 켰습니다. 지금 쓰지는 않습니다.", "Automatic use is on. Nothing is used now."));
+        };
+        const log = (QB.state.reset_auto?.events || []).filter(e => !e.account || e.account === a.id);
+        return QB.section([t("리셋권", "Reset credits")],
+            QB.state.reset_auto?.blocked_until && h("p.warnbox", null, t(`안전을 위해 자동 사용이 멈췄습니다. ${fmt.whenLong(QB.state.reset_auto.blocked_until)}부터 다시 켤 수 있습니다.`, `Automatic use was stopped for safety. It can be turned on again after ${fmt.whenLong(QB.state.reset_auto.blocked_until)}.`)),
+            QB.row([icon("ticket"), t("보유", "Held")], h("div.inline", null, h("b", {title:t(`${r.count}개`, String(r.count))}, r.count ? t(`${r.count}개`, String(r.count)) : t("없음","None")), new Set(r.grants.map(g => QB.pick(g.label || ""))).size === 1 && QB.pick(r.grants[0].label || "") && h("small.muted", null, QB.pick(r.grants[0].label)), r.grants.filter(g => g.expires_at).map(g => h("span.count", {title:t(`${fmt.whenLong(g.expires_at)} 만료`, `Expires ${fmt.whenLong(g.expires_at)}`)}, icon("clock"), t(`${fmt.span(new Date(g.expires_at) - QB.now())} 뒤 만료`, `expires in ${fmt.span(new Date(g.expires_at) - QB.now())}`))), r.count > 0 && button(t("1개 사용…","Use one…"), () => use(), {icon:"zap", key:"reset:use", disabled:!a.can.reset}), check),
+                [t("한도를 바로 초기화하는 이용권입니다. 확인만으로는 쓰지 않습니다.", "A credit resets the limits right away. Checking never uses one."), r.grants.filter(g => g.expires_at).map(g => t(`${fmt.whenLong(g.expires_at)} 만료 (${fmt.span(new Date(g.expires_at) - QB.now())} 뒤)`, `expires ${fmt.whenLong(g.expires_at)} (in ${fmt.span(new Date(g.expires_at) - QB.now())})`)).join(" · "), r.refusal && t("지금은 쓸 수 없음","cannot be used now"), r.observed_at && t(`${fmt.ago(r.observed_at)} 확인`, `checked ${fmt.ago(r.observed_at)}`)].filter(Boolean).join(" · ")),
+            QB.row([icon("zap"), t("만료 직전 자동 사용", "Use automatically before expiry")], QB.toggle(t("만료 직전 자동 사용", "Use automatically before expiry"), r.auto?.enabled, flip, {key:"reset:auto", disabled:!r.auto?.allowed && !r.auto?.enabled}),
+                log.length ? log.map(e => `${fmt.when(e.at)} ${QB.autoEvent(e.kind)}`).join(" · ") : t("아직 자동으로 쓴 기록이 없습니다.", "Nothing has been used automatically yet.")));
+    };
+    const talks = a => {
+        const mine = QB.state.conversations.filter(c => c.account === a.id);
+        if (!mine.length) return null;
+        return QB.section([t("이 계정의 대화", "Conversations on this account")],
+            h("div.talks", null, mine.slice(0, 5).map(c => h("button.talk", {type:"button", "data-key":`talk:${c.id}`, onclick:() => QB.go({page:"conversations", conversation:c.id})},
+                QB.talkDot(c), h("b", null, c.label), h("small", null, QB.talkState(c))))),
+            mine.length > 5 && button(t(`모두 보기 (${mine.length})`, `Show all (${mine.length})`), () => QB.go({page:"conversations", account:a.id}), {key:"talks:all"}));
+    };
+    const signin = a => {
+        const l = a.login;
+        const source = {oauth:t("quota-baton에서 로그인","Signed in from quota-baton"), takeover:t("Claude Code·Codex에서 가져온 로그인","Taken over from Claude Code or Codex"), linked:t("다른 앱의 로그인을 함께 사용","Linked to another app’s sign-in")}[l.source];
+        const op = (operation, done) => () => QB.run("account", {id:a.id, operation}, done);
+        const off = async () => {
+            if (a.user_state === "disabled") return op("enable", t("계정을 켰습니다.", "The account is on."))();
+            if (await QB.ask({title:t("이 계정을 끌까요?", "Turn this account off?"), confirm:t("계정 끄기","Turn off"), body:[h("p.target", null, `${W.provider(a.provider)} `, QB.name(a.name)),
+                h("p", null, t("로그인과 설정은 남겨 두고 이 계정만 쓰지 않습니다. 사용량 확인도 멈춥니다. 잠깐 쉬게 하려면 일시정지를 쓰세요.", "The sign-in and settings are kept, but the account is not used and its usage is no longer checked. To rest it briefly, use Pause."))]})) op("disable", t("계정을 껐습니다.", "The account is off."))();
+        };
+        const remove = async () => {
+            if (await QB.ask({title:t("이 계정을 quota-baton에서 삭제할까요?", "Remove this account from quota-baton?"), confirm:t("계정 삭제","Remove account"), danger:true,
+                body:[h("p.target", null, `${W.provider(a.provider)} `, QB.name(a.name), a.name.email && h("small", null, a.name.email)), h("p", null, t("저장된 로그인과 이 계정의 설정을 지웁니다. Claude·OpenAI 쪽 로그인과 구독은 취소되지 않습니다. 다시 쓰려면 새로 로그인해야 합니다.", "The stored sign-in and this account’s settings are removed. This does not revoke the sign-in or cancel the subscription at the provider. You would need to sign in again."))]}))
+                if (await QB.run("account_delete", {id:a.id, confirm:true}, t("계정을 삭제했습니다.", "The account was removed."))) QB.go({page:"accounts"}, true);
+        };
+        return QB.section([t("로그인과 관리", "Sign-in and account")],
+            QB.row([icon("login"), t("로그인", "Sign-in")], h("div.inline", null, h("span", null, l.ok ? t("정상","Working") : t("다시 로그인 필요","Sign in again")), a.can.relogin && button(t("다시 로그인…","Sign in again…"), relogin(a), {key:"relogin"})),
+                [source, l.last_refresh_at && t(`${fmt.ago(l.last_refresh_at)} 갱신`, `renewed ${fmt.ago(l.last_refresh_at)}`)].filter(Boolean).join(" · ")),
+            QB.row([icon("refresh"), t("지금 갱신", "Renew now")], h("div.inline", null,
+                button(t("사용량 새로고침","Refresh usage"), op("refresh_usage", t("사용량을 새로 확인했습니다.", "Usage was checked.")), {icon:"refresh", key:"ref:usage", disabled:!a.can.refresh_usage}),
+                button(t("로그인 갱신","Renew sign-in"), op("refresh_token", t("로그인을 갱신했습니다.", "The sign-in was renewed.")), {icon:"key", key:"ref:token", disabled:!a.can.refresh_token}),
+                a.can.release_hold && button(t("한도 해제로 보고 다시 시도","Treat the limit as cleared and retry"), op("release_hold", t("다음 요청에서 다시 확인합니다.", "The next request checks again.")), {key:"ref:hold"})), t("‘로그인 갱신’은 저장된 로그인의 유효 시간만 늘립니다. 그래도 안 되면 다시 로그인하세요.", "Renewing extends the stored sign-in. If that does not help, sign in again.")),
+            QB.row([icon("power"), t("사용 중단", "Stop using")], h("div.inline", null, button(a.user_state === "disabled" ? t("계정 켜기","Turn on") : t("계정 끄기…","Turn off…"), off, {icon:"power", key:"off"}),
+                button(t("계정 삭제…","Remove account…"), remove, {icon:"trash", key:"delete", kind:"danger", disabled:!a.can.delete})), t("끄면 일시정지와 달리 사용량 확인도 멈춥니다. 삭제하면 로그인도 지웁니다.", "Unlike Pause, turning it off also stops usage checks. Removing it deletes the sign-in too.")));
+    };
+    // The same story in a glance: one line for now, one icon line for what comes next. The full sentences are behind the info button.
+    const brief = a => {
+        const limited = a.windows.find(w => w.limited);
+        const until = limited?.reset_at ? fmt.whenLong(limited.reset_at) : "";
+        const waiting = QB.state.conversations.filter(c => c.account === a.id && c.waiting).length;
+        const stop = a.windows.map(stopAt).filter(Boolean).sort((x, y) => new Date(x.at) - new Date(y.at))[0];
+        const kept = a.windows.some(w => w.reserve_pct > 0 && w.reserve_pct < 100);
+        const next = stop && (stop.kept || !a.credits?.allowed) ? ["move", t(`${fmt.whenLong(stop.at)}쯤부터 새 대화는 다른 계정으로`, `From around ${fmt.whenLong(stop.at)}, new conversations go to another account`)]
+            : kept ? ["move", t("남겨 둘 양에 닿으면 새 대화는 다른 계정으로", "At the kept amount, new conversations go to another account")]
+            : a.credits?.allowed ? ["coins", t("다 쓰면 유료 크레딧으로 계속", "When used up, continues on paid credits")] : ["move", t("다 쓰면 새 대화는 다른 계정으로", "When used up, new conversations go to another account")];
+        const away = [a.next_account ? ["move", t(`새 대화는 ${QB.accountName(a.next_account)} 계정으로`, `New conversations go to ${QB.accountName(a.next_account)}`)] : ["hourglass", t("받을 계정이 없으면 그때까지 대기", "Requests wait if no account can take them")],
+            waiting > 0 && ["hourglass", t(`대화 ${waiting}개는 여기서 대기`, `${QB.count(waiting, "conversation")} waiting here`)]].filter(Boolean);
+        switch (a.state) {
+        case "in_use": return [t(`대화 ${a.active_conversations}개 사용 중`, `${QB.count(a.active_conversations, "conversation")} running`), [next, next[0] === "move" && ["hourglass", t("하던 대화도 그때 대화마다 정한 대로 대기하거나 이동", "Current ones then wait or switch, as set for each")]].filter(Boolean)];
+        case "ready": return [t("새 대화를 받을 수 있음", "Ready for new conversations"), [next]];
+        case "quota": return [t(`${until}까지 쉼`, `Resting until ${until}`), away];
+        case "reserve": return limited.reserve_pct === 100 ? [t("쓰지 않도록 설정됨", "Set to never be used"), []] : [t(`${until}까지 쉼`, `Resting until ${until}`), away];
+        case "credits": return [t("유료 크레딧으로 계속하는 중", "Running on paid credits"), until ? [["refresh", t(`${until}부터 다시 구독 사용량으로`, `Back to the subscription ${until}`)]] : []];
+        case "paused": { const held = a.windows.find(w => w.remaining_pct !== null && w.remaining_pct <= w.reserve_pct);
+            return [t("요청을 보내지 않음", "No requests are sent"), held ? [["clock", t(`다시 시작해도 ${fmt.whenLong(held.reset_at)}부터 사용`, `Even if resumed, used from ${fmt.whenLong(held.reset_at)}`)]] : []]; }
+        case "drain": return [a.active_conversations ? t(`하던 대화 ${a.active_conversations}개만 계속`, `Only ${QB.count(a.active_conversations, "current conversation")} may continue`) : t("새 대화를 받지 않음", "No new conversations"), []];
+        case "disabled": return [t("요청을 보내지 않음", "No requests are sent"), []];
+        default: return [t("요청을 보내지 못함", "Requests cannot be sent"), advice(a) ? [["alert", advice(a)]] : []];
+        }
+    };
+    const day = iso => new Date(iso).toLocaleDateString(QB.locale(), {year:"2-digit", month:"numeric", day:"numeric"});
+    const detail = a => {
+        const [head, steps] = brief(a);
+        const [whyFlip, why] = QB.info(t("지금 상태","Current state"), [QB.story(a), a.forecast_lines, a.notes].flat().filter(Boolean).join(" "));
+        const paused = a.user_state === "paused";
+        const todo = a.user_state === "active" && fix(a);
+        const primary = todo ? button(todo.text, todo.go, {key:"main", icon:todo.icon, kind:"primary"})
+            : a.user_state === "disabled" ? button(t("계정 켜기","Turn on"), () => QB.run("account", {id:a.id, operation:"enable"}, t("계정을 켰습니다.", "The account is on.")), {key:"main", icon:"power", kind:"primary"})
+            : button(paused ? t("다시 시작","Resume") : t("일시정지","Pause"), () => QB.run("account", {id:a.id, operation:paused ? "resume" : "pause"},
+                paused ? t("다시 시작했습니다.", "Resumed.") : t("일시정지했습니다. 이미 보낸 요청은 끝까지 갑니다.", "Paused. Requests already sent will finish.")), {key:"main", icon:paused ? "play" : "pause", kind:paused ? "primary" : ""});
+        const copied = async (value, what) => QB.notice(await QB.copy(value) ? t(`${what} 복사했습니다.`, `Copied the ${what}.`) : t("복사하지 못했습니다.", "Could not copy."), "ok");
+        return [h("header.dhead", null,
+                h("div.dtitle", null, QB.providerMark(a.provider), h("h1", {tabindex:"-1", id:"detail-title"}, QB.name(a.name)), chip(a)),
+                h("p.ids", null, a.plan && h("span", null, a.plan), h("span", null, icon("mail"), a.name.email || t("이메일 없음","No email")), a.name.email && button(t("이메일 복사","Copy email"), () => copied(a.name.email, t("이메일을","email")), {icon:"copy", only:true, key:"copy"}),
+                    a.name.tag !== a.id && h("span.mono", null, a.id), a.subscription && h("span", null, icon("calendar"), a.subscription.kind === "since" ? t(`${day(a.subscription.at)}부터 구독`, `since ${day(a.subscription.at)}`) : t(`${day(a.subscription.at)}까지 구독`, `until ${day(a.subscription.at)}`)), a.outside_used && h("span", {title:t("quota-baton 밖에서도 쓰고 있어 더 빨리 줄 수 있습니다", "Also used outside quota-baton, so it may drop faster")}, icon("external"), t("밖에서도 사용","Used elsewhere too"))),
+                h("div.story", null, h("div", null, h("p.brief", null, h("b", null, head), whyFlip), steps.map(([glyph, text]) => h("p.step", null, icon(glyph), text)), why, idle(a) && !a.login.ok && h("p", null, t("다시 켜려면 로그인도 다시 해야 합니다.", "It also needs a new sign-in before it can be used.")),
+                    a.pacing_until && new Date(a.pacing_until) > QB.now() && h("p", null, t("요청이 몰려 잠시 간격을 두고 보내고 있습니다.", "Requests are being spaced out for a moment.")),
+                    a.state === "quota" && a.credits?.balance > 0 && !a.credits.allowed && QB.state.providers.find(p => p.provider === a.provider)?.usable === 0 && button(t("유료 크레딧으로 이어 가기…","Continue on paid credits…"), () => creditFlip(a)(true), {key:"credits:go"})), primary),
+                a.model_limits.map(m => h("p.note", null, t(`${m.model}만 ${fmt.whenLong(m.until)}까지 사용 불가`, `${m.model} unavailable until ${fmt.whenLong(m.until)}`)))),
+            usage(a), newWork(a), credits(a), resets(a), talks(a), signin(a)];
+    };
+
+    /* ---------- right: summary of everything ---------- */
+    const task = a => h("li", null, icon("alert"), h("div", null, h("span.who", null, QB.providerMark(a.provider), QB.name(a.name)), h("small", null, W.state(a.state, a.state_text)[0])), button(fix(a).text, fix(a).go, {key:`task:${a.id}`, kind:"primary"}));
+    const summary = state => {
+        const tasks = state.accounts.filter(QB.needsYou).map(task);
+        const line = p => {
+            const verdict = ({available:[t("사용 가능","Available"),"use"], unavailable:[t("지금은 쓸 계정 없음","No account available now"),"limit"], credits:[t("유료 크레딧으로 사용 중","Running on paid credits"),"warn"], none:[t("계정 없음","No accounts"),"off"], unknown:[t("확인 전","Not checked"),"off"], off:[t("꺼짐","Off"),"off"]})[p.verdict] || [t("확인 전","Not checked"),"off"];
+            const first = QB.state.accounts.filter(a => a.provider === p.provider && a.user_state === "active").flatMap(a => a.windows.map(stopAt).filter(Boolean).map(x => ({...x, account:a.id}))).sort((x, y) => new Date(x.at) - new Date(y.at))[0];
+            const u = p.usage;
+            const [flip, text] = QB.info(W.provider(p.provider), [u && `${QB.totalLeft(u)}. ${QB.totalPace(u)}. ${QB.totalScope(u)}. `, p.detail]);
+            return h("article.prov-sum", null, h("h2", null, QB.providerMark(p.provider), h("span", {"aria-hidden":"true"}, W.provider(p.provider)), h("span.chip", {class:verdict[1]}, verdict[0]), flip),
+                u && [h("small.muted", null, t("주간 한도에서 남은 양","Weekly limits left")), QB.totalFigure(u), u.left !== null && h("div.bar.ok.big", {role:"img", "aria-label":`${QB.totalLeft(u)}. ${QB.totalPace(u)}`}, h("i.fill", {vars:{"--v":`${u.left / u.total * 100}%`}}), u.gap !== null && h("i.tick.pace", {vars:{"--v":`${(u.left - u.gap) / u.total * 100}%`}})), QB.totalOut(u) && h("small.muted", null, QB.totalOut(u))],
+                first && h("p.step", null, icon("clock"), h("span.muted", null, t("먼저 멈춤","Stops first")), h("b", null, fmt.whenLong(first.at)), QB.accountLink(first.account)),
+                p.earliest_back && h("p.step", null, icon("refresh"), h("span.muted", null, t("먼저 회복","Back first")), h("b", null, fmt.whenLong(p.earliest_back.at)), p.earliest_back.account && QB.accountLink(p.earliest_back.account)), text);
+        };
+        const recent = h("div.recent", {"aria-live":"off"});
+        QB.load({slot:"recent", node:recent, read:() => QB.api.activity({days:2}), draw:r => recent.replaceChildren(...r.rows.slice(0, 5).map(QB.eventRow)), failed:again => recent.replaceChildren(QB.loadFailed(again))});
+        const m = state.move_cost;
+        return [h("header.dhead", null, h("h1", {tabindex:"-1", id:"detail-title"}, t("전체 요약","Summary"))),
+            tasks.length > 0 && h("section.sec.todo", null, h("h3", null, t("할 일", "Needs you")), h("ul", null, tasks)),
+            h("div.provs", null, state.providers.filter(p => p.total).map(line)),
+            h("section.sec", null, h("div.sechead", null, h("h3", null, t("최근 기록", "Recent activity")), button(t("모두 보기","Show all"), () => QB.go({page:"activity"}), {key:"recent:all"})), recent),
+            m && h("details", {"data-key":"movecost"}, h("summary", null, t("계정을 옮기며 다시 읽은 토큰", "Tokens reread after account changes")),
+                QB.row(t("최근 1시간", "Last hour"), h("b", null, fmt.num(m.hour_tokens))), QB.row(t("최근 24시간", "Last 24 hours"), h("b", null, fmt.num(m.day_tokens)),
+                    t(`${fmt.whenLong(m.observed_since)}부터 측정 · 측정 ${m.known}건, 미측정 ${m.unknown}건`, `measured since ${fmt.whenLong(m.observed_since)} · ${m.known} measured, ${m.unknown} not`)))];
+    };
+    const welcome = () => h("div.empty", null, h("h1", null, t("계정을 추가하면 시작됩니다", "Add an account to start")), h("p", null, t("Claude나 Codex 구독 계정으로 로그인하면 남은 사용량을 보고 여러 계정에 나눠 쓸 수 있습니다.", "Sign in with a Claude or Codex subscription to see what is left and share work across accounts.")),
+        button(t("계정 추가","Add account"), () => QB.go({page:"accounts", add:"subscription"}), {icon:"plus", kind:"primary", key:"add2"}));
+
+    pages.accounts = (state, route) => {
+        const a = route.account && account(route.account);
+        const k = route.key && state.keys.find(x => x.id === route.key);
+        const missing = (route.account && !a) || (route.key && !k);
+        const right = route.add ? QB.connectPanel(route, a) : a ? detail(a) : k ? QB.keyPanel(k) : missing
+            ? h("div.empty", null, h("h1", null, t("계정을 찾지 못했습니다", "That account was not found")), h("p", null, t("삭제되었거나 다른 PC의 계정일 수 있습니다. 목록에서 고르세요.", "It may have been removed. Choose one from the list.")))
+            : state.accounts.length ? summary(state) : !state.data_at ? h("div.empty", null, h("h1", null, t("코어에 연결할 수 없습니다", "The core cannot be reached")), h("p", null, t("다시 연결되면 계정이 여기에 나타납니다.", "Your accounts appear here when it reconnects."))) : welcome();
+        const picked = !!(route.account || route.key || route.add || route.summary);
+        return h("div.split", {class:picked ? "picked" : ""}, list(state, route),
+            h("div.detail", {"data-scroll":"detail"}, picked && QB.backButton(t("계정 목록","Accounts"), {page:"accounts"}), right));
+    };
+})();

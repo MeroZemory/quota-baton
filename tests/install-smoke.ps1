@@ -1,7 +1,7 @@
 # Pester-free. No release binaries, network, registry writes or real profile writes.
 [CmdletBinding()]
 param(
-    [string]$EvidenceDir = 'C:/_projects/SampleUser/quota-baton/.sandbox/reports/R17.1-evidence/install-smoke/pwsh'
+    [string]$EvidenceDir = (Join-Path $PSScriptRoot '../.work/R17.1-evidence/install-smoke/pwsh')
 )
 $ErrorActionPreference = 'Stop'
 # Load built-ins before synthetic profile/PATH isolation can hide their modules.
@@ -15,7 +15,7 @@ $installer = Join-Path $project 'install.ps1'
 $uninstaller = Join-Path $project 'uninstall.ps1'
 $EvidenceDir = [IO.Path]::GetFullPath($EvidenceDir)
 [void][IO.Directory]::CreateDirectory($EvidenceDir)
-$fixture = Join-Path $project ('.sandbox/install-smoke-' + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $project ('.work/install-smoke-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixture)
 $saved = @{}
 foreach ($name in @('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'QB_HOME', 'PATH', 'TEMP', 'TMP')) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -70,7 +70,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $env:QB_HOME 'keep.txt'), 'synthetic account data')
     $payload = Join-Path $fixture 'payload'
     [void][IO.Directory]::CreateDirectory($payload)
-    foreach ($name in @('quota-baton.exe', 'quota-baton-tray.exe')) { [IO.File]::WriteAllText((Join-Path $payload $name), 'NONEXECUTABLE dry-mode sentinel') }
+    foreach ($name in @('quota-baton.exe', 'quota-baton-tray.exe', 'quota-baton-app.exe')) { [IO.File]::WriteAllText((Join-Path $payload $name), 'NONEXECUTABLE dry-mode sentinel') }
     # An archive script body must not be executed or extracted by a dry run.
     [IO.File]::WriteAllText((Join-Path $payload 'install.ps1'), "throw 'downloaded body executed'")
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -139,6 +139,18 @@ try {
         try { & $installer -ZipPath $empty -InstallDir $install -WhatIf }
         catch { $refused = $_.Exception.Message -match 'Missing or ambiguous payload' }
         Assert $refused 'Missing tray was accepted'
+    }
+    Case 'package-without-app-window-is-announced' {
+        $older = Join-Path $fixture 'older'
+        [void][IO.Directory]::CreateDirectory($older)
+        foreach ($name in @('quota-baton.exe', 'quota-baton-tray.exe')) { [IO.File]::WriteAllText((Join-Path $older $name), 'sentinel') }
+        $olderZip = Join-Path $fixture 'older.zip'
+        [IO.Compression.ZipFile]::CreateFromDirectory($older, $olderZip)
+        [IO.File]::WriteAllText(($olderZip + '.sha256'), (Get-FileHash -LiteralPath $olderZip).Hash)
+        $output = (& $installer -ZipPath $olderZip -InstallDir $install -WhatIf 6>&1 | Out-String -Width 4096)
+        Assert ($output -match 'no app window' -and $output -match 'Dry run:') 'Older package was refused or not announced'
+        $output = (& $installer -ZipPath $smokeState.Zip -InstallDir $install -WhatIf 6>&1 | Out-String -Width 4096)
+        Assert ($output -notmatch 'no app window') 'Complete package was reported as lacking the app'
     }
     Case 'latest-and-version-download-resolution-mocked' {
         $smokeState.ApiCalls = @(); $smokeState.Downloads = @()
@@ -343,7 +355,7 @@ try {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
     Stop-Transcript | Out-Null
     # Only this run's resolved, unique sandbox path is disposable.
-    $sandbox = [IO.Path]::GetFullPath((Join-Path $project '.sandbox')) + [IO.Path]::DirectorySeparatorChar
+    $sandbox = [IO.Path]::GetFullPath((Join-Path $project '.work')) + [IO.Path]::DirectorySeparatorChar
     if (-not ([IO.Path]::GetFullPath($fixture)).StartsWith($sandbox, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe fixture cleanup path' }
     Remove-Item -LiteralPath $fixture -Recurse -Force
 }

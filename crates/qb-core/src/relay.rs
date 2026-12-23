@@ -28,6 +28,7 @@ pub(crate) mod notices;
 mod outcome;
 mod paid_fallback;
 mod quota_wait;
+mod reply_tools;
 mod response;
 mod selection_guard;
 mod sse_shape;
@@ -339,6 +340,12 @@ impl RelayState {
     }
     pub fn dashboard(&self) -> &Arc<crate::dashboard::runtime::Runtime> {
         self.observability.dashboard()
+    }
+    pub(crate) fn consumption(
+        &self,
+        range: crate::observability::consumption::Range,
+    ) -> qb_proto::consumption::ConsumptionResponse {
+        self.observability.consumption(range)
     }
     pub fn login_service(&self) -> crate::oauth::LoginService {
         crate::oauth::LoginService::new(

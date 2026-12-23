@@ -11,19 +11,17 @@ use std::time::{Duration, SystemTime};
 
 extern crate self as qb_tray;
 pub mod actions;
+pub mod app;
 pub mod client;
+pub mod conversation;
 #[cfg(test)]
 mod dashboard_fixtures;
-pub mod dashboard_history;
 pub mod dashboard_model;
-pub mod geometry;
 pub mod i18n;
 mod i18n_client_strings;
 mod i18n_shell_strings;
 pub mod provider_usage;
 pub mod quit_phrase;
-#[cfg(windows)]
-pub mod render;
 #[cfg(windows)]
 pub mod snapshot_render;
 pub mod state;
@@ -2154,8 +2152,8 @@ mod tests {
         assert_eq!(row_height(&rows[5]), 92.0);
         // R19 keeps the four main accounts and hides one re-login plus two
         // disabled accounts behind one 28-DIP disclosure. Legacy Row geometry
-        // above remains unchanged. R27 adds three 22-DIP Codex reset lines,
-        // taking the measured native fixture from 793 to 859 DIPs.
+        // above remains unchanged. Include three 22-DIP Codex reset lines,
+        // two stable forecast slots and one 20-DIP bar key or alert.
         let collapsed = native_render::content_height(&rows, false);
         let view = v2::project(FIXTURE, SystemTime::now()).unwrap();
         let group = view
@@ -2166,7 +2164,7 @@ mod tests {
         assert_eq!(group.disabled_rows.len(), 3);
         assert!(!group.auto_expand_recommended);
         // One-line limits save 12 DIPs on each two-window row and 8 on the single-window row.
-        assert_eq!(collapsed, 859.0 - 3. * 12. - 8.);
+        assert_eq!(collapsed, 879.0 - 3. * 12. - 8.);
         assert_eq!(
             native_render::content_height(&rows, true) - collapsed,
             3. * 44.

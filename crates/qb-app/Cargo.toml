@@ -1,0 +1,24 @@
+[package]
+name = "qb-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "quota-baton-app"
+path = "src/main.rs"
+
+# Tauri and WebView2 belong to this process alone: the tray never links them.
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+clap.workspace = true
+qb-core.workspace = true
+qb-tray = { path = "../qb-tray" }
+serde_json.workspace = true
+sha2.workspace = true
+tauri = { version = "=2.13.1", default-features = false, features = ["wry", "compression", "common-controls-v6", "custom-protocol"] }
+windows.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-build = { version = "=2.8.1", default-features = false }

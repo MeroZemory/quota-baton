@@ -74,12 +74,8 @@ pub(super) fn row(key: &PaidKeyView, keys: &[PaidKeyView], now: DateTime<Utc>) -
         (t("예비", "Standby"), Tone::Ok)
     };
     let detail = format!("{} {spent} / {limit}", t("오늘", "Today"));
-    let label = clean(&key.label);
-    let name = if keys.iter().filter(|peer| peer.label == key.label).count() > 1 {
-        format!("{} · {}", label, key.id)
-    } else {
-        label
-    };
+    let name_parts = key_names(keys).remove(&key.id).unwrap_or_default();
+    let name = name_parts.full();
     let kind = t("API 키", "API key");
     let tooltip = format!(
         "{} · {} · {text}\n{} {} / {limit}\n{} {} / {}\n{}\n{}",
@@ -121,7 +117,7 @@ pub(super) fn row(key: &PaidKeyView, keys: &[PaidKeyView], now: DateTime<Utc>) -
         },
         ..Default::default()
     };
-    let mut row = project_row(&raw, name.clone(), now);
+    let mut row = project_row(&raw, name_parts, now);
     row.paid = Some(PaidRow {
         spent,
         limit,

@@ -412,7 +412,9 @@ async fn d44_promo_is_codex_only_on_reserve_answers() {
                     .unwrap();
                 let text = String::from_utf8_lossy(&body);
                 assert!(
-                    text.contains("quota-baton Settings > Subscriptions (or config.toml)"),
+                    text.contains(
+                        "Keep unused amount under Accounts in the quota-baton app (or reserve_"
+                    ),
                     "{label}: {text}"
                 );
             }

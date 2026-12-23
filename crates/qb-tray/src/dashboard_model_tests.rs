@@ -3,6 +3,49 @@ use crate::dashboard_fixtures as fixtures;
 use fixtures::*;
 
 #[test]
+fn overview_account_filter_keeps_moves_from_and_to_exact_account() {
+    let mut data = r10_accounts(serde_json::json!([]));
+    data.activity = vec![
+        ActivityEvent {
+            seq: 1,
+            ts: Some(clock().utc()),
+            kind: "move".into(),
+            provider: "codex".into(),
+            account: Some("source".into()),
+            account_to: Some("target".into()),
+            data: ActivityData {
+                session: Some("aaaaaaaaaaaa".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ActivityEvent {
+            seq: 2,
+            ts: Some(clock().utc()),
+            kind: "move".into(),
+            provider: "codex".into(),
+            account: Some("other".into()),
+            account_to: Some("another".into()),
+            ..Default::default()
+        },
+    ];
+    for id in ["source", "target"] {
+        let mut state = DashboardState {
+            account_filter: Some(id.into()),
+            ..Default::default()
+        };
+        let view = project(&data, &mut state, &clock());
+        assert_eq!(view.recent.len(), 1);
+        assert_eq!(view.recent[0].session.as_deref(), Some("aaaaaaaaaaaa"));
+        assert!(
+            view.recent[0]
+                .body
+                .contains(crate::i18n::static_text("요청 결과 미확인"))
+        );
+    }
+}
+
+#[test]
 fn r271_old_account_tasks_clear_when_current_health_changes() {
     let mut raw = serde_json::json!({"id":"current","provider":"claude","plan":"pro",
         "user_state":"active","source":"oauth","health":{"kind":"needs_relogin"}});
@@ -294,7 +337,7 @@ fn r10_flat_account_status_uses_the_shared_chip_but_omits_serving_chip() {
             clock().utc().into(),
         )
         .unwrap();
-        let row = session_row(session, &accounts, &clock(), None);
+        let row = session_row(session, &accounts, &clock());
         assert_eq!(row.account_provider, "Claude");
         assert_eq!(row.account_chip.as_ref().map(|c| c.tone), expected);
     }
@@ -302,10 +345,10 @@ fn r10_flat_account_status_uses_the_shared_chip_but_omits_serving_chip() {
 
 #[test]
 fn r7_unknown_inflight_never_projects_idle_or_exact_zero() {
-    let mut data = snapshot();
-    let mut session:Session=serde_json::from_value(serde_json::json!({"id":"abcdef123456","provider":"codex","account":"cx-a","active":false,"inflight":{"requests":0,"ws_open":0},"inflight_known":false})).unwrap();
+    let data = snapshot();
+    let session:Session=serde_json::from_value(serde_json::json!({"id":"abcdef123456","provider":"codex","account":"cx-a","active":false,"inflight":{"requests":0,"ws_open":0},"inflight_known":false})).unwrap();
     let c = clock();
-    let row = session_row(&session, &data.accounts, &c, None);
+    let row = session_row(&session, &data.accounts, &c);
     assert!(!row.inflight_known);
     assert!(row.dot.starts_with('—') && row.dot.contains("확인 전"));
     assert!(!row.dot.contains("쉬는 중"));
@@ -325,53 +368,28 @@ fn r7_unknown_inflight_never_projects_idle_or_exact_zero() {
             .iter()
             .any(|(key, value)| key == "연결" && value.starts_with('—'))
     );
-    data.sessions.sessions = vec![session.clone()];
-    let mut state = DashboardState {
-        range: Range::All,
-        ..Default::default()
-    };
-    let view = project(&data, &mut state, &c);
-    assert_eq!(view.inflight_count, 0);
-    assert!(!view.inflight_count_known);
-    assert_eq!(view.inflight_text(), "—");
-    let scene = crate::geometry::Scene::build(
-        &view,
-        &state,
-        [1024., 640.],
-        &crate::geometry::Metrics::default(),
-    );
-    assert!(
-        scene
-            .accessibility
-            .iter()
-            .any(|node| node.key == "header:counts" && node.name.contains("요청 중 —개"))
-    );
-    session.inflight.requests = Some(1);
-    session.inflight_known = true;
-    data.sessions.sessions.push(session);
-    assert_eq!(project(&data, &mut state, &c).inflight_text(), "≥1");
     let legacy: Session =
         serde_json::from_value(serde_json::json!({"id":"abcdef123456","inflight":{"requests":0}}))
             .unwrap();
     assert!(legacy.inflight_known);
     assert!(Session::default().inflight_known);
-    data.sessions.sessions = vec![legacy];
-    assert_eq!(project(&data, &mut state, &c).inflight_text(), "0");
 }
 #[test]
-fn r7_provider_selection_clears_event_account_filter_and_restores_other_groups() {
+fn r7_account_and_provider_filters_limit_groups_and_all_restores_them() {
     let data = snapshot();
     let c = clock();
-    let mut state = DashboardState::default();
-    state.activate(&crate::geometry::Target::AccountLink("cl-a".into()));
+    let mut state = DashboardState {
+        account_filter: Some("cl-a".into()),
+        ..Default::default()
+    };
     let filtered = project(&data, &mut state, &c);
     assert!(filtered.groups.iter().all(|g| g.id == "cl-a"));
-    state.activate(&crate::geometry::Target::Provider(ProviderFilter::Codex));
-    assert_eq!(state.account_filter, None);
+    state.account_filter = None;
+    state.provider = ProviderFilter::Codex;
     let codex = project(&data, &mut state, &c);
     assert!(!codex.flat.is_empty());
     assert!(codex.groups.iter().all(|g| g.provider == "codex"));
-    state.activate(&crate::geometry::Target::Provider(ProviderFilter::All));
+    state.provider = ProviderFilter::All;
     let all = project(&data, &mut state, &c);
     assert!(all.groups.iter().any(|g| g.id == "cl-a"));
     assert!(all.groups.iter().any(|g| g.provider == "codex"));
@@ -381,11 +399,8 @@ fn r7_core_completeness_false_zero_is_unknown_true_zero_is_known() {
     let data = snapshot();
     let c = clock();
     let mut s:Session=serde_json::from_value(serde_json::json!({"id":"abcdef123456","provider":"codex","account":"cx-a","requests_today":0,"failures_today":0,"subagents_today":0,"rate_wait_today":{"count":0,"total_ms":0},"counters_complete":false,"subagents_known":false,"moves_known":false})).unwrap();
-    assert_eq!(session_row(&s, &data.accounts, &c, None).requests, "—");
-    assert_eq!(
-        session_row(&s, &data.accounts, &c, None).request_count,
-        None
-    );
+    assert_eq!(session_row(&s, &data.accounts, &c).requests, "—");
+    assert_eq!(session_row(&s, &data.accounts, &c).request_count, None);
     let detail = SessionDetail {
         session: s.clone(),
         ..Default::default()
@@ -396,16 +411,16 @@ fn r7_core_completeness_false_zero_is_unknown_true_zero_is_known() {
     assert!(v.facts.iter().any(|(key, _)| key == "계정 이력 범위"));
     assert!(v.facts.iter().any(|(key, _)| key == "최근 요청 범위"));
     assert!(
-        session_row(&s, &data.accounts, &c, None)
+        session_row(&s, &data.accounts, &c)
             .memo
             .contains("이력 일부")
     );
     s.requests_today = Some(7);
-    assert_eq!(session_row(&s, &data.accounts, &c, None).requests, "—");
+    assert_eq!(session_row(&s, &data.accounts, &c).requests, "—");
     s.requests_today = Some(0);
     s.counters_complete = true;
     s.subagents_known = true;
-    assert_eq!(session_row(&s, &data.accounts, &c, None).requests, "0");
+    assert_eq!(session_row(&s, &data.accounts, &c).requests, "0");
     let d = SessionDetail {
         session: s,
         recent_requests_known: true,
@@ -452,9 +467,6 @@ fn r7_defaults_counts_grouping_tray_order_and_unknowns() {
     let mut state = DashboardState::default();
     let view = project(&data, &mut state, &clock());
     assert_eq!(view.session_count, 12);
-    assert_eq!(view.active_count, 10);
-    assert_eq!(view.inflight_count, 4);
-    assert_eq!(view.provider_counts, [12, 6, 6]);
     assert!(
         view.groups
             .iter()
@@ -527,62 +539,16 @@ fn r7_range_boundaries_provider_search_and_group_empty_reason() {
     assert_eq!(view.flat.len(), 12);
 }
 #[test]
-fn r7_all_flat_columns_sort_and_frozen_rows_update_without_jump() {
-    let mut data = snapshot();
-    let mut state = DashboardState {
-        grouped: false,
-        ..Default::default()
-    };
-    for key in [
-        SortKey::Status,
-        SortKey::Session,
-        SortKey::Account,
-        SortKey::Model,
-        SortKey::Start,
-        SortKey::LastActivity,
-        SortKey::Requests,
-        SortKey::Memo,
-    ] {
-        state.sort = key;
-        state.descending = false;
-        let v = project(&data, &mut state, &clock());
-        for pair in v.flat.windows(2) {
-            assert!(!compare_rows(&pair[0], &pair[1], key, false).is_gt());
-        }
-        state.descending = true;
-        let v = project(&data, &mut state, &clock());
-        for pair in v.flat.windows(2) {
-            assert!(!compare_rows(&pair[0], &pair[1], key, true).is_gt());
-        }
+fn r7_conversations_are_ordered_working_first_then_latest() {
+    let v = project(&snapshot(), &mut DashboardState::default(), &clock());
+    assert!(v.flat.len() > 1);
+    for pair in v.flat.windows(2) {
+        assert!(!compare_rows(&pair[0], &pair[1]).is_gt());
+        assert!(
+            (pair[1].inflight, pair[1].last_used) <= (pair[0].inflight, pair[0].last_used),
+            "a working conversation must not follow an idle one"
+        );
     }
-    state.sort = SortKey::Requests;
-    state.descending = true;
-    let before = project(&data, &mut state, &clock())
-        .flat
-        .iter()
-        .map(|r| r.id.clone())
-        .collect::<Vec<_>>();
-    state.pointer(ScrollRegion::Table, true, 100);
-    data.sessions.sessions[0].requests_today = Some(9000);
-    let after = project(&data, &mut state, &clock());
-    assert_eq!(
-        after.flat.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
-        before
-    );
-    assert!(
-        after
-            .flat
-            .iter()
-            .find(|r| r.id == "000000000000")
-            .unwrap()
-            .requests
-            .contains("9,000")
-    );
-    state.release_idle(5100);
-    assert_eq!(
-        project(&data, &mut state, &clock()).flat[0].id,
-        "000000000000"
-    );
 }
 #[test]
 fn r7_activity_same_seq_updates_first_placement_hidden_and_filter_counts() {
@@ -787,7 +753,6 @@ fn r7_detail_raw_eight_only_request_outcomes_and_removed_binding() {
     let data = snapshot();
     let mut state = DashboardState::default();
     let session = data.sessions.sessions[0].clone();
-    let ticket = state.select(Some(session.id.clone())).unwrap();
     let mut detail = SessionDetail {
         session,
         original_short_id: Some("raw-eight-NEVER-REST".into()),
@@ -810,19 +775,13 @@ fn r7_detail_raw_eight_only_request_outcomes_and_removed_binding() {
             ..Default::default()
         });
     }
-    assert!(state.publish_detail(&ticket, detail));
-    let view = project(&data, &mut state, &clock());
-    assert_eq!(
-        view.detail.as_ref().unwrap().raw_prefix.as_deref(),
-        Some("raw-eigh")
-    );
-    let rows = format!("{:?}", view.flat);
+    let view = |expired| detail_view(&detail, &data.accounts, &clock(), expired);
+    assert_eq!(view(false).raw_prefix.as_deref(), Some("raw-eigh"));
+    let rows = format!("{:?}", project(&data, &mut state, &clock()).flat);
     assert!(!rows.contains("raw-eigh"));
-    state.detail_removed(&ticket.id);
-    assert!(project(&data, &mut state, &clock()).detail.unwrap().expired);
+    assert!(view(true).expired && !view(false).expired);
     assert!(
-        view.detail
-            .unwrap()
+        view(false)
             .requests
             .iter()
             .any(|r| r.contains("속도 제한 오류를 그대로 전달"))
@@ -1038,22 +997,6 @@ fn r84_dashboard_group_header_keeps_each_usage_window_and_binding_chip() {
     assert!(group.windows[0].reset.contains("초기화"));
     assert_eq!(group.windows[1].remaining, "88% 남음");
     assert_eq!(group.chip, "사용 중");
-    let scene = crate::geometry::Scene::build(
-        &view,
-        &DashboardState::default(),
-        [1280., 900.],
-        &crate::geometry::Metrics::default(),
-    );
-    for (index, window) in group.windows.iter().enumerate() {
-        let node = scene
-            .accessibility
-            .iter()
-            .find(|n| n.key == format!("usage:cl-a:{index}"))
-            .unwrap();
-        assert!(node.name.contains(&window.label));
-        assert!(node.name.contains(&window.remaining));
-        assert!(node.name.contains(&window.reset));
-    }
 }
 #[test]
 fn r84_dashboard_window_uses_authoritative_cooling_reset() {
@@ -1388,7 +1331,7 @@ fn r10_relogin_stale_windows_have_observation_time_and_paused_metadata() {
         {"id":"paused","provider":"codex","user_state":"paused","health":{"kind":"ready"},"windows":[{"name":"5h","used_pct":100}]}
     ]));
     let view = project(&data, &mut DashboardState::default(), &clock());
-    assert!(view.groups.is_empty());
+    assert!(view.groups.iter().any(|g| g.id == "paused" && g.paused));
     let login = view
         .excluded_rows
         .iter()
@@ -1419,17 +1362,7 @@ fn r10_relogin_stale_windows_have_observation_time_and_paused_metadata() {
         r10_fact(&detail, "남은 양"),
         "확인 불가 · 14:00 기준 5시간 90% · 주간 80%"
     );
-    let paused = view
-        .excluded_rows
-        .iter()
-        .find(|row| row.raw.id == "paused")
-        .unwrap();
-    assert_eq!(paused.raw.user_state, "paused");
-    assert_eq!(
-        paused.excluded_reason,
-        Some(crate::i18n::static_text("일시 중지"))
-    );
-    assert!(paused.windows.is_empty());
+    assert!(!view.excluded_rows.iter().any(|row| row.raw.id == "paused"));
     let tile = view.usage.iter().find(|t| t.id == "paused").unwrap();
     assert!(tile.paused);
     assert_eq!(tile.windows[0].remaining_pct, 0);
@@ -1579,8 +1512,6 @@ fn r10_empty_group_ready_reason_and_client_sort_are_explicit() {
     ]));
     let view = project(&data, &mut DashboardState::default(), &clock());
     assert_eq!(view.session_count, 0);
-    assert_eq!(view.active_count, 0);
-    assert_eq!(view.inflight_count, 0);
     assert!(
         view.groups
             .iter()
@@ -1608,22 +1539,6 @@ fn r10_empty_group_ready_reason_and_client_sort_are_explicit() {
             .no_sessions
             .ends_with("새 세션을 배정하지 않습니다")
     );
-    let original = snapshot();
-    let mut a = session_row(
-        &original.sessions.sessions[0],
-        &original.accounts,
-        &clock(),
-        None,
-    );
-    let mut b = a.clone();
-    a.client = "Zulu".into();
-    b.client = "alpha".into();
-    assert!(compare_rows(&a, &b, SortKey::Client, false).is_gt());
-    assert!(compare_rows(&a, &b, SortKey::Client, true).is_lt());
-    a.client = "ALPHA".into();
-    a.short_id = "000001".into();
-    b.short_id = "000002".into();
-    assert!(compare_rows(&a, &b, SortKey::Client, false).is_lt());
 }
 
 #[test]
@@ -1922,7 +1837,7 @@ fn r101_unknown_totals_hide_stats_but_keep_failure_lower_bound_and_active_wait()
             .any(|(key, _)| key == "오늘 요청" || key == "속도 조절 대기")
     );
     assert!(
-        !session_row(&d.session, &snapshot().accounts, &clock(), None)
+        !session_row(&d.session, &snapshot().accounts, &clock())
             .memo
             .contains("오늘 요청 수 확인 전")
     );
@@ -1971,26 +1886,12 @@ fn r11_model_choice_wire_reasons_preserve_initial_timeline_and_explicit_move_wor
     }
 }
 
-// Existing presentation fixtures supply only selection. Route through the same
-// production projection with an explicit state; urgency tests provide real DTOs.
-fn session_row(
-    s: &Session,
-    accounts: &v2::View,
-    clock: &Clock,
-    selected: Option<&str>,
-) -> SessionRow {
-    let state = DashboardState {
-        selected: selected.map(str::to_owned),
-        ..Default::default()
-    };
-    super::session_row(s, accounts, clock, &state)
+// The production projection, for rows whose urgency does not matter.
+fn session_row(s: &Session, accounts: &v2::View, clock: &Clock) -> SessionRow {
+    super::session_row(s, accounts, clock, &DashboardState::default())
 }
 fn detail_view(d: &SessionDetail, accounts: &v2::View, clock: &Clock, expired: bool) -> DetailView {
-    let state = DashboardState {
-        selected: Some(d.session.id.clone()),
-        ..Default::default()
-    };
-    super::detail_view(d, accounts, clock, expired, &state)
+    super::detail_view(d, accounts, clock, expired, &DashboardState::default())
 }
 
 #[test]
@@ -2040,7 +1941,6 @@ fn r19_compact_session_detail_preserves_window_only_observation_plan_and_health(
         },
         &data.accounts,
         &clock(),
-        None,
     );
     assert_eq!(row.account_chip.as_ref().unwrap().text, "다시 로그인 필요");
     assert_eq!(format!("{:?}", compact.raw), raw_before);

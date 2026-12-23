@@ -31,13 +31,13 @@ impl MenuItem {
         match self {
             Self::Relogin => crate::i18n::static_text("다시 로그인"),
             Self::Pause => crate::i18n::static_text("일시정지"),
-            Self::Resume => crate::i18n::static_text("재개"),
-            Self::Disable => crate::i18n::static_text("비활성화"),
-            Self::Enable => crate::i18n::static_text("활성화"),
-            Self::ToggleDrain => crate::i18n::static_text("새 대화 받지 않기"),
-            Self::ToggleCredits => crate::i18n::static_text("유료 크레딧 사용 허용"),
+            Self::Resume => crate::i18n::static_text("다시 시작"),
+            Self::Disable => crate::i18n::static_text("계정 끄기"),
+            Self::Enable => crate::i18n::static_text("계정 켜기"),
+            Self::ToggleDrain => crate::i18n::static_text("새 대화 받기"),
+            Self::ToggleCredits => crate::i18n::static_text("한도를 다 쓰면 크레딧 사용"),
             Self::RefreshUsage => crate::i18n::static_text("사용량 새로고침"),
-            Self::RefreshTokens => crate::i18n::static_text("지금 갱신"),
+            Self::RefreshTokens => crate::i18n::static_text("로그인 갱신"),
             Self::Delete => crate::i18n::static_text("계정 삭제…"),
         }
     }
@@ -48,7 +48,8 @@ impl MenuItem {
 
     pub const fn checked(self, row: &Row) -> Option<bool> {
         match self {
-            Self::ToggleDrain => Some(row.drain),
+            // 메뉴 이름이 ‘새 대화 받기’라 체크가 켜져 있으면 받는 상태다.
+            Self::ToggleDrain => Some(!row.drain),
             Self::ToggleCredits => Some(row.allow_credits),
             _ => None,
         }
@@ -209,11 +210,15 @@ mod tests {
         let mut row = row();
         for item in [MenuItem::ToggleDrain, MenuItem::ToggleCredits] {
             assert!(item.is_toggle());
-            assert_eq!(item.checked(&row), Some(false));
+            assert_eq!(
+                item.checked(&row),
+                Some(item == MenuItem::ToggleDrain),
+                "{item:?}"
+            );
         }
         row.drain = true;
         row.allow_credits = true;
-        assert_eq!(MenuItem::ToggleDrain.checked(&row), Some(true));
+        assert_eq!(MenuItem::ToggleDrain.checked(&row), Some(false));
         assert_eq!(MenuItem::ToggleCredits.checked(&row), Some(true));
         assert!(!MenuItem::Pause.is_toggle());
         assert_eq!(MenuItem::Pause.checked(&row), None);
@@ -276,7 +281,7 @@ mod tests {
                 admin_operation(MenuItem::RefreshTokens, &row),
                 Some(AdminOperation::RefreshTokens)
             );
-            assert_eq!(MenuItem::RefreshTokens.label(&row), "지금 갱신");
+            assert_eq!(MenuItem::RefreshTokens.label(&row), "로그인 갱신");
         }
         row.source = "linked".into();
         assert!(!menu_items(&row).contains(&MenuItem::RefreshTokens));

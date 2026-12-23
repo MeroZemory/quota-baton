@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use crate::relay::{
     hold::{HOLD_LIMIT, HeldResponse},
     ledger::Completion,
+    reply_tools::ReplyTools,
     sse_shape,
 };
 
@@ -53,7 +54,7 @@ pub(in crate::relay) fn body(
     if let Some(decoded) = crate::relay::hold::decoded_side(response_headers, &held.prefix)
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&decoded)
     {
-        completion.record.cache_usage = crate::observability::cache_usage(&value);
+        observe_json(&mut completion, &value);
     }
     let mut observer = Observer::new(response_headers);
     observer.error_body = (!status.is_success()).then(Vec::new);
@@ -159,6 +160,11 @@ pub(in crate::relay) fn body(
             {
                 record.record.cache_usage = Some(usage);
             }
+            if let Some(record) = completion.as_mut()
+                && observer.category() == stream_observer::COMPLETED
+            {
+                record.observed_reply(observer.tool_calls());
+            }
             if let Some(sink) = observer.decoder.as_ref().map(Decoder::sink)
                 && sink.error_sequence != observed_error
             {
@@ -263,10 +269,17 @@ fn json_cache_usage(completion: &mut Completion, headers: &HeaderMap, body: Opti
     if let Some(raw) = body
         && let Some(decoded) = crate::relay::hold::decoded_side(headers, raw)
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&decoded)
-        && let Some(usage) = crate::observability::cache_usage(&value)
     {
+        observe_json(completion, &value);
+    }
+}
+
+/// A body that parsed as one JSON value was observed as a whole.
+fn observe_json(completion: &mut Completion, value: &serde_json::Value) {
+    if let Some(usage) = crate::observability::cache_usage(value) {
         completion.record.cache_usage = Some(usage);
     }
+    completion.observed_reply(ReplyTools::of_body(value));
 }
 
 fn stream_error() -> io::Error {
@@ -422,6 +435,14 @@ impl Observer {
             sink.terminal && !sink.failed && !sink.accounting_failed
         })
     }
+
+    /// Known only for a reply that succeeded with every event parsed.
+    fn tool_calls(&self) -> Option<u32> {
+        let sink = self.decoder.as_ref()?.sink();
+        self.accounting_success()
+            .then(|| sink.tools.count())
+            .flatten()
+    }
 }
 
 #[derive(Default)]
@@ -444,6 +465,7 @@ struct EventSink {
     error_event: Option<Vec<u8>>,
     error_sequence: u64,
     cache_usage: Option<crate::observability::CacheUsage>,
+    tools: ReplyTools,
 }
 
 impl EventSink {
@@ -505,6 +527,7 @@ impl EventSink {
                 if let Some(usage) = crate::observability::cache_usage(&event) {
                     crate::observability::merge_cache_usage(&mut self.cache_usage, usage);
                 }
+                self.tools.event(&event);
                 if let Some(kind) = event.get("type").and_then(serde_json::Value::as_str) {
                     self.terminal |= terminal_kind(kind.as_bytes());
                     self.failed |= kind == "response.failed";
@@ -704,6 +727,7 @@ impl Decoder {
                     error_event: None,
                     error_sequence: 0,
                     cache_usage: None,
+                    tools: ReplyTools::new(),
                 };
                 &EMPTY
             }
@@ -1857,6 +1881,198 @@ mod tests {
                 !text.contains("resp_rca") && !text.contains("msg_rca"),
                 "{label}: no content"
             );
+        }
+    }
+
+    fn claude_events(blocks: &[&str]) -> Vec<serde_json::Value> {
+        use serde_json::json;
+        let mut events = vec![json!({"type":"message_start","message":{"id":"private-id",
+            "usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":3}}})];
+        for (index, kind) in blocks.iter().enumerate() {
+            events.push(json!({"type":"content_block_start","index":index,
+                "content_block":{"type":kind,"id":"private-id","name":"private-tool"}}));
+            events.push(json!({"type":"content_block_delta","index":index,
+                "delta":{"type":"input_json_delta","partial_json":"private-args"}}));
+            events.push(json!({"type":"content_block_stop","index":index}));
+        }
+        // Cumulative, as documented: the last one is the reply's total.
+        events.push(json!({"type":"message_delta","usage":{"output_tokens":5}}));
+        events.push(json!({"type":"message_delta","usage":{"output_tokens":40}}));
+        events.push(json!({"type":"message_stop"}));
+        events
+    }
+
+    fn codex_events(items: &[&str], last: &str, padding: usize) -> Vec<serde_json::Value> {
+        use serde_json::json;
+        let mut events = vec![json!({"type":"response.created","response":{"id":"private-id"}})];
+        for kind in items {
+            events.push(json!({"type":"response.output_item.added",
+                "item":{"type":kind,"id":"private-id","name":"private-tool"}}));
+            events.push(json!({"type":"response.output_item.done",
+                "item":{"type":kind,"id":"private-id","name":"private-tool",
+                    "arguments":format!("private-args{}", "x".repeat(padding))}}));
+        }
+        events.push(
+            json!({"type":last,"response":{"id":"private-id","output":[],"usage":{
+            "input_tokens":10,"input_tokens_details":{"cached_tokens":4},"output_tokens":40}}}),
+        );
+        events
+    }
+
+    /// The ledger row after the client read `read` events and left.
+    async fn reply_row(
+        provider: Provider,
+        events: &[serde_json::Value],
+        read: usize,
+    ) -> serde_json::Value {
+        let fixture = Fixture::new();
+        let chunks: Vec<_> = events
+            .iter()
+            .map(|event| {
+                let kind = event["type"].as_str().unwrap();
+                Bytes::from(format!("event: {kind}\ndata: {event}\n\n"))
+            })
+            .collect();
+        let sent = chunks[..read].concat();
+        let upstream = futures_util::stream::iter(chunks.into_iter().take(read).map(Ok))
+            .chain(futures_util::stream::pending());
+        let headers = sse("identity");
+        let mut stream = body(
+            Completion::new(
+                fixture.obs.clone(),
+                &Method::POST,
+                "/v1/synthetic",
+                provider,
+                &HeaderMap::new(),
+            ),
+            HeldResponse {
+                prefix: Bytes::new(),
+                remainder: None,
+                stream: Box::pin(upstream),
+                terminal: None,
+                decision: CommitDecision::NormalData,
+                complete: false,
+            },
+            StatusCode::OK,
+            &headers,
+            "ok",
+        )
+        .into_data_stream();
+        let mut received = Vec::new();
+        while received.len() < sent.len() {
+            received.extend_from_slice(&stream.next().await.unwrap().unwrap());
+        }
+        assert_eq!(received, sent, "relayed bytes are unchanged");
+        drop(stream);
+        fixture.outcome().await;
+        let row = fixture.row().unwrap();
+        assert!(!row.to_string().contains("private-"), "{row}");
+        row
+    }
+
+    #[tokio::test]
+    async fn http_replies_record_final_output_and_tool_count() {
+        for (blocks, tools) in [
+            (&["thinking", "text"][..], 0),
+            (
+                &[
+                    "text",
+                    "tool_use",
+                    "tool_use",
+                    "server_tool_use",
+                    "web_search_tool_result",
+                ][..],
+                3,
+            ),
+        ] {
+            let events = claude_events(blocks);
+            let row = reply_row(Provider::Claude, &events, events.len()).await;
+            assert_eq!(row["outcome"], "ok");
+            assert_eq!(row["tool_calls"], tools);
+            assert_eq!(row["cache_usage"]["output_tokens"], 40);
+        }
+        for (items, tools) in [
+            (&["reasoning", "message"][..], 0),
+            (&["function_call", "custom_tool_call", "message"][..], 2),
+        ] {
+            let events = codex_events(items, "response.completed", 0);
+            let row = reply_row(Provider::Codex, &events, events.len()).await;
+            assert_eq!(row["outcome"], "ok");
+            assert_eq!(row["tool_calls"], tools);
+            assert_eq!(row["cache_usage"]["output_tokens"], 40);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_replies_without_complete_evidence_have_no_counts() {
+        // The client left before the end: the provisional output is not final.
+        for (provider, events) in [
+            (Provider::Claude, claude_events(&["tool_use"])),
+            (
+                Provider::Codex,
+                codex_events(&["function_call"], "response.completed", 0),
+            ),
+        ] {
+            let row = reply_row(provider, &events, events.len() - 1).await;
+            assert_eq!(row["outcome"], "client_drop");
+            assert!(row.get("tool_calls").is_none(), "{row}");
+            assert!(row["cache_usage"].get("output_tokens").is_none(), "{row}");
+            if provider == Provider::Claude {
+                assert_eq!(row["cache_usage"]["input_tokens"], 10);
+            } else {
+                assert!(row.get("cache_usage").is_none());
+            }
+        }
+        // An oversized event may have been a tool call. The usage is still read.
+        let events = codex_events(&["function_call", "message"], "response.completed", 70_000);
+        let row = reply_row(Provider::Codex, &events, events.len()).await;
+        assert_eq!(row["stream_observer"], stream_observer::COMPLETED);
+        assert!(row.get("tool_calls").is_none(), "{row}");
+        assert_eq!(row["cache_usage"]["output_tokens"], 40);
+        for (provider, events) in [
+            (Provider::Claude, claude_events(&["tool_use", "new_block"])),
+            (
+                Provider::Codex,
+                codex_events(&["function_call", "new_item"], "response.completed", 0),
+            ),
+            (
+                Provider::Codex,
+                codex_events(&["function_call"], "response.failed", 0),
+            ),
+        ] {
+            let row = reply_row(provider, &events, events.len()).await;
+            assert!(row.get("tool_calls").is_none(), "{row}");
+            assert_eq!(row["cache_usage"]["output_tokens"], 40);
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_json_replies_record_output_and_tool_count() {
+        let claude = r#"{"type":"message","content":[{"type":"text"},{"type":"tool_use","name":"private-tool"}],"usage":{"input_tokens":1,"output_tokens":9}}"#;
+        let compact = r#"{"object":"response.compaction","output":[],"usage":{"input_tokens":1,"output_tokens":9}}"#;
+        for (payload, tools) in [(claude, Some(1)), (compact, None)] {
+            let fixture = Fixture::new();
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "application/json".parse().unwrap());
+            let chunks: Vec<_> = payload
+                .as_bytes()
+                .chunks(7)
+                .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                .collect();
+            let received = axum::body::to_bytes(
+                fixture.body(Box::pin(futures_util::stream::iter(chunks)), &headers, "ok"),
+                usize::MAX,
+            )
+            .await
+            .unwrap();
+            assert_eq!(received.as_ref(), payload.as_bytes());
+            let row = fixture.row().unwrap();
+            assert_eq!(row["cache_usage"]["output_tokens"], 9);
+            assert_eq!(
+                row.get("tool_calls").and_then(serde_json::Value::as_u64),
+                tools
+            );
+            assert!(!row.to_string().contains("private-"));
         }
     }
 

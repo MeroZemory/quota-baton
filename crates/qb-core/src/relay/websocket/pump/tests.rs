@@ -600,6 +600,121 @@ async fn terminal_is_recorded_without_eof_and_failed_is_upstream_error() {
     assert_eq!(requests(&pair, 3).await.len(), 3);
 }
 
+async fn relay_turn(pair: &mut Pair, events: &[String]) {
+    let create = Message::Text(r#"{"type":"response.create","input":[]}"#.into());
+    pair.client.send(create.clone()).await.unwrap();
+    assert_eq!(next(&mut pair.peer).await, create);
+    for event in events {
+        let event = Message::Text(event.clone().into());
+        pair.peer.send(event.clone()).await.unwrap();
+        assert_eq!(next(&mut pair.client).await, event);
+    }
+}
+
+fn turn_events(items: &[&str], last: Value) -> Vec<String> {
+    let mut events = vec![serde_json::json!({"type":"response.created","response":{"id":"r"}})];
+    events.extend(items.iter().map(|kind| {
+        serde_json::json!({"type":"response.output_item.done",
+            "item":{"type":kind,"name":"private-tool","arguments":"private-args"}})
+    }));
+    events.push(last);
+    events.iter().map(Value::to_string).collect()
+}
+
+fn turn_end(kind: &str, status: &str) -> Value {
+    serde_json::json!({"type":kind,"response":{"id":"r","status":status,
+        "usage":{"input_tokens":10,"output_tokens":40}}})
+}
+
+#[tokio::test]
+async fn ws_turns_record_final_output_and_tool_count() {
+    let mut pair = pair(Duration::from_secs(60), false, 4 * PARSE_LIMIT).await;
+    // One finished item above the parse limit: relayed whole, never counted.
+    let oversized = serde_json::json!({"type":"response.output_item.done",
+        "item":{"type":"function_call","arguments":"x".repeat(PARSE_LIMIT)}})
+    .to_string();
+    let completed = || turn_end("response.completed", "completed");
+    let mut large = turn_events(&["function_call"], completed());
+    large.insert(1, oversized);
+    let cases = [
+        (turn_events(&["reasoning", "message"], completed()), Some(0)),
+        (
+            turn_events(
+                &["function_call", "custom_tool_call", "web_search_call"],
+                turn_end("response.done", "completed"),
+            ),
+            Some(3),
+        ),
+        (large, None),
+        (turn_events(&["future_item"], completed()), None),
+        (
+            turn_events(&["function_call"], turn_end("response.done", "incomplete")),
+            None,
+        ),
+        (
+            turn_events(&["function_call"], turn_end("response.failed", "failed")),
+            None,
+        ),
+        // The next turn on the socket starts from its own zero.
+        (turn_events(&[], completed()), Some(0)),
+    ];
+    for (index, (events, tools)) in cases.iter().enumerate() {
+        relay_turn(&mut pair, events).await;
+        let rows = requests(&pair, index + 1).await;
+        let row = &rows[index];
+        assert_eq!(
+            row.get("tool_calls").and_then(Value::as_u64),
+            *tools,
+            "case {index}: {row}"
+        );
+        assert_eq!(row["cache_usage"]["output_tokens"], 40, "case {index}");
+        assert!(!row.to_string().contains("private-"));
+    }
+}
+
+#[tokio::test]
+async fn ws_client_leaving_mid_turn_records_no_counts() {
+    let mut pair = pair(Duration::from_secs(60), false, 4 * PARSE_LIMIT).await;
+    let mut events = turn_events(
+        &["function_call"],
+        turn_end("response.completed", "completed"),
+    );
+    events.pop();
+    relay_turn(&mut pair, &events).await;
+    pair.client.close(None).await.unwrap();
+    let rows = requests(&pair, 1).await;
+    assert_ne!(rows[0]["outcome"], "ok");
+    assert!(rows[0].get("tool_calls").is_none(), "{}", rows[0]);
+    assert!(rows[0].get("cache_usage").is_none(), "{}", rows[0]);
+}
+
+#[tokio::test]
+async fn ws_item_without_response_id_is_not_guessed_between_open_turns() {
+    let mut pair = pair(Duration::from_secs(60), false, 4 * PARSE_LIMIT).await;
+    relay_turn(&mut pair, &[]).await;
+    relay_turn(&mut pair, &[]).await;
+    let mut events = vec![
+        r#"{"type":"response.created","response":{"id":"a"}}"#.to_owned(),
+        r#"{"type":"response.created","response":{"id":"b"}}"#.to_owned(),
+        r#"{"type":"response.output_item.done","item":{"type":"function_call"}}"#.to_owned(),
+    ];
+    for id in ["a", "b"] {
+        events.push(format!(
+            r#"{{"type":"response.completed","response":{{"id":"{id}","usage":{{"input_tokens":1,"output_tokens":2}}}}}}"#
+        ));
+    }
+    for event in events {
+        let event = Message::Text(event.into());
+        pair.peer.send(event.clone()).await.unwrap();
+        assert_eq!(next(&mut pair.client).await, event);
+    }
+    for row in requests(&pair, 2).await {
+        assert_eq!(row["outcome"], "ok");
+        assert_eq!(row["cache_usage"]["output_tokens"], 2);
+        assert!(row.get("tool_calls").is_none(), "{row}");
+    }
+}
+
 #[tokio::test]
 async fn precommit_error_and_interrupt_are_verbatim() {
     let mut pair = pair(Duration::from_secs(60), false, PARSE_LIMIT).await;

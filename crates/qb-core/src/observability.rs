@@ -1,4 +1,5 @@
 use crate::accounts::Provider;
+pub(crate) mod consumption;
 pub mod decision_comparison;
 pub mod decision_reader;
 pub(crate) mod forecast_log;
@@ -31,6 +32,9 @@ use std::{
 type StateWarning = qb_proto::admin_warning::AdminWarning<DateTime<Utc>>;
 
 const LEDGER_MAX_BYTES: u64 = 500_000_000;
+/// UTC days, today included. East of UTC the oldest of 30 local days begins in
+/// the file of the UTC day before it, so one more than the longest range.
+const LEDGER_DAYS: i64 = 31;
 const SYNC_INTERVAL: StdDuration = StdDuration::from_secs(1);
 const WARN_INTERVAL: StdDuration = StdDuration::from_secs(60);
 
@@ -109,6 +113,10 @@ pub struct RequestRecord {
     pub attempt_details: Vec<AttemptRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_usage: Option<CacheUsage>,
+    /// Number of tool calls in the reply (C12). Absent unless the whole reply
+    /// was observed. Never a name, argument, ID or type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_move: bool,
     /// HTTP response observer state: where usage/terminal observation stopped
@@ -135,6 +143,9 @@ pub struct CacheUsage {
     pub cache_creation_5m_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_1h_input_tokens: Option<u64>,
+    /// Final output count (C12), present only once the reply's end was seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
 }
 
 impl CacheUsage {
@@ -173,11 +184,13 @@ pub fn cache_usage(event: &serde_json::Value) -> Option<CacheUsage> {
         cache_creation_input_tokens: total,
         cache_creation_5m_input_tokens: split.map(|(five, _)| five),
         cache_creation_1h_input_tokens: split.map(|(_, hour)| hour),
+        // Claude's message_start holds a provisional count that a later
+        // message_delta replaces. It must never stand as the final one.
+        output_tokens: (event["type"] != "message_start")
+            .then(|| usage["output_tokens"].as_u64())
+            .flatten(),
     };
-    (result.input_tokens.is_some()
-        || result.cached_tokens.is_some()
-        || result.cache_creation_input_tokens.is_some())
-    .then_some(result)
+    (result != CacheUsage::default()).then_some(result)
 }
 
 /// Merge cumulative numeric fields from ONE turn, replacing present fields, never adding.
@@ -198,6 +211,7 @@ pub fn merge_cache_usage(target: &mut Option<CacheUsage>, incoming: CacheUsage) 
         current.cache_creation_5m_input_tokens = Some(five);
         current.cache_creation_1h_input_tokens = Some(hour);
     }
+    current.output_tokens = incoming.output_tokens.or(current.output_tokens);
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -476,6 +490,7 @@ pub struct Observability {
     forecast_log: std::sync::Mutex<Option<Arc<forecast_log::ForecastLog>>>,
     replay: std::sync::Mutex<Option<Arc<replay_runtime::Runtime>>>,
     dashboard: Arc<crate::dashboard::runtime::Runtime>,
+    consumption: consumption::Consumption,
     accounting: std::sync::Mutex<reread_accounting::Registry>,
     move_warnings: std::sync::Mutex<VecDeque<(Instant, StateWarning)>>,
     reread_notice_tokens: AtomicU64,
@@ -822,6 +837,14 @@ impl Observability {
         &self.dashboard
     }
 
+    /// Copies ready sums; never reads the ledger or waits for its first reading.
+    pub(crate) fn consumption(
+        &self,
+        range: consumption::Range,
+    ) -> qb_proto::consumption::ConsumptionResponse {
+        self.consumption.response(range, Utc::now())
+    }
+
     pub fn record_takeover(&self, phase: &str) {
         self.enqueue(Command::Ledger(serde_json::json!({
             "ts": Utc::now().to_rfc3339(), "event": "takeover",
@@ -1058,6 +1081,7 @@ impl Observability {
         let dashboard = crate::dashboard::runtime::Runtime::new();
         restore_dashboard(home, &dashboard, &state);
         let worker_dashboard = dashboard.clone();
+        let (consumption, feed) = consumption::Consumption::start(home);
         // 요청 경로에서는 큐가 가득 차도 디스크나 작성자를 기다리지 않는다.
         let (tx, rx) = mpsc::sync_channel(256);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -1080,6 +1104,7 @@ impl Observability {
                         rx,
                         worker_dropped,
                         worker_dashboard,
+                        Some(feed),
                         &health,
                     )
                 });
@@ -1093,6 +1118,7 @@ impl Observability {
             forecast_log: std::sync::Mutex::new(None),
             replay: std::sync::Mutex::new(None),
             dashboard,
+            consumption,
             accounting: std::sync::Mutex::new(reread_accounting::Registry::new(Utc::now())),
             move_warnings: std::sync::Mutex::new(VecDeque::new()),
             reread_notice_tokens: AtomicU64::new(100_000),
@@ -2072,8 +2098,13 @@ impl Observability {
     }
 
     fn enqueue(&self, command: Command) {
-        if self.tx.try_send(command).is_err() {
+        if let Err(mpsc::TrySendError::Full(command) | mpsc::TrySendError::Disconnected(command)) =
+            self.tx.try_send(command)
+        {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            if matches!(&command, Command::Ledger(value) if value.get("event").is_none()) {
+                self.consumption.lost();
+            }
         }
     }
 
@@ -2144,11 +2175,16 @@ impl Drop for Observability {
             self.worker_health.request_stop();
         }
         let tx = self.tx.clone();
+        let consumption = self.consumption.stop();
         let cleanup = move || {
             if running {
                 let _ = tx.send(Command::Stop);
             }
             let _ = worker.join();
+            // The writer held the other end of its queue.
+            if let Some(consumption) = consumption {
+                let _ = consumption.join();
+            }
         };
         // 마지막 Arc가 요청 처리 중 해제되어도 런타임 스레드는 종료 배출을 기다리지 않는다.
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -2437,6 +2473,7 @@ impl DropWarnings {
 
 struct Writer {
     dashboard: Option<Arc<crate::dashboard::runtime::Runtime>>,
+    consumption: Option<consumption::Feed>,
     activity_plan: crate::dashboard::history::WriteBehind,
     usage_plan: crate::dashboard::history::WriteBehind,
     forecast_plan: crate::dashboard::history::WriteBehind,
@@ -2460,6 +2497,7 @@ impl Writer {
         let now = Instant::now();
         Self {
             dashboard: None,
+            consumption: None,
             activity_plan: Default::default(),
             usage_plan: Default::default(),
             forecast_plan: Default::default(),
@@ -2497,12 +2535,22 @@ impl Writer {
                 self.quota_dirty = true;
                 Ok(())
             }
-            Command::Ledger(value) => self.append(
-                self.home
-                    .join("ledger")
-                    .join(format!("{}.jsonl", Utc::now().format("%Y-%m-%d"))),
-                &value,
-            ),
+            Command::Ledger(value) => {
+                let result = self.append(
+                    self.home
+                        .join("ledger")
+                        .join(format!("{}.jsonl", Utc::now().format("%Y-%m-%d"))),
+                    &value,
+                );
+                if let Some(feed) = &self.consumption {
+                    if result.is_ok() {
+                        feed.appended();
+                    } else if value.get("event").is_none() {
+                        feed.lost();
+                    }
+                }
+                result
+            }
             #[cfg(all(feature = "shape-capture", debug_assertions))]
             Command::Capture(value) => match value["destination"].as_str().map(PathBuf::from) {
                 Some(path) => self.append(path, &value["shape"]),
@@ -2645,10 +2693,12 @@ fn run(
     rx: mpsc::Receiver<Command>,
     dropped: Arc<AtomicU64>,
     dashboard: Arc<crate::dashboard::runtime::Runtime>,
+    consumption: Option<consumption::Feed>,
     health: &worker_health::Health,
 ) -> Result<(), WorkerFailure> {
     let mut writer = Writer::new(home, state);
     writer.dashboard = Some(dashboard.clone());
+    writer.consumption = consumption;
     let mut warnings = DropWarnings { last: None };
     loop {
         health.operation(WorkerOperation::Waiting);
@@ -3035,7 +3085,7 @@ fn retain(dir: &Path, today: NaiveDate, cap: u64) -> std::io::Result<()> {
         else {
             continue;
         };
-        if today.signed_duration_since(date).num_days() >= 30 {
+        if today.signed_duration_since(date).num_days() >= LEDGER_DAYS {
             fs::remove_file(path)?;
         } else {
             files.push((date, path, entry.metadata()?.len()));
@@ -3524,11 +3574,63 @@ mod tests {
             upstream_error_code: None,
             attempt_details: Vec::new(),
             cache_usage: None,
+            tool_calls: None,
             after_move: false,
             stream_observer: None,
             conv: None,
             conv_source: None,
         }
+    }
+
+    #[test]
+    fn output_and_tool_counts_are_optional_in_both_directions() {
+        // A row written before the fields existed.
+        let mut old = serde_json::to_value(record()).unwrap();
+        old["cache_usage"] =
+            json!({"input_tokens":10,"cached_tokens":4,"cache_creation_input_tokens":null});
+        assert!(
+            old.get("tool_calls").is_none(),
+            "absent, never null or zero"
+        );
+        let row: RequestRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(row.tool_calls, None);
+        assert_eq!(row.cache_usage.unwrap().output_tokens, None);
+
+        // What an older core reads: the same row without knowledge of them.
+        #[derive(Deserialize)]
+        struct OldUsage {
+            input_tokens: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct OldRow {
+            outcome: String,
+            cache_usage: Option<OldUsage>,
+        }
+        let mut new = row;
+        new.tool_calls = Some(0);
+        new.cache_usage.as_mut().unwrap().output_tokens = Some(7);
+        let line = serde_json::to_string(&new).unwrap();
+        assert!(line.contains(r#""tool_calls":0"#) && line.contains(r#""output_tokens":7"#));
+        let read: OldRow = serde_json::from_str(&line).unwrap();
+        assert_eq!(read.outcome, "ok");
+        assert_eq!(read.cache_usage.unwrap().input_tokens, Some(10));
+    }
+
+    #[test]
+    fn provisional_output_is_replaced_and_never_added() {
+        let start = json!({"type":"message_start","message":{"usage":{
+            "input_tokens":10,"output_tokens":3}}});
+        let delta = |output: u64| json!({"type":"message_delta","usage":{"output_tokens":output}});
+        assert_eq!(
+            settled(std::slice::from_ref(&start)).unwrap().output_tokens,
+            None
+        );
+        let usage = settled(&[start, delta(5), delta(40)]).unwrap();
+        assert_eq!(usage.output_tokens, Some(40));
+        assert_eq!(usage.input_tokens, Some(10));
+        let codex = json!({"type":"response.completed","response":{"usage":{
+            "input_tokens":10,"output_tokens":6,"output_tokens_details":{"reasoning_tokens":2}}}});
+        assert_eq!(settled(&[codex]).unwrap().output_tokens, Some(6));
     }
 
     #[test]
@@ -3897,6 +3999,7 @@ mod tests {
         let dir = directory();
         let today = NaiveDate::from_ymd_opt(2026, 10, 13).unwrap();
         for (date, bytes) in [
+            ("2026-09-12", 4),
             ("2026-09-13", 4),
             ("2026-10-11", 6),
             ("2026-10-12", 6),
@@ -3905,6 +4008,9 @@ mod tests {
             fs::write(dir.path().join(format!("{date}.jsonl")), vec![b'a'; bytes]).unwrap();
         }
         fs::write(dir.path().join("unrelated.jsonl"), "keep").unwrap();
+        retain(dir.path(), today, 22).unwrap();
+        assert!(!dir.path().join("2026-09-12.jsonl").exists());
+        assert!(dir.path().join("2026-09-13.jsonl").exists());
         retain(dir.path(), today, 12).unwrap();
         assert!(!dir.path().join("2026-09-13.jsonl").exists());
         assert!(!dir.path().join("2026-10-11.jsonl").exists());
@@ -4040,6 +4146,7 @@ mod tests {
                     rx,
                     Arc::new(AtomicU64::new(0)),
                     crate::dashboard::runtime::Runtime::new(),
+                    None,
                     &health,
                 )
             });
@@ -4148,6 +4255,7 @@ mod tests {
             forecast_log: std::sync::Mutex::new(None),
             replay: std::sync::Mutex::new(None),
             dashboard: crate::dashboard::runtime::Runtime::new(),
+            consumption: consumption::Consumption::idle(),
             accounting: std::sync::Mutex::new(reread_accounting::Registry::new(Utc::now())),
             move_warnings: std::sync::Mutex::new(VecDeque::new()),
             reread_notice_tokens: AtomicU64::new(100_000),
@@ -4203,6 +4311,7 @@ mod tests {
             forecast_log: std::sync::Mutex::new(None),
             replay: std::sync::Mutex::new(None),
             dashboard: crate::dashboard::runtime::Runtime::new(),
+            consumption: consumption::Consumption::idle(),
             accounting: std::sync::Mutex::new(reread_accounting::Registry::new(Utc::now())),
             move_warnings: std::sync::Mutex::new(VecDeque::new()),
             reread_notice_tokens: AtomicU64::new(100_000),
@@ -4349,6 +4458,7 @@ mod tests {
             forecast_log: std::sync::Mutex::new(None),
             replay: std::sync::Mutex::new(None),
             dashboard: crate::dashboard::runtime::Runtime::new(),
+            consumption: consumption::Consumption::idle(),
             accounting: std::sync::Mutex::new(reread_accounting::Registry::new(Utc::now())),
             move_warnings: std::sync::Mutex::new(VecDeque::new()),
             reread_notice_tokens: AtomicU64::new(100_000),

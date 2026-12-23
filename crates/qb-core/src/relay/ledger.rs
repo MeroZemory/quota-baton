@@ -114,6 +114,10 @@ pub(in crate::relay) struct Completion {
     accounting_cold_consumed: bool,
     // Codex only; `None` for other providers, which get no conversation fields.
     conv_headers: Option<ConvHeaders>,
+    // Tool-call count of the WS turn being observed. HTTP counts in its sink.
+    reply_tools: super::reply_tools::ReplyTools,
+    // The reply's end was observed, so its numbers are final (C12).
+    reply_ended: bool,
 }
 
 impl Completion {
@@ -195,12 +199,15 @@ impl Completion {
                 upstream_error_code: None,
                 attempt_details: Vec::new(),
                 cache_usage: None,
+                tool_calls: None,
                 after_move: false,
                 stream_observer: None,
                 conv: None,
                 conv_source: None,
             },
             conv_headers: (provider == Provider::Codex).then(|| ConvHeaders::read(headers)),
+            reply_tools: super::reply_tools::ReplyTools::new(),
+            reply_ended: false,
         }
     }
 
@@ -375,7 +382,7 @@ impl Completion {
     /// Actual provider turn dispatch only; never ingress, handshake or queued WS turn.
     pub fn accounting_attempt(&mut self, account: &str) {
         self.accounting_finish(false);
-        self.record.cache_usage = None; // Never let a retry inherit another attempt's usage.
+        self.discard_reply(); // Never let a retry inherit another attempt's usage.
         let Some(binding) = self.binding.as_ref() else {
             return;
         };
@@ -406,6 +413,47 @@ impl Completion {
     pub fn observe_usage(&mut self, event: &serde_json::Value) {
         if let Some(usage) = crate::observability::cache_usage(event) {
             crate::observability::merge_cache_usage(&mut self.record.cache_usage, usage);
+        }
+        self.reply_tools.event(event);
+    }
+
+    /// A message of this turn could not be read, so its tool calls are unknown.
+    pub fn reply_unreadable(&mut self) {
+        self.reply_tools.unreadable();
+    }
+
+    /// The turn's terminal event was observed. A failed or incomplete reply
+    /// keeps its usage and has no tool count.
+    pub fn reply_ended(&mut self, completed: bool) {
+        self.observed_reply(self.reply_tools.count().filter(|_| completed));
+    }
+
+    /// The whole reply was observed: usage in the record is final and the tool
+    /// count is `tools`.
+    pub fn observed_reply(&mut self, tools: Option<u32>) {
+        self.reply_ended = true;
+        self.record.tool_calls = tools;
+    }
+
+    pub fn discard_reply(&mut self) {
+        self.record.cache_usage = None;
+        self.record.tool_calls = None;
+        self.reply_tools = super::reply_tools::ReplyTools::new();
+        self.reply_ended = false;
+    }
+
+    /// Without the reply's end the output count is provisional and is dropped,
+    /// never written as zero.
+    fn settle_reply(&mut self) {
+        if self.reply_ended {
+            return;
+        }
+        self.record.tool_calls = None;
+        if let Some(usage) = self.record.cache_usage.as_mut() {
+            usage.output_tokens = None;
+            if *usage == Default::default() {
+                self.record.cache_usage = None;
+            }
         }
     }
 
@@ -470,6 +518,7 @@ impl Completion {
 impl Drop for Completion {
     fn drop(&mut self) {
         self.failure_lifetime.store(false, Ordering::Release);
+        self.settle_reply();
         if self.record.status == 0
             && self
                 .precommit_deadline

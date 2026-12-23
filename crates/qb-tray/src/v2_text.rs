@@ -367,11 +367,6 @@ impl Text {
         TextPhaseStats::default()
     }
 
-    #[cfg(any(debug_assertions, feature = "testkit"))]
-    pub(crate) fn phase_measure_ns(&self) -> u64 {
-        self.phases.text_measure_ns.get()
-    }
-
     pub fn families(&self) -> (&'static str, &'static str) {
         (self.text_family, self.icon_family)
     }
@@ -929,15 +924,8 @@ mod tests {
                 if cached {
                     renderer.fill(target, box_, rgb, alpha, 3.)?;
                     renderer.stroke(target, box_, rgb, 1.5, 3., alpha)?;
-                    renderer.dashboard_line(
-                        target,
-                        [from.X, from.Y],
-                        [to.X, to.Y],
-                        rgb,
-                        1.5,
-                        alpha,
-                    )?;
-                    renderer.dashboard_text().draw(
+                    renderer.line(target, [from.X, from.Y], [to.X, to.Y], rgb, 1.5, alpha)?;
+                    renderer.text.draw(
                         target,
                         "계정 상태 38%",
                         label,
@@ -957,7 +945,7 @@ mod tests {
                         target.DrawLine(from, to, &brush, 1.5, None);
                     }
                     renderer
-                        .dashboard_text()
+                        .text
                         .layout("계정 상태 38%", label, style(Wrap::SingleLine))?
                         .draw(target, color)?;
                 }
@@ -984,16 +972,9 @@ mod tests {
                     .chunks_exact(4)
                     .any(|pixel| pixel[3] > 0 && pixel[3] < 255)
             );
-            assert_eq!(cached.dashboard_text().solid_brushes.borrow().creations, 4);
+            assert_eq!(cached.text.solid_brushes.borrow().creations, 4);
         }
-        assert!(
-            uncached
-                .dashboard_text()
-                .solid_brushes
-                .borrow()
-                .brushes
-                .is_empty()
-        );
+        assert!(uncached.text.solid_brushes.borrow().brushes.is_empty());
         Ok(())
     }
 
@@ -1057,7 +1038,7 @@ mod tests {
         let surface = BrushSurface::new()?;
         brush_fixture(&surface, &renderer, true)?;
         let expected = surface.pixels()?;
-        let text = renderer.dashboard_text();
+        let text = &renderer.text;
         let creations = text.solid_brushes.borrow().creations;
         assert_eq!(creations, 4);
         assert!(text.solid_brushes.borrow().target.is_some());

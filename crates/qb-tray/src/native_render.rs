@@ -1,7 +1,7 @@
 //! PNG compatibility adapter. HWND and WIC both paint through v2_render.
 use crate::{
     Row, v2, v2_geometry as g,
-    v2_render::{LoginStatus, RenderOptions, Renderer},
+    v2_render::{RenderOptions, Renderer},
 };
 use std::{collections::BTreeSet, path::Path, time::SystemTime};
 use windows::{
@@ -88,14 +88,8 @@ fn presentation(
             p.overlay = g::Overlay::DeleteConfirm(id.into());
         } else if let Some(id) = state.strip_prefix("confirm-credits:") {
             p.overlay = g::Overlay::CreditsConfirm(id.into());
-        } else if let Some(provider) = state
-            .strip_prefix("login:")
-            .and_then(|s| s.split(':').next())
-        {
-            p.overlay = g::Overlay::Login(provider.into());
         } else {
             p.overlay = match state {
-                "settings" => g::Overlay::Settings,
                 "add" => g::Overlay::Add,
                 _ => g::Overlay::None,
             };
@@ -176,13 +170,6 @@ fn paint_prepared(
     border: bool,
 ) -> Result<()> {
     let errors = BTreeSet::new();
-    let login = scene.login.as_ref().map(|_| LoginStatus {
-        message: crate::i18n::static_text("브라우저에서 로그인을 마치면 자동으로 완료됩니다.")
-            .into(),
-        countdown: Some(crate::i18n::format("남은 시간 {}", &["9:55".into()])),
-        copy_ready: true,
-        retry: false,
-    });
     let hover = state
         .filter(|s| s.starts_with("menu:"))
         .and_then(|s| s.rsplit(':').next())
@@ -224,7 +211,6 @@ fn paint_prepared(
             core_note: None,
             last_success: None,
             errors: &errors,
-            login: login.as_ref(),
             tooltip: tooltip.as_ref(),
             draw_window_border: border,
         },
@@ -352,7 +338,7 @@ mod tests {
         }
     }
     #[test]
-    fn review_height_uses_v2_scene_and_spec_empty_and_login_dimensions() {
+    fn review_height_uses_v2_scene_and_spec_empty_dimensions() {
         assert_eq!(state_height(&[], false, None), 298.);
         let rows=crate::parse_state(r#"{"accounts":[{"id":"cl","provider":"claude","user_state":"disabled"},{"id":"cx","provider":"codex","user_state":"disabled"}]}"#).unwrap();
         let (_, _, list) = prepared(&rows, false, SystemTime::now(), false, true, None).unwrap();
@@ -364,9 +350,8 @@ mod tests {
                 .iter()
                 .map(|r| r.bottom - r.top + 6.)
                 .sum::<f32>(),
-            // Explicit provider forecast coverage wraps each disabled-provider
-            // summary to two measured lines, including its 6px trailing gap.
-            76.
+            // Each provider keeps two lines even when its coverage fits on one.
+            2. * (32. + 6.)
         );
         assert_eq!(list.sections.len(), 1);
         let group = &list.sections[0];
@@ -386,7 +371,6 @@ mod tests {
                 .all(|row| g::h(row.rect) == 44. && row.compact_reason.is_some())
         );
         assert_eq!(expanded.rect.bottom - list.rect.bottom, 2. * 44.);
-        assert_eq!(state_height(&rows, false, Some("login:claude")), 337. + 76.);
         let (_, _, scene) = prepared(
             &rows,
             false,

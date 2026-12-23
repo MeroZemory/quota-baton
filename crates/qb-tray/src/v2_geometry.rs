@@ -32,6 +32,7 @@ pub fn capture_order(view: &v2::View) -> BTreeMap<String, FrozenSection> {
 
 #[derive(Debug, Clone)]
 pub struct Presentation {
+    pub conversations: Option<crate::conversation::Feed>,
     /// Absent provider = model recommendation; Some(false) overrides auto-expand.
     pub expanded: BTreeMap<String, bool>,
     pub frozen: BTreeMap<String, FrozenSection>,
@@ -60,6 +61,7 @@ pub struct Presentation {
 impl Default for Presentation {
     fn default() -> Self {
         Self {
+            conversations: None,
             expanded: BTreeMap::new(),
             frozen: BTreeMap::new(),
             offset: 0.,
@@ -82,9 +84,7 @@ impl Default for Presentation {
 pub enum Overlay {
     #[default]
     None,
-    CodexLogin(crate::v2_session::login_flow::Card),
     RowMenu(String),
-    Settings,
     Add,
     TakeoverProviders,
     TakeoverCard {
@@ -109,8 +109,6 @@ pub enum Overlay {
     },
     CreditsConfirm(String),
     DeleteConfirm(String),
-    /// Replaces the list; provider identifies the caller-owned login flow.
-    Login(String),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResetCreditChoice {
@@ -208,13 +206,9 @@ pub enum MenuAction {
     Disable,
     Enable,
     Delete,
-    OpenSettings,
     PaidSettings,
     PaidDisable,
-    OpenDashboard,
-    OpenResetAutomation,
-    OpenConfig,
-    OpenLogs,
+    OpenAccount,
     AddClaude,
     AddCodex,
     AddPaid,
@@ -224,6 +218,13 @@ pub enum MenuAction {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    /// Header shortcut. Unlike restoring the existing window, starts a fresh overview.
+    Dashboard,
+    Conversation(String),
+    Accounts,
+    Conversations,
+    Pause(String),
+    Resume(String),
     Row(String),
     Inline {
         id: String,
@@ -246,11 +247,6 @@ pub enum Target {
     ConfirmCredits(String),
     ConfirmDelete(String),
     CancelDialog,
-    CodexLogin(crate::v2_session::login_flow::Action),
-    LoginCopy,
-    /// Opens the validated sign-in URL only when pressed (never at start).
-    LoginOpen,
-    LoginCancel,
     /// Modal surface/scrim absorbs clicks, preventing activation underneath.
     Blocked,
     /// Caller closes the menu, without forwarding the same click underneath.
@@ -274,6 +270,7 @@ pub struct ButtonBox {
 pub struct HeaderBox {
     pub rect: Rect,
     pub title: Rect,
+    pub dashboard: ButtonBox,
     pub summaries: Vec<Rect>,
     pub forecasts: Vec<Rect>,
     pub banner: Option<Rect>,
@@ -347,18 +344,6 @@ pub struct EmptyBox {
     pub buttons: Vec<ButtonBox>,
     pub cli: Rect,
 }
-/// Pure old-SPEC9 boxes. Caller supplies title/status/countdown/button wording,
-/// URL readiness, retry intent, and progress-ring graphics.
-#[derive(Debug, Clone)]
-pub struct LoginBox {
-    pub provider: String,
-    pub rect: Rect,
-    pub title: Rect,
-    pub status: Rect,
-    pub ring: Rect,
-    pub countdown: Rect,
-    pub buttons: Vec<ButtonBox>,
-}
 #[derive(Debug, Clone)]
 pub struct InfoLine {
     pub rect: Rect,
@@ -393,7 +378,6 @@ pub struct PopupBox {
 pub struct DialogBox {
     pub reset_title: bool,
     pub title_text: Option<String>,
-    pub login_card: Option<crate::v2_session::login_flow::Card>,
     pub takeover_body: Option<String>,
     pub body_offset: f32,
     pub body_height: f32,
@@ -410,6 +394,7 @@ pub struct DialogBox {
 }
 #[derive(Debug, Clone)]
 pub struct Scene {
+    pub conversations: Option<crate::conversation::Feed>,
     pub rect: Rect,
     pub header: HeaderBox,
     pub list: Rect,
@@ -419,7 +404,6 @@ pub struct Scene {
     pub max_offset: f32,
     pub sections: Vec<SectionBox>,
     pub empty: Option<EmptyBox>,
-    pub login: Option<LoginBox>,
     pub popup: Option<PopupBox>,
     pub dialog: Option<DialogBox>,
     pub targets: Vec<HitBox>,
@@ -429,9 +413,17 @@ pub struct Scene {
     pub resolved_order: BTreeMap<String, FrozenSection>,
 }
 
+/// Header switch geometry shared by painting, hit testing and accessibility.
+pub fn section_bounds(chats: bool) -> Rect {
+    if chats {
+        r(200., 4., 242., 37.)
+    } else {
+        r(142., 4., 200., 37.)
+    }
+}
+
 impl Scene {
     pub fn build(view: &v2::View, p: Presentation, max_height: f32) -> Self {
-        let is_login = matches!(p.overlay, Overlay::Login(_));
         let header = header(view, &p);
         let mut sections = Vec::new();
         let mut y = 0.;
@@ -554,8 +546,8 @@ impl Scene {
             });
         }
         // 41 header + 209 empty body + 48 footer = reference 298.
-        let content_height = if is_login {
-            176. + 8.
+        let content_height = if let Some(feed) = &p.conversations {
+            74. + feed.items.len() as f32 * CONVERSATION_HEIGHT + 76.
         } else if view.empty {
             209.
         } else {
@@ -570,25 +562,19 @@ impl Scene {
         let list_top = header.rect.bottom.min(footer_top);
         let list = r(0., list_top, WIDTH, footer_top);
         let max_offset = (content_height - h(list)).max(0.);
-        let offset = if is_login {
-            0.
-        } else {
-            finite(p.offset, 0.).clamp(0., max_offset)
-        };
+        let offset = finite(p.offset, 0.).clamp(0., max_offset);
         let dy = list.top - offset;
         for section in &mut sections {
             shift_section(section, dy);
         }
         let footer = footer(height, &p);
-        let empty = (view.empty && !is_login).then(|| empty_box(dy, p.core_ok));
-        let login = if let Overlay::Login(provider) = &p.overlay {
+        let empty = (view.empty && p.conversations.is_none()).then(|| empty_box(dy, p.core_ok));
+        if p.conversations.is_some() {
             sections.clear();
-            Some(login_box(provider, list.top))
-        } else {
-            None
-        };
+        }
         let rect = r(0., 0., WIDTH, height);
         let mut scene = Self {
+            conversations: p.conversations.clone(),
             rect,
             header,
             list,
@@ -598,7 +584,6 @@ impl Scene {
             max_offset,
             sections,
             empty,
-            login,
             popup: None,
             dialog: None,
             targets: vec![],
@@ -606,62 +591,56 @@ impl Scene {
             resolved_order,
         };
         scene.build_base_targets();
-        match &p.overlay {
-            Overlay::CodexLogin(card) => {
-                let mut d = dialog_box(rect, "codex-login", false, &p);
-                let rows = card.actions.len().div_ceil(2);
-                let bar_height = 24. + rows as f32 * 40.;
-                d.button_bar.top = (d.card.bottom - bar_height).max(d.card.top + 48.);
-                d.divider = r(
-                    d.card.left,
-                    d.button_bar.top,
-                    d.card.right,
-                    d.button_bar.top + 1.,
-                );
-                d.body.bottom = (d.button_bar.top - 12.).max(d.body.top);
-                d.login_card = Some(card.clone());
-                d.takeover_body = Some(card.body.clone());
-                d.body_height = p.credits_body_lines as f32 * 20.;
-                d.body_offset = p
-                    .popup_offset
-                    .clamp(0., (d.body_height - h(d.body)).max(0.));
-                d.buttons = card
-                    .actions
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (action, label, enabled))| {
-                        let x = 28. + (index % 2) as f32 * 156.;
-                        let y = d.button_bar.top + 12. + (index / 2) as f32 * 40.;
-                        button(
-                            r(x, y, x + 148., y + 32.),
-                            label,
-                            Target::CodexLogin(*action),
-                            *enabled
-                                && (p.core_ok
-                                    || matches!(
-                                        action,
-                                        crate::v2_session::login_flow::Action::Cancel
-                                            | crate::v2_session::login_flow::Action::Change
-                                    )),
-                        )
-                    })
-                    .collect();
-                scene.targets = vec![HitBox {
+        if !view.empty {
+            push_target(
+                &mut scene.targets,
+                section_bounds(scene.conversations.is_none()),
+                scene.rect,
+                if scene.conversations.is_some() {
+                    Target::Accounts
+                } else {
+                    Target::Conversations
+                },
+                true,
+            );
+        }
+        if let Some(feed) = &scene.conversations {
+            for (index, item) in feed.items.iter().enumerate() {
+                let rect = conversation_rect(&scene, index);
+                push_target(
+                    &mut scene.targets,
                     rect,
-                    target: Target::Blocked,
-                    enabled: true,
-                }];
-                for button in &d.buttons {
-                    push_target(
-                        &mut scene.targets,
-                        button.hit,
-                        d.clip,
-                        button.target.clone(),
-                        button.enabled,
-                    );
-                }
-                scene.dialog = Some(d);
+                    scene.list,
+                    Target::Conversation(item.id.clone()),
+                    true,
+                );
             }
+        } else {
+            for section in &scene.sections {
+                for row in &section.rows {
+                    if let Some(account) =
+                        find_row(view, &row.id).filter(|a| a.paid.is_none() && !row.disabled_slot)
+                    {
+                        let target = match account.raw.user_state.as_str() {
+                            "active" => Some(Target::Pause(row.id.clone())),
+                            "paused" => Some(Target::Resume(row.id.clone())),
+                            _ => None,
+                        };
+                        if let Some(target) = target {
+                            let hit = pause_bounds(row);
+                            push_target(
+                                &mut scene.targets,
+                                hit,
+                                scene.list,
+                                target,
+                                p.core_ok && !p.pending_ids.contains(&row.id),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        match &p.overlay {
             Overlay::ResetCreditStatus { id, body, retry } => {
                 let mut d = dialog_box(rect, id, false, &p);
                 d.takeover_body = Some(body.clone());
@@ -772,7 +751,7 @@ impl Scene {
                 }
                 scene.dialog = Some(d);
             }
-            Overlay::None | Overlay::Login(_) => {}
+            Overlay::None => {}
             Overlay::CreditsConfirm(id) | Overlay::DeleteConfirm(id)
                 if find_row(view, id).is_some() =>
             {
@@ -839,17 +818,14 @@ impl Scene {
             .find(|r| r.id == id)
     }
     fn build_base_targets(&mut self) {
-        if let Some(login) = &self.login {
-            for b in &login.buttons {
-                push_target(
-                    &mut self.targets,
-                    b.hit,
-                    self.list,
-                    b.target.clone(),
-                    b.enabled,
-                );
-            }
-        }
+        let b = &self.header.dashboard;
+        push_target(
+            &mut self.targets,
+            b.hit,
+            self.rect,
+            b.target.clone(),
+            b.enabled,
+        );
         for s in &self.sections {
             for row in s.rows.iter().chain(&s.disabled_rows) {
                 push_target(
@@ -911,6 +887,15 @@ impl Scene {
     }
 }
 
+/// Shared by painting, pointer input, keyboard focus, and the UIA provider.
+pub fn pause_bounds(row: &RowBox) -> Rect {
+    r(288., row.line1.top - 4., 322., row.line1.bottom + 4.)
+}
+pub const CONVERSATION_HEIGHT: f32 = 144.;
+pub fn conversation_rect(scene: &Scene, index: usize) -> Rect {
+    let y = scene.list.top - scene.offset + 74. + index as f32 * CONVERSATION_HEIGHT;
+    r(12., y, 348., y + CONVERSATION_HEIGHT - 2.)
+}
 fn paragraph_height(p: &Presentation, text: &str, width: f32) -> f32 {
     p.subtitle_lines
         .get(text)
@@ -932,23 +917,31 @@ fn header(view: &v2::View, p: &Presentation) -> HeaderBox {
         note = Some(r(16., y, 344., y + 20.));
         y += 20.;
         y += 8.;
-    } else if !view.empty {
+    } else if !view.empty && p.conversations.is_none() {
         for summary in &view.summaries {
             summaries.push(r(16., y, 344., y + 28.));
             y += 28.;
-            let height = paragraph_height(p, &summary.forecast_line, 312.);
+            // Keep common one/two-line changes from shifting the first account
+            // when pausing the last available account for a provider.
+            let height = paragraph_height(p, &summary.flyout_forecast, 312.).max(32.);
             forecasts.push(r(32., y, 344., y + height));
             y += height + 6.;
         }
-        if view.note.is_some() {
-            note = Some(r(32., y, 344., y + 20.));
-            y += 20.;
-        }
+        // An alert replaces the bar key without displacing account controls.
+        note = Some(r(32., y, 344., y + 20.));
+        y += 20.;
         y += 8.;
     }
     HeaderBox {
         rect: r(0., 0., WIDTH, y + 1.),
-        title: r(16., 12., 344., 32.),
+        title: r(42., 9., 142., 33.),
+        dashboard: ButtonBox {
+            visual: r(245., 6., 348., 36.),
+            hit: r(243., 3., 352., 39.),
+            label: crate::i18n::static_text("앱 열기").into(),
+            target: Target::Dashboard,
+            enabled: true,
+        },
         summaries,
         forecasts,
         banner,
@@ -977,7 +970,7 @@ fn footer(height: f32, p: &Presentation) -> FooterBox {
                 add,
                 crate::i18n::static_text("계정 추가"),
                 Target::Footer(FooterAction::Add),
-                p.core_ok && !matches!(p.overlay, Overlay::Login(_)),
+                p.core_ok,
             ),
             button(
                 settings,
@@ -993,39 +986,6 @@ fn footer(height: f32, p: &Presentation) -> FooterBox {
             ),
         ],
         stale_space: r(add.right + 4., by, settings.left - 4., by + 32.),
-    }
-}
-fn login_box(provider: &str, y: f32) -> LoginBox {
-    LoginBox {
-        provider: provider.into(),
-        rect: r(0., y, WIDTH, y + 176.),
-        title: r(16., y + 16., 344., y + 36.),
-        status: r(42., y + 48., 344., y + 88.),
-        ring: r(16., y + 50., 32., y + 66.),
-        countdown: r(42., y + 92., 344., y + 108.),
-        // All are geometry targets even while core is disconnected. Native
-        // owns URL readiness (Copy/Open/Retry) and an in-flight login's
-        // cancellation. Copy and Open sit side by side; Cancel is always there.
-        buttons: vec![
-            button(
-                r(16., y + 124., 120., y + 156.),
-                crate::i18n::static_text("주소 복사"),
-                Target::LoginCopy,
-                true,
-            ),
-            button(
-                r(128., y + 124., 240., y + 156.),
-                crate::i18n::static_text("브라우저 열기"),
-                Target::LoginOpen,
-                true,
-            ),
-            button(
-                r(248., y + 124., 344., y + 156.),
-                crate::i18n::static_text("취소"),
-                Target::LoginCancel,
-                true,
-            ),
-        ],
     }
 }
 fn empty_box(y: f32, enabled: bool) -> EmptyBox {
@@ -1187,7 +1147,7 @@ fn forecast_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
         .first()
         .map_or(0., |text| 6. + paragraph_height(p, text, 328.))
 }
-/// Name width that still tells similar accounts apart (about 20 characters).
+/// Name width that still shows an account ID and a short label.
 const NAME_KEEP: f32 = 150.;
 /// The plan gives way when it would cut the name below NAME_KEEP; the row menu
 /// always lists it. Up to 2 px of shortfall is measuring slack.
@@ -1263,19 +1223,26 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
     let rect = r(0., y, WIDTH, y + height);
     let line1 = r(16., y + 10., 352., y + 34.);
     let more = r(324., line1.top, 352., line1.bottom);
-    let mut right = 320.;
+    let mut right = if !disabled_slot
+        && row.paid.is_none()
+        && matches!(row.raw.user_state.as_str(), "active" | "paused")
+    {
+        280.
+    } else {
+        320.
+    };
     let mut inline = None;
     if disabled_slot && row.raw.user_state == "disabled" {
         let width = 20.
             + advance(
                 p,
-                crate::i18n::static_text("켜기"),
+                crate::i18n::static_text("계정 켜기"),
                 12,
                 row.action.as_ref().is_some_and(|a| a.accent),
             );
         inline = Some(button(
             r(right - width, line1.top, right, line1.bottom),
-            crate::i18n::static_text("켜기"),
+            crate::i18n::static_text("계정 켜기"),
             Target::Inline {
                 id: row.raw.id.clone(),
                 action: v2::ActionKind::Enable,
@@ -1305,14 +1272,14 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
         plan_width
     } else {
         plan_beside_name(
-            advance(p, &row.name, 13, !disabled_slot),
+            advance(p, &row.name, 15, !disabled_slot),
             plan_width,
             right - 16.,
         )
     };
-    let name_width = advance(p, &row.name, 13, !disabled_slot)
+    let name_width = advance(p, &row.name, 15, !disabled_slot)
         .min((right - 16. - key_space - plan_width.map(|w| w + 6.).unwrap_or(0.)).max(0.));
-    let name = r(16., line1.top + 3., 16. + name_width, line1.top + 21.);
+    let name = r(16., line1.top + 2., 16. + name_width, line1.top + 22.);
     let paid_key = row.paid.as_ref().map(|_| {
         r(
             name.right + 6.,
@@ -1507,8 +1474,9 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
                     |n| crate::i18n::format("리셋권 확인 ({0}개)", &[n.to_string()]),
                 );
             next += 6.;
+            let width = (advance(p, &label, 12, false) + 32.).clamp(156., 328.);
             reset_credit_action = Some(button(
-                r(16., next, 344., next + 32.),
+                r(16., next, 16. + width, next + 32.),
                 &label,
                 Target::Menu {
                     id: Some(row.raw.id.clone()),
@@ -1728,6 +1696,31 @@ fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
     parts.push(Part::Gap(8.));
     parts.push(Part::Separator);
     let mut groups: Vec<Vec<(MenuAction, &str, Option<bool>)>> = vec![vec![], vec![], vec![]];
+    groups[0].push((
+        MenuAction::OpenAccount,
+        crate::i18n::static_text("계정 설정"),
+        None,
+    ));
+    if row.raw.user_state == "active" {
+        groups[0].push((
+            MenuAction::Pause,
+            // The shared Korean word also names a state; keep that state's
+            // English "Paused" while this unchecked menu item is an action.
+            if crate::i18n::language() == crate::i18n::UiLanguage::En {
+                "Pause"
+            } else {
+                crate::i18n::static_text("일시정지")
+            },
+            None,
+        ));
+    }
+    if row.raw.user_state == "paused" {
+        groups[0].push((
+            MenuAction::Resume,
+            crate::i18n::static_text("다시 시작"),
+            None,
+        ));
+    }
     if row.menu.show_refresh_usage {
         groups[0].push((
             MenuAction::RefreshUsage,
@@ -1738,7 +1731,7 @@ fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
     if row.menu.show_release_hold {
         groups[0].push((
             MenuAction::ReleaseHold,
-            crate::i18n::static_text("한도 해제 후 다시 시도"),
+            crate::i18n::static_text("한도 해제로 보고 다시 시도"),
             None,
         ));
     }
@@ -1752,44 +1745,36 @@ fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
     if row.menu.show_refresh_token {
         groups[0].push((
             MenuAction::RefreshToken,
-            crate::i18n::static_text("토큰 지금 갱신"),
+            crate::i18n::static_text("로그인 갱신"),
             None,
         ));
     }
     if row.raw.provider == "codex" {
         groups[1].push((
             MenuAction::ToggleCredits,
-            crate::i18n::static_text("유료 크레딧 사용 허용"),
+            crate::i18n::static_text("한도를 다 쓰면 크레딧 사용"),
             Some(row.raw.allow_credits),
         ));
     }
     if matches!(row.raw.user_state.as_str(), "active" | "paused") {
         groups[1].push((
             MenuAction::ToggleDrain,
-            crate::i18n::static_text("새 대화 받지 않기"),
-            Some(row.raw.drain),
+            crate::i18n::static_text("새 대화 받기"),
+            Some(!row.raw.drain),
         ));
-    }
-    if row.raw.user_state == "active" {
-        groups[2].push((
-            MenuAction::Pause,
-            // The shared Korean word also names a state; keep that state's
-            // English "Paused" while this unchecked menu item is an action.
-            if crate::i18n::language() == crate::i18n::UiLanguage::En {
-                "Pause"
-            } else {
-                crate::i18n::static_text("일시정지")
-            },
-            None,
-        ));
-    }
-    if row.raw.user_state == "paused" {
-        groups[2].push((MenuAction::Resume, crate::i18n::static_text("재개"), None));
     }
     groups[2].push(if row.raw.user_state == "disabled" {
-        (MenuAction::Enable, crate::i18n::static_text("켜기"), None)
+        (
+            MenuAction::Enable,
+            crate::i18n::static_text("계정 켜기"),
+            None,
+        )
     } else {
-        (MenuAction::Disable, crate::i18n::static_text("끄기"), None)
+        (
+            MenuAction::Disable,
+            crate::i18n::static_text("계정 끄기"),
+            None,
+        )
     });
     groups[2].push((
         MenuAction::Delete,
@@ -1805,7 +1790,18 @@ fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
         for (action, label, checked) in group {
             parts.push(Part::Item(
                 label.into(),
-                None,
+                match action {
+                    MenuAction::Pause => {
+                        Some(crate::i18n::static_text("기존 대화의 다음 요청도 제외").into())
+                    }
+                    MenuAction::ToggleDrain => {
+                        Some(crate::i18n::static_text("끄면 기존 대화만 유지").into())
+                    }
+                    MenuAction::Disable => {
+                        Some(crate::i18n::static_text("사용량 확인도 중지").into())
+                    }
+                    _ => None,
+                },
                 checked,
                 true,
                 Target::Menu {
@@ -1897,57 +1893,6 @@ fn menu_parts(view: &v2::View, p: &Presentation) -> Option<(f32, Vec<Part>)> {
             }
             (264., parts)
         }
-        Overlay::Settings => (
-            240.,
-            vec![
-                item(
-                    crate::i18n::static_text("모든 설정…"),
-                    MenuAction::OpenSettings,
-                    p.core_ok,
-                ),
-                item(
-                    crate::i18n::static_text("대시보드 열기"),
-                    MenuAction::OpenDashboard,
-                    true,
-                ),
-                item(
-                    crate::i18n::static_text("리셋권 자동 사용"),
-                    MenuAction::OpenResetAutomation,
-                    p.core_ok,
-                ),
-                item(
-                    crate::i18n::static_text("설정 파일 열기"),
-                    MenuAction::OpenConfig,
-                    true,
-                ),
-                item(
-                    crate::i18n::static_text("로그 폴더 열기"),
-                    MenuAction::OpenLogs,
-                    true,
-                ),
-                Part::Separator,
-                Part::Gap(8.),
-                Part::Info(
-                    format!(
-                        "quota-baton {} · {}",
-                        view.raw.version,
-                        if p.core_ok {
-                            crate::i18n::static_text("코어 실행 중")
-                        } else {
-                            crate::i18n::static_text("코어 연결 끊김")
-                        }
-                    ),
-                    false,
-                    16.,
-                ),
-                Part::Info(
-                    crate::i18n::static_text("설정 파일: config.toml").into(),
-                    false,
-                    16.,
-                ),
-                Part::Gap(8.),
-            ],
-        ),
         Overlay::Add => (
             300.,
             vec![
@@ -2030,12 +1975,6 @@ fn parts_height(parts: &[Part], p: &Presentation) -> f32 {
 }
 fn overlay_min_height(view: &v2::View, p: &Presentation) -> f32 {
     match &p.overlay {
-        Overlay::CodexLogin(card) => {
-            48. + 20. * p.credits_body_lines as f32
-                + 24.
-                + card.actions.len().div_ceil(2) as f32 * 40.
-                + 16.
-        }
         Overlay::TakeoverCard { .. }
         | Overlay::ResetCredits { .. }
         | Overlay::ResetCreditStatus { .. } => 149. + p.credits_body_lines as f32 * 20.,
@@ -2072,22 +2011,16 @@ fn build_popup(view: &v2::View, scene: &Scene, p: &Presentation) -> Option<Popup
                 top.max(8.).min((scene.footer.rect.top - height).max(8.)),
             )
         }
-        Overlay::Settings | Overlay::Add | Overlay::TakeoverProviders => {
-            let kind = match p.overlay {
-                Overlay::Settings => FooterAction::Settings,
-                _ => FooterAction::Add,
-            };
+        Overlay::Add | Overlay::TakeoverProviders => {
             let anchor = scene
                 .footer
                 .buttons
                 .iter()
-                .find(|b| b.target == Target::Footer(kind.clone()))?;
-            let right = if kind == FooterAction::Add {
-                (anchor.visual.left + width).min(352.)
-            } else {
-                anchor.visual.right.min(352.)
-            };
-            (right, (anchor.visual.top - 4. - height).max(8.))
+                .find(|b| b.target == Target::Footer(FooterAction::Add))?;
+            (
+                (anchor.visual.left + width).min(352.),
+                (anchor.visual.top - 4. - height).max(8.),
+            )
         }
         _ => return None,
     };
@@ -2207,12 +2140,7 @@ fn credits_dialog_height(p: &Presentation) -> f32 {
     20. + 20. + 8. + 20. * p.credits_body_lines.clamp(1, 12) as f32 + 20. + 1. + 64.
 }
 fn dialog_box(scene: Rect, id: &str, delete: bool, p: &Presentation) -> DialogBox {
-    let content_height = if let Overlay::CodexLogin(card) = &p.overlay {
-        48. + 20. * p.credits_body_lines as f32
-            + 24.
-            + card.actions.len().div_ceil(2) as f32 * 40.
-            + 12.
-    } else if matches!(
+    let content_height = if matches!(
         p.overlay,
         Overlay::TakeoverCard { .. }
             | Overlay::ResetCredits { .. }
@@ -2241,7 +2169,6 @@ fn dialog_box(scene: Rect, id: &str, delete: bool, p: &Presentation) -> DialogBo
             p.overlay,
             Overlay::ResetCredits { .. } | Overlay::ResetCreditStatus { .. }
         ),
-        login_card: None,
         takeover_body: None,
         body_offset: 0.,
         body_height: 0.,
@@ -3075,7 +3002,7 @@ mod tests {
                 .iter()
                 .find(|item| item.target == target)
                 .unwrap();
-            assert_eq!(item.text, "한도 해제 후 다시 시도");
+            assert_eq!(item.text, "한도 해제로 보고 다시 시도");
             assert_eq!(item.enabled, core_ok);
             assert!(inside(item.label, item.rect));
         }
@@ -3125,7 +3052,7 @@ mod tests {
         assert_eq!(scene.header.forecasts.len(), 2);
         assert_eq!(
             h(scene.header.rect),
-            105. + scene
+            125. + scene
                 .header
                 .forecasts
                 .iter()
@@ -3772,7 +3699,7 @@ mod tests {
                 .any(|t| t.target == Target::Footer(FooterAction::Quit) && t.enabled)
         );
         // The quit confirmation is a native window, never a flyout popup.
-        for overlay in [Overlay::None, Overlay::Settings, Overlay::Add] {
+        for overlay in [Overlay::None, Overlay::Add] {
             let scene = Scene::build(
                 &v,
                 Presentation {
@@ -3793,10 +3720,7 @@ mod tests {
     #[test]
     fn footer_popups_widths_item_sizes_and_anchors() {
         let v = ready_view();
-        for (overlay, width, count, height) in [
-            (Overlay::Settings, 240., 5, 32.),
-            (Overlay::Add, 300., 4, 32.),
-        ] {
+        for (overlay, width, count, height) in [(Overlay::Add, 300., 4, 32.)] {
             let scene = Scene::build(
                 &v,
                 Presentation {
@@ -3959,112 +3883,6 @@ mod tests {
             let (x, y) = center(b.visual);
             assert_eq!(scene.hit_test(x, y), Some(&b.target));
         }
-    }
-
-    #[test]
-    fn login_replaces_list_with_spec9_boxes_and_fixed_footer() {
-        let v = ready_view();
-        let scene = Scene::build(
-            &v,
-            Presentation {
-                overlay: Overlay::Login("codex".into()),
-                offset: 500.,
-                ..Presentation::default()
-            },
-            1000.,
-        );
-        let login = scene.login.as_ref().unwrap();
-        assert_eq!(login.provider, "codex");
-        assert_eq!(scene.content_height, 184.);
-        assert_eq!(
-            scene.rect.bottom,
-            scene.header.rect.bottom + 176. + 8. + 48.
-        );
-        assert_eq!(scene.offset, 0.);
-        assert_eq!(scene.list.bottom, scene.footer.rect.top);
-        assert_eq!(h(scene.footer.rect), 48.);
-        assert_eq!(h(login.rect), 176.);
-        assert!(inside(login.rect, scene.list));
-        assert_eq!(login.title.top - login.rect.top, 16.);
-        assert_eq!(h(login.title), 20.);
-        assert_eq!(login.status.top - login.title.top, 32.);
-        assert_eq!(h(login.status), 40.);
-        assert_eq!(login.status.left, 42.);
-        assert_eq!(
-            login.ring,
-            r(16., login.status.top + 2., 32., login.status.top + 18.)
-        );
-        assert_eq!(login.countdown.top - login.status.bottom, 4.);
-        assert_eq!(h(login.countdown), 16.);
-        assert_eq!(login.buttons[0].visual.top - login.countdown.bottom, 16.);
-        assert_eq!(
-            login.buttons[1].visual.left - login.buttons[0].visual.right,
-            8.
-        );
-        assert_eq!(login.rect.bottom - login.buttons[0].visual.bottom, 20.);
-        assert!(scene.sections.is_empty() && scene.empty.is_none());
-        assert!(!scene.targets.iter().any(|t| matches!(
-            t.target,
-            Target::Row(_) | Target::Inline { .. } | Target::Disclosure(_) | Target::AddProvider(_)
-        )));
-        // Copy, open and cancel share one row: 104 + 112 + 96 with 8 px gaps.
-        let widths: Vec<f32> = login
-            .buttons
-            .iter()
-            .map(|b| b.visual.right - b.visual.left)
-            .collect();
-        assert_eq!(widths, [104., 112., 96.]);
-        for b in &login.buttons {
-            assert_eq!(h(b.hit), 32.);
-            assert!(inside(b.visual, login.rect));
-            let (x, y) = center(b.visual);
-            assert_eq!(scene.hit_test(x, y), Some(&b.target));
-        }
-        let add = &scene.footer.buttons[0];
-        let (x, y) = center(add.visual);
-        assert!(!add.enabled);
-        assert_eq!(scene.hit_test(x, y), None);
-    }
-
-    #[test]
-    fn disconnected_login_keeps_owned_cancel_and_empty_state_hidden() {
-        let scene = Scene::build(
-            &view(vec![], 0),
-            Presentation {
-                overlay: Overlay::Login("claude".into()),
-                core_ok: false,
-                ..Presentation::default()
-            },
-            1000.,
-        );
-        let login = scene.login.as_ref().unwrap();
-        assert!(scene.header.banner.is_some());
-        assert!(scene.empty.is_none());
-        let targets: Vec<_> = login.buttons.iter().map(|b| &b.target).collect();
-        assert_eq!(
-            targets,
-            [&Target::LoginCopy, &Target::LoginOpen, &Target::LoginCancel]
-        );
-        for button in &login.buttons {
-            let (x, y) = center(button.visual);
-            assert!(button.enabled);
-            assert_eq!(scene.hit_test(x, y), Some(&button.target));
-        }
-        // One row, no overlap, inside the 16..344 content width.
-        for pair in login.buttons.windows(2) {
-            assert!(pair[0].visual.right + 8. <= pair[1].visual.left);
-            assert_eq!(pair[0].visual.top, pair[1].visual.top);
-        }
-        assert_eq!(login.buttons[0].visual.left, 16.);
-        assert_eq!(login.buttons[2].visual.right, 344.);
-        let settings = &scene.footer.buttons[1];
-        let (x, y) = center(settings.visual);
-        assert_eq!(
-            scene.hit_test(x, y),
-            Some(&Target::Footer(FooterAction::Settings))
-        );
-        assert_eq!(scene.list.bottom, scene.footer.rect.top);
-        assert!(inside(login.rect, scene.list));
     }
 }
 
@@ -4326,94 +4144,45 @@ mod r26_geometry_tests {
 }
 
 #[cfg(test)]
-mod r261_login_geometry_tests {
-    use super::*;
-    use crate::{
-        client::login::{LoginFailure, LoginMethod},
-        v2_session::login_flow::{Action, Flow},
-    };
-    use std::time::Duration;
-    #[test]
-    fn chooser_loading_pending_expiry_and_unavailable_keep_actions_contained_and_underlay_blocked()
-    {
-        for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
-            crate::i18n::with_language(language, || {
-                let view =
-                    v2::project("{\"accounts\":[]}", std::time::SystemTime::UNIX_EPOCH).unwrap();
-                let mut flow = Flow::default();
-                flow.chooser(Some("synthetic-long-existing-account".into()));
-                let chooser = flow.card(Duration::ZERO);
-                let generation = flow.begin(LoginMethod::Device).unwrap();
-                let loading = flow.card(Duration::ZERO);
-                flow.started(
-                    generation,
-                    qb_proto::admin_login::LoginStart {
-                        login_id: "synthetic".into(),
-                        auth_url: "https://auth.openai.com/codex/device".into(),
-                        device: Some(qb_proto::admin_login::DevicePrompt {
-                            verification_url: "https://auth.openai.com/codex/device".into(),
-                            user_code: "W".repeat(128),
-                            expires_in: 83,
-                        }),
-                    },
-                    Duration::ZERO,
-                );
-                let pending = flow.card(Duration::from_secs(1));
-                let expired = flow.card(Duration::from_secs(83));
-                flow.terminal(generation, qb_proto::admin_login::LoginState::Expired);
-                let generation = flow.begin(LoginMethod::Device).unwrap();
-                flow.start_failed(generation, LoginFailure::Unavailable);
-                let unavailable = flow.card(Duration::from_secs(83));
-                for card in [chooser, loading, pending, expired, unavailable] {
-                    for cap in [240., 480., 800.] {
-                        let scene = Scene::build(
-                            &view,
-                            Presentation {
-                                overlay: Overlay::CodexLogin(card.clone()),
-                                credits_body_lines: 40,
-                                popup_offset: 100_000.,
-                                ..Default::default()
-                            },
-                            cap,
-                        );
-                        let d = scene.dialog.as_ref().unwrap();
-                        assert!(d.card.left >= scene.rect.left && d.card.right <= scene.rect.right);
-                        assert!(d.card.top >= scene.rect.top && d.card.bottom <= scene.rect.bottom);
-                        for button in &d.buttons {
-                            assert!(
-                                button.visual.left >= d.card.left
-                                    && button.visual.right <= d.card.right
-                            );
-                            assert!(
-                                button.visual.top >= d.button_bar.top
-                                    && button.visual.bottom <= d.card.bottom
-                            );
-                        }
-                        assert!(scene.targets.iter().all(|hit| matches!(
-                            hit.target,
-                            Target::Blocked | Target::CodexLogin(_)
-                        )));
-                        assert!(
-                            scene
-                                .targets
-                                .iter()
-                                .any(|hit| hit.target == Target::CodexLogin(Action::Cancel)
-                                    && hit.enabled)
-                        );
-                        assert!((d.body_offset + h(d.body) - d.body_height).abs() < 0.1);
-                    }
-                }
-            });
-        }
-    }
-}
-
-#[cfg(test)]
 mod r27_reset_flow_tests {
     use super::*;
     fn view(inventory: serde_json::Value, state: &str) -> v2::View {
         let wire = serde_json::json!({"accounts":[{"id":"cx-synthetic","provider":"codex","label":"User alias","user_state":state,"health":{"kind":"ready"},"reset_credits":inventory}]});
         v2::project(&wire.to_string(), std::time::SystemTime::UNIX_EPOCH).unwrap()
+    }
+    #[test]
+    fn direct_control_keeps_its_hit_box_and_cannot_fall_through_while_pending() {
+        let id = "cx-synthetic";
+        let mut previous = None;
+        for state in ["active", "paused"] {
+            let view = view(serde_json::Value::Null, state);
+            let scene = Scene::build(&view, Presentation::default(), 900.);
+            let row = scene.row(id).unwrap();
+            let hit = pause_bounds(row);
+            if let Some(prev) = previous {
+                assert_eq!(prev, hit);
+            }
+            previous = Some(hit);
+            assert!(
+                hit.right <= row.more.left
+                    && hit.right - hit.left >= 32.
+                    && hit.bottom - hit.top >= 32.
+            );
+            let center = (hit.top + hit.bottom) / 2.;
+            let target = if state == "active" {
+                Target::Pause(id.into())
+            } else {
+                Target::Resume(id.into())
+            };
+            assert_eq!(scene.hit_test(305., center), Some(&target));
+            assert_eq!(scene.hit_test(338., center), Some(&Target::Row(id.into())));
+            let mut pending = Presentation::default();
+            pending.pending_ids.insert(id.into());
+            assert_eq!(
+                Scene::build(&view, pending, 900.).hit_test(305., center),
+                None
+            );
+        }
     }
     #[test]
     fn r27_menu_pause_and_resume_are_actions_without_changing_paused_state_copy() {
@@ -4451,7 +4220,7 @@ mod r27_reset_flow_tests {
                             (crate::i18n::UiLanguage::En, "active") => "Pause",
                             (crate::i18n::UiLanguage::En, _) => "Resume",
                             (_, "active") => "일시정지",
-                            _ => "재개",
+                            _ => "다시 시작",
                         }
                     );
                     assert_eq!(

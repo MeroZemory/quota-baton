@@ -2,6 +2,8 @@
 //! Only opt-in debug+testkit; real spawned core, native HWND, real admin/data API.
 #![cfg(all(windows, debug_assertions, feature = "testkit"))]
 
+#[path = "support/hidden.rs"]
+mod hidden;
 #[path = "support/r5_uia.rs"]
 mod uia;
 
@@ -79,6 +81,7 @@ fn fixture(name: &str) -> Result<Value> {
         "empty" => include_str!("fixtures/tray_v2/empty.json"),
         "settings" => include_str!("fixtures/tray_v2/settings.json"),
         "tooltip" => include_str!("fixtures/tray_v2/tooltip.json"),
+        "walk" => include_str!("fixtures/tray_v2/walk.json"),
         _ => bail!("unknown R5 fixture"),
     };
     Ok(serde_json::from_str(text)?)
@@ -470,6 +473,8 @@ struct Live {
     home: PathBuf,
     admin: u16,
     data: u16,
+    /// Where a test can look into the app window's page.
+    debug: u16,
     desired: Value,
     expected_health: BTreeMap<String, Value>,
     fixture_clock: Value,
@@ -528,17 +533,18 @@ fn binary(root: &Path, key: &str, name: &str) -> Result<PathBuf> {
 }
 impl Live {
     fn start(name: &str) -> Result<Self> {
+        hidden::require_hidden_desktop()?;
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()?;
-        let base = root.join(".sandbox/r5-tray-live");
+        let base = root.join(".work/tray-live");
         fs::create_dir_all(&base)?;
         let home = base.join(format!(
             "{name}-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         ));
-        fs::create_dir(&home)?;
+        qb_core::create_private_directory_new(&home)?;
         let clock = fixture_clock()?;
         let mut desired = fixture(name)?;
         shift_timestamps(&mut desired, clock.days)?;
@@ -607,6 +613,10 @@ impl Live {
                     "identity":identity,"email":email,"label":a["label"].as_str().unwrap_or(""),"plan":a["plan"],
                     "source":{"kind":"oauth"},"user_state":a["user_state"],"health":a["health"],
                     "quota_cooling":a.get("quota_cooling"),"allow_credits":a["allow_credits"],"drain":false,
+                    "reserve_5h":a["reserve_5h"].as_u64().unwrap_or(0),"reserve_7d":a["reserve_7d"].as_u64().unwrap_or(0),
+                    // Seed a subscription-observation hold only for this consent path.
+                    // An upstream rejection or old hold cannot be released by credit settings.
+                    "quota_credit_releasable":name=="credit-actions" && ref_id=="codex-acct-alpha",
                     "generation":0,"token_meta":{"expires_at":"2099-01-01T00:00:00Z","last_refresh_at":null,"refresh_uncertain":false}}),
                 )?;
                 // A uniform recorded shift provides runway without faking now.
@@ -662,14 +672,19 @@ impl Live {
                 }
             }
         } // Release AccountStore before spawned core acquires it.
-        fs::create_dir_all(home.join("state"))?;
+        qb_core::ensure_private_dir_all(&home.join("state"))?;
         fs::write(
             home.join("state/bindings.json"),
             serde_json::to_vec(&json!({"schema":1,"bindings":bindings}))?,
         )?;
+        // WebView2 opens its debug port only where Windows' own folders exist.
+        for folder in ["AppData/Local", "AppData/Roaming", "Documents", "Downloads"] {
+            fs::create_dir_all(home.join(folder))?;
+        }
         let upstream = Upstream::start(upstream_accounts, home.join("upstream-metadata.jsonl"))?;
         let data = listener()?;
         let admin = listener()?;
+        let debug = listener()?.local_addr()?.port();
         let dp = data.local_addr()?.port();
         let ap = admin.local_addr()?.port();
         let up = upstream.port;
@@ -686,6 +701,7 @@ impl Live {
             home,
             admin: ap,
             data: dp,
+            debug,
             desired,
             expected_health,
             fixture_clock: clock_record,
@@ -788,24 +804,59 @@ impl Live {
         let state = live.state()?;
         let view = v2::project(&state.to_string(), SystemTime::now())?;
         live.session.show(&view);
+        // The host remembers this disclosure even with no excluded accounts.
+        live.session
+            .expansion
+            .entry(v2::EXCLUDED_GROUP_KEY.into())
+            .or_insert(false);
         let mut cmd = child(&tb, &live.home, "tray")?;
         cmd.arg("--no-supervise")
             .arg("--open-flyout-live")
+            .env("QB_TEST_LOGIN_BASE", format!("http://127.0.0.1:{up}"))
             .env("QB_TRAY_TEST_NO_BROWSER", "1")
             .env("QB_TRAY_TEST_NO_EXPLORER", "1")
             .env("QB_TRAY_TEST_NO_CLIPBOARD", "1")
             .env("QB_TRAY_TEST_KEEP_OPEN", "1")
+            .env("QB_TRAY_TEST_NO_FOREGROUND", "1")
             .env("QB_TRAY_TEST_SHELL_LOG", live.home.join("trace.jsonl"))
-            .env("QB_TRAY_TEST_LOGIN_LOG", live.home.join("login.log"))
             .env("QB_TRAY_TEST_DELAY_FILE", live.home.join("action-delay"))
             .env(
                 "QB_TRAY_TEST_FILE_LAUNCH_LOG",
                 live.home.join("file-launch.json"),
             )
-            .env("QB_TRAY_TEST_EXPLORER_LOG", live.home.join("launch.log"));
+            .env("QB_TRAY_TEST_EXPLORER_LOG", live.home.join("launch.log"))
+            .env(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                format!("--remote-debugging-port={}", live.debug),
+            );
         live.tray = Some(cmd.spawn()?);
         live.wait_paint(0, "list")?;
+        if name != "empty" {
+            live.until(WAIT, "first populated account frame", |s| {
+                let t = s.trace()?;
+                Ok(t["scene"]["conversation_home"] == false
+                    && t["input"]["accounts_open"] == true
+                    && t["scene"]["rows"].as_u64().unwrap_or(0) > 0)
+            })?;
+        }
         Ok(live)
+    }
+    fn switch_view(&mut self, conversations: bool) -> Result<()> {
+        let hwnd = self.hwnd()?;
+        let x = if conversations { 220. } else { 170. };
+        mouse(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN,
+            x,
+            20.,
+        )?;
+        mouse(hwnd, WM_LBUTTONUP, x, 20.)?;
+        self.until(WAIT, "view switch", |s| {
+            let t = s.trace()?;
+            Ok(t["scene"]["conversation_home"] == conversations
+                && t["input"]["accounts_open"] == !conversations)
+        })?;
+        Ok(())
     }
     fn alive(&mut self) -> Result<()> {
         ensure!(
@@ -1038,7 +1089,10 @@ impl Live {
         self.repaint_within(INPUT)
     }
     fn repaint_within(&mut self, budget: Duration) -> Result<Value> {
-        let epoch = self.trace()?["scene"]["epoch"].as_u64().unwrap_or(0);
+        // Repainting an unchanged scene increments the paint sequence while retaining its UIA epoch.
+        let previous = self.trace()?;
+        let sequence = previous["sequence"].as_u64().unwrap_or(0);
+        let epoch = previous["scene"]["epoch"].as_u64().unwrap_or(0);
         let h = self.hwnd()?;
         unsafe {
             ensure!(
@@ -1047,8 +1101,10 @@ impl Live {
             );
             let _ = UpdateWindow(h);
         }
-        self.until(budget, "WM repaint epoch", |s| {
-            Ok(s.trace()?["scene"]["epoch"].as_u64().unwrap_or(0) > epoch)
+        self.until(budget, "WM repaint sequence", |s| {
+            let next = s.trace()?;
+            Ok(next["sequence"].as_u64().unwrap_or(0) > sequence
+                && next["scene"]["epoch"].as_u64().unwrap_or(0) >= epoch)
         })?;
         self.trace()
     }
@@ -1187,6 +1243,12 @@ impl Live {
         let y = (hit.rect.top + hit.rect.bottom) / 2.;
         let resolved = scene.hit_test(x, y).context("scene target clipped")?;
         ensure!(*resolved == target, "button precedence mismatch");
+        mouse(
+            self.hwnd()?,
+            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN,
+            x,
+            y,
+        )?;
         mouse(self.hwnd()?, WM_LBUTTONUP, x, y)
     }
     fn scroll(&mut self, down: bool) -> Result<()> {
@@ -1659,7 +1721,7 @@ fn evidence() -> Result<PathBuf> {
         .canonicalize()?;
     let p = std::env::var_os("R5_EVIDENCE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".sandbox/reports/R5-evidence"));
+        .unwrap_or_else(|| root.join(".work/tray-evidence"));
     ensure!(
         p.is_absolute()
             && !p
@@ -1674,14 +1736,14 @@ fn evidence() -> Result<PathBuf> {
         .context("evidence ancestor")?
         .canonicalize()?;
     ensure!(
-        ancestor.starts_with(root.join(".sandbox").canonicalize()?),
-        "evidence must stay under project .sandbox"
+        ancestor.starts_with(root.join(".work").canonicalize()?),
+        "evidence must stay under project .work"
     );
     fs::create_dir_all(&p)?;
     let p = p.canonicalize()?;
     ensure!(
-        p.starts_with(root.join(".sandbox").canonicalize()?),
-        "evidence escaped sandbox"
+        p.starts_with(root.join(".work").canonicalize()?),
+        "evidence escaped .work"
     );
     Ok(p)
 }
@@ -1730,13 +1792,6 @@ fn r5_live_nine_reference_scenes() -> Result<()> {
                 )?;
                 let id = live.ids["codex-acct-alpha"].clone();
                 live.click(g::Target::Row(id.clone()), g::Overlay::RowMenu(id), "menu")?;
-            }
-            if name == "settings" {
-                live.click(
-                    g::Target::Footer(g::FooterAction::Settings),
-                    g::Overlay::Settings,
-                    "settings",
-                )?;
             }
             if name == "tooltip" {
                 let id = live.ids["codex-acct-alpha"].clone();
@@ -2255,45 +2310,6 @@ fn r5_live_mouse_enable_stays_in_disabled_slot_until_reopen() -> Result<()> {
 }
 
 #[test]
-#[ignore = "manual synthetic relogin panel; NO_BROWSER hook mandatory"]
-fn r5_live_relogin_panel_cancel_cleans_core_login() -> Result<()> {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let _dpi = Dpi::enter()?;
-    let mut live = Live::start("relogin")?;
-    let id = live.ids["codex-hello.sample-acct"].clone();
-    live.click(
-        inline(&id, v2::ActionKind::Relogin),
-        g::Overlay::Login("codex".into()),
-        "login",
-    )?;
-    live.until(INPUT, "login pending id", |s| {
-        Ok(fs::read_to_string(s.home.join("login.log")).is_ok_and(|v| v.starts_with("pending ")))
-    })?;
-    let text = fs::read_to_string(live.home.join("login.log"))?;
-    let login = text
-        .trim()
-        .strip_prefix("pending ")
-        .context("login id")?
-        .to_owned();
-    ensure!(live.scene()?.login.is_some(), "login panel not painted");
-    live.click(g::Target::LoginCancel, g::Overlay::None, "list")?;
-    live.until(INPUT, "core login cancelled", |s| {
-        Ok(
-            s.api("GET", &format!("/admin/v1/accounts/login/{login}"), None)?["status"]
-                == "cancelled",
-        )
-    })?;
-    live.until(INPUT, "tray cancellation hook", |s| {
-        Ok(fs::read_to_string(s.home.join("login.log"))?.trim() == "cancelled")
-    })?;
-    ensure!(
-        live.account(&id)?["health"]["kind"] == "needs_relogin",
-        "cancel changed account"
-    );
-    Ok(())
-}
-
-#[test]
 #[ignore = "manual native render-target reuse against a synthetic spawned core"]
 fn r5_live_same_size_repaints_reuse_native_render_target() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2313,105 +2329,200 @@ fn r5_live_same_size_repaints_reuse_native_render_target() -> Result<()> {
     Ok(())
 }
 
-/// The settings page sends these codes to the tray window. Each one must open
-/// what its row names.
 #[test]
-#[ignore = "manual settings page requests against a synthetic spawned core"]
-fn r5_live_settings_page_requests_open_what_the_rows_name() -> Result<()> {
-    const PAGE_REQUEST: u32 = 0x8000 + 0x4c5;
+#[ignore = "isolated Windows testkit core, fake upstream and owned tray HWND, run alone"]
+fn pause_reopen_and_keyboard_resume_keep_the_same_account_in_view() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _dpi = Dpi::enter()?;
-    let mut live = Live::start("empty")?;
-    for (code, state) in [(1, "add-menu"), (2, "takeover-providers")] {
-        let epoch = live.trace()?["scene"]["epoch"].as_u64().unwrap_or(0);
-        send(live.hwnd()?, PAGE_REQUEST, WPARAM(code), LPARAM(0))?;
-        live.wait_paint(epoch, state)?;
+    let mut live = Live::start("overview")?;
+    let initial = live.scene()?;
+    let id = initial
+        .sections
+        .iter()
+        .flat_map(|s| &s.rows)
+        .rev()
+        .find(|r| {
+            live.account(&r.id)
+                .is_ok_and(|a| a["user_state"] == "active")
+        })
+        .context("expected an enabled account")?
+        .id
+        .clone();
+    let row = g::Target::Row(id.clone());
+    live.reveal(&row)?;
+    // Scroll until the row has room to display its own menu.
+    for _ in 0..12 {
+        let scene = live.scene()?;
+        if scene.row(&id).unwrap().rect.bottom <= scene.list.bottom
+            || scene.offset >= scene.max_offset
+        {
+            break;
+        }
+        live.scroll(true)?;
     }
-    send(live.hwnd()?, PAGE_REQUEST, WPARAM(3), LPARAM(0))?;
-    live.until(INPUT, "settings file request", |s| {
-        Ok(fs::read_to_string(s.home.join("file-launch.json"))
-            .is_ok_and(|v| v.contains("open_config") && v.contains("config.toml")))
-    })?;
-    send(live.hwnd()?, PAGE_REQUEST, WPARAM(4), LPARAM(0))?;
-    live.until(INPUT, "log folder request", |s| {
-        Ok(fs::read_to_string(s.home.join("launch.log")).is_ok_and(|v| v.ends_with("logs")))
-    })?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "manual settings and safe folder launch hook"]
-fn r5_live_settings_log_action_works_in_empty_state() -> Result<()> {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let _dpi = Dpi::enter()?;
-    let mut live = Live::start("empty")?;
-    live.click(
-        g::Target::Footer(g::FooterAction::Settings),
-        g::Overlay::Settings,
-        "settings",
-    )?;
-    ensure!(
-        live.scene()?
-            .popup
-            .as_ref()
-            .context("settings popup")?
-            .items
+    let original = live.scene()?;
+    let slots = |s: &g::Scene| {
+        s.sections
             .iter()
-            .any(|i| i.target
-                == g::Target::Menu {
-                    id: None,
-                    action: g::MenuAction::OpenConfig
-                }),
-        "config action missing"
-    );
-    live.hit(
-        g::Target::Menu {
-            id: None,
-            action: g::MenuAction::OpenLogs,
-        },
-        false,
+            .flat_map(|s| &s.rows)
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let before = slots(&original);
+    let original_top = original.row(&id).unwrap().rect.top - original.list.top;
+    let check = |s: &g::Scene| -> Result<()> {
+        let r = s.row(&id).context("account vanished")?;
+        ensure!(
+            !r.disabled_slot && slots(s) == before,
+            "account changed groups or moved"
+        );
+        ensure!(
+            r.rect.bottom > s.list.top && r.rect.top < s.list.bottom,
+            "account left viewport"
+        );
+        ensure!(
+            (r.rect.top - s.list.top - original_top).abs() < 2.,
+            "row jumped: {} to {}",
+            original_top,
+            r.rect.top - s.list.top
+        );
+        Ok(())
+    };
+    let menu = |action| g::Target::Menu {
+        id: Some(id.clone()),
+        action,
+    };
+    live.click(row, g::Overlay::RowMenu(id.clone()), "menu")?;
+    let pause = menu(g::MenuAction::Pause);
+    // An old press released over a different action must cancel.
+    let screen = live.scene()?;
+    let point = |target: &g::Target| -> Result<(f32, f32)> {
+        let r = screen
+            .targets
+            .iter()
+            .find(|h| &h.target == target && h.enabled)
+            .context("menu action")?
+            .rect;
+        Ok(((r.left + r.right) / 2., (r.top + r.bottom) / 2.))
+    };
+    let (x, y) = point(&menu(g::MenuAction::Delete))?;
+    mouse(
+        live.hwnd()?,
+        windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN,
+        x,
+        y,
     )?;
-    live.until(INPUT, "logs launch hook", |s| {
-        Ok(fs::read_to_string(s.home.join("launch.log"))
-            .is_ok_and(|v| Path::new(&v) == s.home.join("logs")))
+    let (x, y) = point(&pause)?;
+    mouse(live.hwnd()?, WM_LBUTTONUP, x, y)?;
+    ensure!(
+        live.repaint()?["state"] == "menu" && live.account(&id)?["user_state"] == "active",
+        "mismatched release activated"
+    );
+    live.click(pause, g::Overlay::None, "list")?;
+    live.until(WAIT, "paused and reconciled", |s| {
+        Ok(s.account(&id)?["user_state"] == "paused" && s.trace()?["menu_pending"] == false)
     })?;
-    // OpenConfig must NOT be activated until main adds the missing interception hook.
+    check(&live.scene()?)?;
+    let hwnd = live.hwnd()?;
+    send(hwnd, WM_APP + 1, WPARAM(0), LPARAM(WM_LBUTTONUP as isize))?;
+    live.session.hide();
+    thread::sleep(Duration::from_millis(100));
+    send(hwnd, WM_APP + 1, WPARAM(0), LPARAM(WM_LBUTTONUP as isize))?;
+    live.session
+        .show(&v2::project(&live.state()?.to_string(), SystemTime::now())?);
+    check(&live.scene()?)?;
+    let epoch = live.trace()?["scene"]["epoch"].as_u64().unwrap();
+    send(hwnd, WM_KEYDOWN, WPARAM(0x0d), LPARAM(0))?;
+    live.overlay = g::Overlay::RowMenu(id.clone());
+    live.wait_paint(epoch, "menu")?;
+    live.click(menu(g::MenuAction::Resume), g::Overlay::None, "list")?;
+    live.until(WAIT, "resumed and reconciled", |s| {
+        Ok(s.account(&id)?["user_state"] == "active" && s.trace()?["menu_pending"] == false)
+    })?;
+    check(&live.scene()?)?;
+    live.switch_view(true)?;
+    live.switch_view(false)?;
+    check(&live.scene()?)?;
+    live.click(g::Target::Pause(id.clone()), g::Overlay::None, "list")?;
+    live.until(WAIT, "direct pause", |s| {
+        Ok(s.account(&id)?["user_state"] == "paused" && s.trace()?["menu_pending"] == false)
+    })?;
+    check(&live.scene()?)?;
+    send(hwnd, WM_KEYDOWN, WPARAM(0x0d), LPARAM(0))?;
+    live.until(WAIT, "keyboard resume in place", |s| {
+        Ok(s.account(&id)?["user_state"] == "active" && s.trace()?["menu_pending"] == false)
+    })?;
+    check(&live.scene()?)?;
+    let epoch = live.trace()?["scene"]["epoch"].as_u64().unwrap();
+    send(hwnd, WM_KEYDOWN, WPARAM(0x5d), LPARAM(0))?;
+    live.overlay = g::Overlay::RowMenu(id.clone());
+    live.wait_paint(epoch, "menu")?;
+    ensure!(
+        live.account(&id)?["user_state"] == "active" && live.trace()?["menu_pending"] == false,
+        "context key changed account state"
+    );
+    live.esc(g::Overlay::None, "list")?;
+    check(&live.scene()?)?;
     Ok(())
 }
 
 #[test]
-#[ignore = "requires coordinator's guarded config-launch hook; fails safely before ShellExecute when absent"]
-fn r5_live_settings_config_action_is_intercepted() -> Result<()> {
+#[ignore = "isolated Windows testkit core, fake upstream and owned tray HWND, run alone"]
+fn navigation_preserves_chat_backdrop_and_reopens_accounts() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _dpi = Dpi::enter()?;
-    let mut live = Live::start("empty")?;
-    // A hook env var alone is not proof an old product binary understands it.
-    // Capability advertisement must precede any potentially external launch.
+    let mut live = Live::start("overview")?;
+    let hwnd = live.hwnd()?;
+    uia::assert_section(hwnd, false)?;
+    live.switch_view(true)?;
+    uia::assert_section(hwnd, true)?;
+    for (x, kind) in [(255., "settings"), (44., "add-menu")] {
+        let trace = live.trace()?;
+        let epoch = trace["scene"]["epoch"].as_u64().unwrap();
+        let y = trace["scene"]["height"].as_f64().unwrap() as f32 - 24.;
+        mouse(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN,
+            x,
+            y,
+        )?;
+        mouse(hwnd, WM_LBUTTONUP, x, y)?;
+        let opened = live.wait_paint(epoch, kind)?;
+        ensure!(opened["scene"]["conversation_home"] == true);
+        live.esc(g::Overlay::None, "list")?;
+        ensure!(live.trace()?["scene"]["conversation_home"] == true);
+    }
+    let epoch = live.trace()?["scene"]["epoch"].as_u64().unwrap();
+    send(hwnd, WM_APP + 1, WPARAM(0), LPARAM(WM_LBUTTONUP as isize))?;
+    send(hwnd, WM_APP + 1, WPARAM(0), LPARAM(WM_LBUTTONUP as isize))?;
+    let trace = live.wait_paint(epoch, "list")?;
     ensure!(
-        live.trace()?["file_launch_hook"] == true,
-        "BLOCKED config action: add debug+testkit file_launch_hook telemetry and guarded QB_TRAY_TEST_FILE_LAUNCH_LOG interception in windows_tray::open_config; see NOTES"
+        trace["scene"]["conversation_home"] == false && trace["input"]["accounts_open"] == true
     );
-    live.click(
-        g::Target::Footer(g::FooterAction::Settings),
-        g::Overlay::Settings,
-        "settings",
-    )?;
-    live.hit(
-        g::Target::Menu {
-            id: None,
-            action: g::MenuAction::OpenConfig,
-        },
-        false,
-    )?;
-    live.until(INPUT, "config launch hook", |s| {
-        let Ok(bytes) = fs::read(s.home.join("file-launch.json")) else {
-            return Ok(false);
-        };
-        let v: Value = serde_json::from_slice(&bytes)?;
-        Ok(v["action"] == "open_config"
-            && v["path"]
-                .as_str()
-                .is_some_and(|p| Path::new(p) == s.home.join("config.toml")))
-    })?;
+    uia::assert_section(hwnd, false)
+}
+
+#[test]
+#[ignore = "isolated Windows tray with a fixed light app and simulated shell theme"]
+fn taskbar_icon_follows_shell_with_fixed_light_app() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _dpi = Dpi::enter()?;
+    let mut live = Live::start("overview")?;
+    let hwnd = live.hwnd()?;
+    for dark in [false, true, false] {
+        let before = live.trace()?;
+        send(hwnd, WM_APP + 6, WPARAM(usize::from(dark)), LPARAM(0))?;
+        live.until(INPUT, "independent taskbar icon refresh", |s| {
+            let after = s.trace()?;
+            Ok(after["sequence"].as_u64() > before["sequence"].as_u64()
+                && after["icon_dark"] == dark
+                && after["dark"] == false
+                && after["badge"] == before["badge"]
+                && after["icon_size"] == before["icon_size"])
+        })?;
+    }
     Ok(())
 }
+
+#[path = "support/app_walk.rs"]
+mod app_walk;

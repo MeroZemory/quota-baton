@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    dashboard_fixtures as fixtures, dashboard_model as m, geometry, state, v2_geometry as g,
+    dashboard_fixtures as fixtures, dashboard_model as m, state, v2_geometry as g,
     v2_session::Session,
 };
 use serde_json::{Value, json};
@@ -294,7 +294,7 @@ fn recovery_and_new_exclusion_reclassify_immediately_despite_frozen_order_and_de
         700.,
     );
     assert!(scene.row("moving").is_none() && scene.popup.is_none());
-    assert!(scene.row("new").unwrap().compact_reason.is_some());
+    assert!(scene.row("new").unwrap().compact_reason.is_none());
     session.hide();
     session.show(&next);
     assert!(session.expansion[EXCLUDED_GROUP_KEY]);
@@ -427,26 +427,12 @@ fn dashboard_retains_disabled_without_sessions_compact_and_keeps_historical_sess
     assert!(view.groups.is_empty());
     assert_eq!(view.excluded_rows.len(), 1);
     data.sessions.sessions.clear();
-    let mut view = m::project(&data, &mut state, &clock);
-    view.provider_usage.clear();
+    let view = m::project(&data, &mut state, &clock);
     assert_eq!(view.excluded_rows[0].raw.id, "cl-a");
-    for size in [[1024., 640.], [1320., 960.]] {
-        let scene = geometry::Scene::build(&view, &state, size, &geometry::Metrics::default());
-        assert!(
-            scene
-                .accessibility
-                .iter()
-                .any(|node| node.key.ends_with("excluded:cl-a"))
-        );
-        assert!(scene.session_rows.is_empty());
-        assert!(scene.targets.iter().any(
-            |hit| matches!(&hit.target, geometry::Target::OpenTrayAccount(id) if id == "cl-a")
-        ));
-    }
 }
 
 #[test]
-fn paused_overview_is_compact_but_usage_tab_keeps_original_window_facts() {
+fn paused_overview_stays_in_main_group_and_usage_keeps_original_window_facts() {
     let clock = fixtures::clock();
     let mut data = fixtures::snapshot();
     let mut raw = account("cx-a", "codex");
@@ -460,8 +446,7 @@ fn paused_overview_is_compact_but_usage_tab_keeps_original_window_facts() {
     raw["user_state"] = json!("paused");
     data.accounts = project_accounts(vec![raw]);
     let paused = m::project(&data, &mut state, &clock);
-    assert_eq!(paused.excluded_rows.len(), 1);
-    assert!(paused.excluded_rows[0].windows.is_empty());
+    assert!(paused.excluded_rows.is_empty());
     assert_eq!(paused.usage.len(), ready.usage.len());
     assert_eq!(
         format!("{:?}", paused.usage[0].windows),
@@ -469,4 +454,129 @@ fn paused_overview_is_compact_but_usage_tab_keeps_original_window_facts() {
     );
     assert!(!paused.usage[0].windows.is_empty());
     assert_eq!(paused.flat.len(), ready.flat.len());
+}
+
+#[test]
+fn pause_alone_stays_main_but_independent_exclusion_remains_visible() {
+    for (provider, plan, health, excluded_expected) in [
+        ("codex", "plus", "ready", false),
+        ("codex", "plus", "needs_relogin", true),
+        ("claude", "free", "ready", true),
+        ("codex", "plus", "plan_without_claude_code", true),
+    ] {
+        let mut raw = account("subject", provider);
+        raw["plan"] = json!(plan);
+        raw["health"] = json!({"kind":health});
+        raw["user_state"] = json!("paused");
+        let paused = project_accounts(vec![raw.clone()]);
+        let row = all_rows(&paused).next().unwrap();
+        assert_eq!(row.excluded_reason.is_some(), excluded_expected);
+        assert_eq!(row.state, DisplayState::Paused);
+        assert!(row.action.is_none());
+        assert_eq!(paused.badge, Badge::Normal);
+        raw["user_state"] = json!("active");
+        let resumed = project_accounts(vec![raw]);
+        assert_eq!(
+            all_rows(&resumed).next().unwrap().excluded_reason.is_some(),
+            excluded_expected
+        );
+    }
+}
+
+#[test]
+fn duplicate_long_labels_have_distinct_id_prefixes_and_accessible_names() {
+    let mut a = account("alpha", "codex");
+    let mut b = account("beta", "codex");
+    let long_name = "Long shared label ".repeat(30);
+    a["label"] = json!(long_name);
+    b["label"] = json!(long_name);
+    for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
+        crate::i18n::with_language(language, || {
+            let first = project_accounts(vec![a.clone(), b.clone()]);
+            let second = project_accounts(vec![b.clone(), a.clone()]);
+            let name =
+                |v: &View, id: &str| all_rows(v).find(|r| r.raw.id == id).unwrap().name.clone();
+            let aname = name(&first, "alpha");
+            let bname = name(&first, "beta");
+            assert_ne!(aname.split(' ').next(), bname.split(' ').next());
+            assert!(!aname.contains("alpha") && !bname.contains("beta"));
+            assert_eq!(aname, name(&second, "alpha"));
+            assert_eq!(bname, name(&second, "beta"));
+            for row in all_rows(&first) {
+                assert!(row.accessible_name.contains(&row.name));
+            }
+            let mut paused = a.clone();
+            paused["user_state"] = json!("paused");
+            let changed = project_accounts(vec![paused, b.clone()]);
+            assert_eq!(aname, name(&changed, "alpha"));
+        });
+    }
+}
+
+#[test]
+fn duplicate_public_account_ids_are_the_visible_prefix_and_invalid_ids_remain_private() {
+    let mut a = account("cx-12abcd", "codex");
+    let mut b = account("cx-654321", "codex");
+    let mut invalid = account("cx-not-public", "codex");
+    for row in [&mut a, &mut b, &mut invalid] {
+        row["label"] = json!("Shared label");
+    }
+    let view = project_accounts(vec![a, b, invalid]);
+    for row in all_rows(&view) {
+        if row.raw.id == "cx-not-public" {
+            assert!(row.name.starts_with("#1 · "));
+            assert!(!row.name.contains(&row.raw.id));
+        } else {
+            assert!(row.name.starts_with(&format!("{} · ", row.raw.id)));
+        }
+        assert!(row.accessible_name.contains(&row.name));
+    }
+}
+
+#[test]
+fn frozen_scene_preserves_account_order_and_header_across_pause_resume_and_reopen() {
+    let mut a = account("a", "codex");
+    let mut b = account("b", "codex");
+    let mut c = account("c", "codex");
+    a["active_sessions"] = json!(3);
+    b["active_sessions"] = json!(2);
+    c["active_sessions"] = json!(1);
+    let before = project_accounts(vec![a.clone(), b.clone(), c.clone()]);
+    let mut session = Session::default();
+    session.show(&before);
+    let presentation = |s: &Session| {
+        let mut p = g::Presentation {
+            expanded: s.expansion.clone(),
+            ..Default::default()
+        };
+        for slot in &s.slots {
+            let section = p.frozen.entry(slot.provider.clone()).or_default();
+            if slot.disabled_on_open {
+                section.disabled_rows.push(slot.id.clone());
+            } else {
+                section.rows.push(slot.id.clone());
+            }
+        }
+        p
+    };
+    let original = g::Scene::build(&before, presentation(&session), 900.);
+    let original_order = original.resolved_order["codex"].rows.clone();
+    let header = original.header.rect;
+    b["user_state"] = json!("paused");
+    b["active_sessions"] = json!(0);
+    c["active_sessions"] = json!(20);
+    let paused = project_accounts(vec![c.clone(), b.clone(), a.clone()]);
+    session.update(&paused);
+    let changed = g::Scene::build(&paused, presentation(&session), 900.);
+    assert_eq!(changed.resolved_order["codex"].rows, original_order);
+    assert_eq!(changed.header.rect, header);
+    session.hide();
+    session.show(&paused);
+    let reopened = g::Scene::build(&paused, presentation(&session), 900.);
+    assert_eq!(reopened.resolved_order["codex"].rows, original_order);
+    b["user_state"] = json!("active");
+    let resumed = project_accounts(vec![a, b, c]);
+    session.update(&resumed);
+    let restored = g::Scene::build(&resumed, presentation(&session), 900.);
+    assert_eq!(restored.resolved_order["codex"].rows, original_order);
 }

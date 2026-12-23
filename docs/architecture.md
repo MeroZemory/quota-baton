@@ -458,17 +458,17 @@ The approved [tray v2 specification](tray-v2.md) owns the visual and interaction
   - The tray never kills a live core.
 - **Autostart.** The tray starts at logon through `HKCU\...\Run`, but only after cutover approval.
 
-### Separate dashboard (R7)
+### App window
 
-The dashboard is a normal, single-instance top-level window opened from settings or a tray-icon double-click. Closing it leaves the tray and core running. Shared Direct2D/DirectWrite geometry drives painting, whole-item hit targets, keyboard navigation and the UIA hierarchy. The render target follows the actual client rectangle and monitor DPI. Only window geometry is persisted, in `state/ui.json`.
+`quota-baton-app.exe` (`crates/qb-app`) is a normal, single-instance window: Tauri 2 on WebView2, showing the files in `crates/qb-app/ui`, which are compiled into the program. The tray opens it from its menu, an account or key row, a notification or a double-click, and names the place to show. Closing it ends its processes and leaves the tray and core running. Nothing opens these screens in a browser. Only window geometry is persisted, in `state/ui.json`.
 
-Its sessions, activity and usage tabs consume the authenticated [C11 routes](contract.md#c11-admin-api). The existing tray worker owns all admin and filesystem I/O and its one SSE subscription. UI callbacks coalesce bounded owner-scoped intent; stale detail tickets and closed-window publications are rejected. Consumed dirty categories are refetched after a query changes during HTTP. Failed usage reads remain pending through unrelated successful reads, subject to the 30-second usage cadence. The stream-down state/session fallback is five seconds. In-flight ages and relative dates tick locally.
+The page has no IPC commands and no network access. It asks its own process at `/api` for one of a fixed set of operations, and that process holds the admin token and calls the [C11 routes](contract.md#c11-admin-api); see `qb_tray::app`. The two programs find each other by a window property that names the data folder, and pass routes and fixed requests as window messages. What needs the tray stays there: taking over another app's sign-in and opening the settings file or log folder.
 
 Session statistics and folder basenames are bounded core memory. The relay strips the local label before capture or forwarding, including WebSocket admission. Codex model evidence comes from upgrade/redial response headers and valid WebSocket response.create turns, without decoding HTTP bodies. A turn publishes its requested model; missing or unsafe model evidence preserves the known value. Later upgrade/redial response-header observations retain their update path. Claude filename lookup is lazy, filename-only and bounded under `%USERPROFILE%\.claude\projects` (on by default; `[dashboard] resolve_claude_project = false` disables it); it never reads transcript contents. Synthetic homes and testkit builds never discover the real profile. The Claude launcher merges its ASCII-encoded basename into the child environment only, replacing the brief's settings.json transport so folder labels never persist to disk. `codex-qb` sends no launcher label; Codex folder labels come from turn metadata. A client settings override can suppress it; filename resolution remains the fallback. No per-launch settings or label scratch file is written.
 
-Usage charts retain the observed series. Their accessible tables use bounded representative rows when history is large, preserving endpoint and representative unknown/reset boundaries and displaying an explicit incomplete-history notice. Timestamp indexes and binary lookups avoid repeated prefix scans on the window thread; the semantic scene stays within its total node budget.
+Usage charts retain the observed series. Their number tables use bounded representative rows when history is large, and say so when part of the history is missing.
 
-Activity aggregation and usage retention are typed, bounded, written behind and flushed during lifecycle shutdown. Labels and the detail-only original-ID prefix never enter those archives or the ledger. Restored bindings do not fabricate lost counters. The approved dashboard visual spec is `.sandbox/design/dashboard/SPEC.md`; account mutations remain in the tray.
+Activity aggregation and usage retention are typed, bounded, written behind and flushed during lifecycle shutdown. Labels and the detail-only original-ID prefix never enter those archives or the ledger. Restored bindings do not fabricate lost counters.
 
 ## 11. Admin API
 
@@ -509,7 +509,7 @@ Details are in contract C11.
   - One JSON line per request with: time, request id, family, route, account id, session hash, model (when known without decoding), `originator` and `User-Agent` product token, status, upstream status, time to first byte, duration, bytes in and out, attempts, outcome.
   - It identifies who sends what during the shadow run (O11).
   - It also records one event per token refresh attempt and per linked reload: account, trigger, outcome code, and new expiry. No token values. Three Codex token families died within a week for unknown reasons (R8 I-06), and these events make the next one diagnosable.
-  - Retention: 30 days or 500 MB, whichever comes first.
+  - Retention: 31 UTC days (today and the 30 before it) or 500 MB, whichever comes first.
 - **Shared in-flight budget**, `inflight_budget_mib`, default 384. It covers two things:
   - retained HTTP bodies
   - in-flight WebSocket messages

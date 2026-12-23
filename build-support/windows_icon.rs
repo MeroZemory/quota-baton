@@ -94,7 +94,7 @@ fn dword(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend(value.to_le_bytes());
 }
 
-fn ico() -> Vec<u8> {
+pub fn ico() -> Vec<u8> {
     let frames = SIZES.map(dib);
     let mut bytes = Vec::new();
     word(&mut bytes, 0);

@@ -928,6 +928,11 @@ fn r1_live_account_events_immediately_refresh_authoritative_shell_state() -> Res
     let x = ((disclosure.left + disclosure.right) / 2. * scale).round() as i16;
     let y = ((disclosure.top + disclosure.bottom) / 2. * scale).round() as i16;
     live.post(
+        windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN,
+        WPARAM(1),
+        LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize),
+    )?;
+    live.post(
         WM_LBUTTONUP,
         WPARAM(0),
         LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize),
@@ -956,6 +961,11 @@ fn r1_live_account_events_immediately_refresh_authoritative_shell_state() -> Res
     let x = ((disclosure.left + disclosure.right) / 2. * scale).round() as i16;
     let y = ((disclosure.top + disclosure.bottom) / 2. * scale).round() as i16;
     let before = live.trace()?.context("collapsed publication missing")?;
+    live.post(
+        windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN,
+        WPARAM(1),
+        LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize),
+    )?;
     live.post(
         WM_LBUTTONUP,
         WPARAM(0),

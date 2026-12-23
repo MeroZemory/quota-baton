@@ -1,6 +1,7 @@
 //! Native tray worker. One OS thread, one current-thread runtime.
 //! No UI waits, process enumeration, process termination, or event payload forwarding.
 use super::super::client::{AdminClient, CoreHealth, TrayRead};
+use qb_tray::i18n::UiLanguage;
 use std::{
     future::Future,
     os::windows::process::CommandExt,
@@ -28,7 +29,8 @@ type Job = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 // Permit lifetime covers queued and active futures, including close draining.
 const ORDINARY_BUDGET: usize = 64;
-const CANCEL_BUDGET: usize = 4;
+// Kept apart so stopping a paid key is admitted even when ordinary work is full.
+const URGENT_BUDGET: usize = 4;
 struct AdmissionLane {
     sender: mpsc::Sender<Job>,
     budget: Arc<Semaphore>,
@@ -57,13 +59,102 @@ impl AdmissionLane {
     }
 }
 
+// Only the visible flyout may own a conversation read. Visibility changes cancel
+// the in-flight pair; a coalesced event triggers another read after publication.
+struct Conversations {
+    visible: watch::Sender<bool>,
+    dirty: tokio::sync::Notify,
+    last: Mutex<Option<qb_tray::conversation::Feed>>,
+}
+impl Conversations {
+    fn new() -> Self {
+        Self {
+            visible: watch::channel(false).0,
+            dirty: tokio::sync::Notify::new(),
+            last: Mutex::new(None),
+        }
+    }
+    fn set_visible(&self, shown: bool) {
+        self.visible.send_if_modified(|v| {
+            if *v == shown {
+                false
+            } else {
+                *v = shown;
+                true
+            }
+        });
+        if !shown {
+            self.last.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+    async fn read() -> Option<qb_tray::conversation::Feed> {
+        use qb_tray::{
+            dashboard_model as m,
+            state::{DashboardState, Range},
+        };
+        let client = AdminClient::from_home().ok()?;
+        let (sessions, activity) = tokio::try_join!(
+            client.dashboard_sessions(Range::All),
+            client.dashboard_activity(2)
+        )
+        .ok()?;
+        let clock = m::Clock::local_now();
+        let mut data = m::DashboardSnapshot::new(super::projected());
+        data.sessions = sessions;
+        data.activity = activity.events;
+        data.activity_truncated = activity.truncated;
+        data.data_at = Some(clock.utc());
+        let mut state = DashboardState::default();
+        state.range = Range::All;
+        let view = m::project(&data, &mut state, &clock);
+        Some(qb_tray::conversation::project(&view).flyout())
+    }
+    async fn run(self: Arc<Self>, hwnd: isize) {
+        let mut visible = self.visible.subscribe();
+        loop {
+            if !*visible.borrow_and_update() {
+                if visible.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            let next = tokio::select! {
+                biased;
+                _=visible.changed()=>continue,
+                result=tokio::time::timeout(Duration::from_secs(5),Self::read())=>result.ok().flatten()
+                    .unwrap_or_else(qb_tray::conversation::Feed::unavailable)
+            };
+            {
+                let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+                if visible.has_changed().unwrap_or(true) {
+                    continue;
+                }
+                if last.as_ref() != Some(&next) {
+                    *last = Some(next);
+                    super::invalidate_model();
+                    post(hwnd, super::STATE_CHANGED);
+                }
+            }
+            tokio::select! {
+                _=visible.changed()=>continue,
+                _=self.dirty.notified()=>{},
+                _=tokio::time::sleep(Duration::from_secs(60))=>{}
+            }
+            tokio::select! {
+                _=visible.changed()=>{},
+                _=tokio::time::sleep(Duration::from_millis(400))=>{}
+            }
+        }
+    }
+}
+
 pub(super) struct Worker {
-    pub(super) dashboard: Arc<super::dashboard_io::Coordinator>,
+    conversations: Arc<Conversations>,
     jobs: AdmissionLane,
     urgent: AdmissionLane,
     admission: Mutex<()>,
-    quiescing: AtomicBool,
     refresh: mpsc::Sender<()>,
+    english: Arc<AtomicBool>,
     visible: watch::Sender<bool>,
     flyout_visible: AtomicBool,
     credit_reads: Mutex<std::collections::BTreeMap<String, Instant>>,
@@ -75,10 +166,12 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn start(hwnd: isize, supervise: bool) -> anyhow::Result<Self> {
         let language = qb_tray::i18n::language();
-        let dashboard = super::dashboard_io::Coordinator::new(hwnd);
-        let dashboard_io = dashboard.clone();
+        let english = Arc::new(AtomicBool::new(language == UiLanguage::En));
+        let spoken = english.clone();
+        let conversations = Arc::new(Conversations::new());
+        let reader = conversations.clone();
         let (jobs, mut job_rx) = AdmissionLane::new(ORDINARY_BUDGET);
-        let (urgent, mut urgent_rx) = AdmissionLane::new(CANCEL_BUDGET);
+        let (urgent, mut urgent_rx) = AdmissionLane::new(URGENT_BUDGET);
         let (refresh, mut refresh_rx) = mpsc::channel(1);
         let (visible, visible_rx) = watch::channel(false);
         let (closing, mut close_rx) = watch::channel(false);
@@ -112,8 +205,8 @@ impl Worker {
                 let health = Arc::new(Mutex::new(CoreHealth::Unhealthy { reason: "starting".into() }));
                 let mut tasks = JoinSet::new();
                 let health_task = tokio::spawn(health_loop(hwnd, supervision.clone(), health.clone(), refresh_tx.clone()));
-                let events_task = tokio::spawn(events_loop(hwnd, visible_rx, refresh_tx, dashboard_io.clone()));
-                let mut dashboard_task=tokio::spawn(dashboard_io.clone().run());
+                let conversations_task=tokio::spawn(reader.clone().run(hwnd));
+                let events_task = tokio::spawn(events_loop(hwnd, visible_rx, refresh_tx, reader));
                 let mut refreshing: Option<tokio::task::JoinHandle<()>> = None;
                 let mut dirty = false;
                 loop {
@@ -123,7 +216,10 @@ impl Worker {
                         Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                         Some(job) = urgent_rx.recv() => { tasks.spawn(job); }
                         Some(job) = job_rx.recv() => { tasks.spawn(job); }
-                        Some(()) = refresh_rx.recv() => { dirty = true; }
+                        Some(()) = refresh_rx.recv() => {
+                            speak(spoken.load(Ordering::Acquire));
+                            dirty = true;
+                        }
                         _ = async { refreshing.as_mut().expect("guarded").await.ok(); }, if refreshing.is_some() => {
                             refreshing = None;
                         }
@@ -138,32 +234,26 @@ impl Worker {
                 urgent_rx.close();
                 health_task.abort();
                 events_task.abort();
-                dashboard_io.stop();
+                conversations_task.abort();
                 if let Some(task) = refreshing { task.abort(); }
                 // Drain accepted actions for up to five seconds on this worker, never
                 // join from WM_DESTROY. Aborting drops all outstanding HTTP futures.
                 while let Ok(job) = urgent_rx.try_recv() { tasks.spawn(job); }
                 while let Ok(job) = job_rx.try_recv() { tasks.spawn(job); }
-                // Retain the already-admitted start/cancel/status job through late IDs
-                // and terminal reconciliation. The ordinary five-second drain is not
-                // evidence that core rolled back a login.
-                qb_tray::v2_session::login_flow::retain_cleanup(super::login_cleanup_pending).await;
-                if super::login_cleanup_unknown() { tracing::warn!(event = "tray_login_cleanup_unresolved"); }
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
                     while tasks.join_next().await.is_some() {}
                 }).await;
-                if tokio::time::timeout(Duration::from_secs(5),&mut dashboard_task).await.is_err(){dashboard_task.abort();}
                 tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
             });
         })?;
         Ok(Self {
-            dashboard,
+            conversations,
             jobs,
             urgent,
             admission: Mutex::new(()),
-            quiescing: AtomicBool::new(false),
             refresh,
+            english,
             visible,
             flyout_visible: AtomicBool::new(false),
             credit_reads: Mutex::default(),
@@ -174,13 +264,27 @@ impl Worker {
     }
     pub(super) fn submit(&self, job: impl Future<Output = ()> + Send + 'static) -> bool {
         let _guard = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-        !self.quiescing.load(Ordering::Acquire) && !*self.closing.borrow() && self.jobs.submit(job)
+        !*self.closing.borrow() && self.jobs.submit(job)
     }
-    pub(super) fn submit_cancel(&self, job: impl Future<Output = ()> + Send + 'static) -> bool {
+    pub(super) fn submit_urgent(&self, job: impl Future<Output = ()> + Send + 'static) -> bool {
         let _guard = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-        !self.quiescing.load(Ordering::Acquire)
-            && !*self.closing.borrow()
-            && self.urgent.submit(job)
+        !*self.closing.borrow() && self.urgent.submit(job)
+    }
+    pub(super) fn conversation_feed(&self) -> Option<qb_tray::conversation::Feed> {
+        self.conversations
+            .last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub(super) fn set_conversation_visible(&self, visible: bool) {
+        self.conversations.set_visible(visible);
+    }
+    /// The worker words the tooltip and the notices, so it follows the language of the
+    /// window. It takes effect with the next `refresh`.
+    pub(super) fn set_language(&self, language: UiLanguage) {
+        self.english
+            .store(language == UiLanguage::En, Ordering::Release);
     }
     pub(super) fn refresh(&self) {
         let _ = self.refresh.try_send(());
@@ -190,7 +294,7 @@ impl Worker {
         self.refresh_interest();
     }
     pub(super) fn refresh_interest(&self) {
-        let interested = self.flyout_visible.load(Ordering::Acquire) || self.dashboard.is_open();
+        let interested = self.flyout_visible.load(Ordering::Acquire);
         if *self.visible.borrow() != interested {
             self.visible.send_replace(interested);
         }
@@ -205,28 +309,21 @@ impl Worker {
             let _ = thread.join();
         }
     }
-    /// Stop admitting new work without stopping the runtime holding login cleanup.
-    pub(super) fn quiesce(&self) {
-        let _guard = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-        self.quiescing.store(true, Ordering::Release);
-    }
-    pub(super) fn resume_admission(&self) {
-        let _guard = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-        if !*self.closing.borrow() {
-            self.quiescing.store(false, Ordering::Release);
-        }
-    }
     pub(super) fn close(&self) {
-        // Also covers a forced WM_DESTROY / finish path outside normal WM_CLOSE.
-        super::request_login_cleanup();
         let _guard = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         self.disable_supervision();
-        self.dashboard.stop();
         self.visible.send_replace(false);
         self.closing.send_replace(true);
     }
 }
 
+fn speak(english: bool) {
+    qb_tray::i18n::set_language(if english {
+        UiLanguage::En
+    } else {
+        UiLanguage::Ko
+    });
+}
 fn post(hwnd: isize, message: u32) {
     unsafe {
         let _ = PostMessageW(
@@ -295,7 +392,6 @@ fn request_credit_dates(read: &TrayRead) {
                 && client.refresh_reset_credits(&id).await.is_ok()
             {
                 worker.refresh();
-                worker.dashboard.dirty(super::dashboard_io::STATE);
             }
         }) {
             recent.insert(a.id.clone(), Instant::now());
@@ -606,7 +702,8 @@ struct EventParser {
     frame_bytes: usize,
     event: EventKind,
     data: Vec<u8>,
-    dashboard_flags: u8,
+    /// The conversation list may have changed.
+    conversations: bool,
 }
 impl EventParser {
     fn feed(&mut self, bytes: &[u8], mut burst: impl FnMut(u32)) -> bool {
@@ -614,19 +711,11 @@ impl EventParser {
         for &byte in bytes {
             if byte == b'\n' && !self.line_overflow && (self.line.is_empty() || self.line == b"\r")
             {
-                use super::dashboard_io as d;
                 refresh |= matches!(
                     self.event,
                     EventKind::Refresh | EventKind::CoreWarning | EventKind::Quota
                 );
-                self.dashboard_flags |= match self.event {
-                    EventKind::Refresh => d::STATE | d::SESSIONS | d::ACTIVITY,
-                    EventKind::CoreWarning => d::ACTIVITY,
-                    EventKind::Quota => d::STATE | d::SESSIONS | d::USAGE,
-                    EventKind::Sessions => d::SESSIONS,
-                    EventKind::Activity => d::ACTIVITY,
-                    EventKind::Unknown => 0,
-                };
+                self.conversations |= self.event != EventKind::Unknown;
                 if self.event == EventKind::Sessions
                     && (self.frame_bytes > MAX_FRAME
                         || serde_json::from_slice::<SessionChangeSignal>(&self.data)
@@ -634,7 +723,6 @@ impl EventParser {
                 {
                     // A lag marker can stand in for lost account/activity/quota
                     // events too. Only the boolean crosses this parser boundary.
-                    self.dashboard_flags |= d::STATE | d::SESSIONS | d::ACTIVITY | d::USAGE;
                     refresh = true;
                 }
                 if self.event == EventKind::CoreWarning
@@ -711,7 +799,7 @@ async fn events_loop(
     hwnd: isize,
     mut visible: watch::Receiver<bool>,
     refresh: mpsc::Sender<()>,
-    dashboard: Arc<super::dashboard_io::Coordinator>,
+    conversations: Arc<Conversations>,
 ) {
     loop {
         if !*visible.borrow_and_update() {
@@ -726,7 +814,6 @@ async fn events_loop(
             _ = visible.changed() => {},
             _ = async {
                 loop {
-                    dashboard.stream(false);
                     let _ = refresh.try_send(()); // authoritative resync after any gap
                     if let Ok(client) = AdminClient::from_home()
                         && let Ok(mut response) = client.events().await
@@ -735,23 +822,22 @@ async fn events_loop(
                             .and_then(|h| h.to_str().ok())
                             .is_some_and(|h| h.split(';').next() == Some("text/event-stream"))
                     {
-                        dashboard.stream(true);
-                        dashboard.dirty(super::dashboard_io::STATE|super::dashboard_io::SESSIONS|super::dashboard_io::ACTIVITY|super::dashboard_io::USAGE);
+                        conversations.dirty.notify_one();
                         // Subscribe first, then resync: events racing with the
                         // state read are now buffered instead of falling in a gap.
                         let _ = refresh.try_send(());
                         let mut parser = EventParser::default();
                         while let Ok(Some(chunk)) = response.chunk().await {
                             if parser.feed(&chunk, |count| post_burst(hwnd, count)) { let _ = refresh.try_send(()); }
-                            dashboard.dirty(std::mem::take(&mut parser.dashboard_flags));
+                            if std::mem::take(&mut parser.conversations) {
+                                conversations.dirty.notify_one();
+                            }
                         }
                     }
-                    dashboard.stream(false);
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             } => {},
         }
-        dashboard.stream(false);
     }
 }
 
@@ -759,42 +845,42 @@ async fn events_loop(
 mod tests {
     use super::*;
     #[test]
-    fn dashboard_sse_lag_recovers_all_views_but_regular_sessions_do_not_poll_history() {
-        use super::super::dashboard_io as d;
-        for (resync, expected, refresh) in [
-            (false, d::SESSIONS, false),
-            (true, d::STATE | d::SESSIONS | d::ACTIVITY | d::USAGE, true),
+    fn session_lag_asks_for_a_full_resync_but_a_regular_change_only_rereads_conversations() {
+        for (event, resync, refresh, conversations) in [
+            ("sessions_changed", false, false, true),
+            ("sessions_changed", true, true, true),
+            ("something_new", true, false, false),
         ] {
             let mut parser = EventParser::default();
             let frame = format!(
-                "event: sessions_changed\ndata: {{\"resync\":{resync},\"changed\":[\"123456abcdef\"],\"removed\":[]}}\n\n"
+                "event: {event}\ndata: {{\"resync\":{resync},\"changed\":[\"123456abcdef\"],\"removed\":[]}}\n\n"
             );
             let mut actual_refresh = false;
             for byte in frame.bytes() {
                 actual_refresh |= parser.feed(&[byte], |_| panic!("not burst"));
             }
             assert_eq!(actual_refresh, refresh);
-            assert_eq!(parser.dashboard_flags, expected);
+            assert_eq!(parser.conversations, conversations);
             assert!(parser.data.is_empty());
         }
     }
     #[test]
-    fn admission_bounds_active_jobs_and_reserves_finite_cancellation_lane() {
+    fn admission_bounds_active_jobs_and_reserves_a_finite_urgent_lane() {
         let (ordinary, mut rx) = AdmissionLane::new(ORDINARY_BUDGET);
-        let (urgent, mut cancel_rx) = AdmissionLane::new(CANCEL_BUDGET);
+        let (urgent, mut urgent_rx) = AdmissionLane::new(URGENT_BUDGET);
         let mut active = Vec::new();
         for _ in 0..ORDINARY_BUDGET {
             assert!(ordinary.submit(std::future::pending()));
             active.push(rx.try_recv().unwrap());
         }
         assert!(!ordinary.submit(async {})); // queue empty; permits active
-        let mut cancels = Vec::new();
-        for _ in 0..CANCEL_BUDGET {
+        let mut stops = Vec::new();
+        for _ in 0..URGENT_BUDGET {
             assert!(urgent.submit(std::future::pending()));
-            cancels.push(cancel_rx.try_recv().unwrap());
+            stops.push(urgent_rx.try_recv().unwrap());
         }
         assert!(!urgent.submit(async {}));
-        drop(cancels.pop());
+        drop(stops.pop());
         assert!(urgent.submit(async {}));
         drop(active.pop());
         assert!(ordinary.submit(async {}));
@@ -820,17 +906,17 @@ mod tests {
     #[test]
     fn close_rejects_both_lanes_and_drain_cannot_exceed_total_budget() {
         let (jobs, mut rx) = AdmissionLane::new(ORDINARY_BUDGET);
-        let (urgent, mut urgent_rx) = AdmissionLane::new(CANCEL_BUDGET);
+        let (urgent, mut urgent_rx) = AdmissionLane::new(URGENT_BUDGET);
         let (refresh, _refresh_rx) = mpsc::channel(1);
         let (visible, _visible_rx) = watch::channel(false);
         let (closing, _closing_rx) = watch::channel(false);
         let worker = Worker {
-            dashboard: super::super::dashboard_io::Coordinator::new(0),
+            conversations: Arc::new(Conversations::new()),
             jobs,
             urgent,
             admission: Mutex::new(()),
-            quiescing: AtomicBool::new(false),
             refresh,
+            english: Arc::default(),
             visible,
             flyout_visible: AtomicBool::new(false),
             credit_reads: Mutex::default(),
@@ -845,12 +931,12 @@ mod tests {
                 active.push(rx.try_recv().unwrap());
             }
         }
-        for _ in 0..CANCEL_BUDGET {
-            assert!(worker.submit_cancel(std::future::pending()));
+        for _ in 0..URGENT_BUDGET {
+            assert!(worker.submit_urgent(std::future::pending()));
         }
         worker.close();
         assert!(!worker.submit(async {}));
-        assert!(!worker.submit_cancel(async {}));
+        assert!(!worker.submit_urgent(async {}));
         rx.close();
         urgent_rx.close();
         while let Ok(job) = urgent_rx.try_recv() {
@@ -859,10 +945,10 @@ mod tests {
         while let Ok(job) = rx.try_recv() {
             active.push(job);
         }
-        assert_eq!(active.len(), ORDINARY_BUDGET + CANCEL_BUDGET);
+        assert_eq!(active.len(), ORDINARY_BUDGET + URGENT_BUDGET);
         drop(active);
         assert_eq!(worker.jobs.budget.available_permits(), ORDINARY_BUDGET);
-        assert_eq!(worker.urgent.budget.available_permits(), CANCEL_BUDGET);
+        assert_eq!(worker.urgent.budget.available_permits(), URGENT_BUDGET);
     }
     fn t(secs: u64) -> Duration {
         Duration::from_secs(secs)

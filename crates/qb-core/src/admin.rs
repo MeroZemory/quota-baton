@@ -187,6 +187,10 @@ fn runtime_router(state: RuntimeAdmin) -> Router {
                 "/admin/v1/usage-history",
                 axum::routing::get(dashboard_usage),
             )
+            .route(
+                "/admin/v1/consumption",
+                axum::routing::get(dashboard_consumption),
+            )
             .route("/admin/v1/state", axum::routing::get(runtime_state))
             .route("/admin/v1/models", axum::routing::get(models::cached))
             .route("/admin/v1/events", axum::routing::get(runtime_events))
@@ -636,6 +640,18 @@ async fn dashboard_usage(
     {
         Ok(page) => Json(page).into_response(),
         Err(_) => dashboard_invalid(),
+    }
+}
+async fn dashboard_consumption(
+    State(state): State<RuntimeAdmin>,
+    query: DashboardParameters,
+) -> Response {
+    let Ok(axum::extract::Query(query)) = query else {
+        return dashboard_invalid();
+    };
+    match crate::observability::consumption::Range::parse(query.range.as_deref()) {
+        Some(range) => Json(state.relay.consumption(range)).into_response(),
+        None => dashboard_invalid(),
     }
 }
 

@@ -1,4 +1,4 @@
-//! Runtime baton rasterizer; no font, resource, stock icon, or image dependency.
+//! Native frames of the size-specific SVGs, with a runtime status overlay.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
@@ -14,72 +14,81 @@ pub struct Pixels {
     pub bgra: Vec<u8>,
 }
 
-/// The only supported physical sizes. Caller chooses again on DPI/theme change.
-pub fn render(size: u32, dark: bool, badge: Badge) -> Option<Pixels> {
-    if ![16, 20, 24, 32].contains(&size) {
-        return None;
+/// The master loses its lane gap at small sizes. Never downsample it for icons.
+pub(crate) fn frame(size: u32, dark: bool) -> Option<&'static [u8]> {
+    macro_rules! pair {
+        ($n:literal) => {{
+            const LIGHT: &[u8; $n * $n * 4] =
+                include_bytes!(concat!("assets/icon-", stringify!($n), "-light.bgra"));
+            const DARK: &[u8; $n * $n * 4] =
+                include_bytes!(concat!("assets/icon-", stringify!($n), "-dark.bgra"));
+            if dark { DARK } else { LIGHT }
+        }};
     }
-    let mut bgra = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
+    Some(match size {
+        16 => pair!(16),
+        20 => pair!(20),
+        24 => pair!(24),
+        32 => pair!(32),
+        40 => pair!(40),
+        _ => return None,
+    })
+}
+
+pub fn render(size: u32, dark: bool, badge: Badge) -> Option<Pixels> {
+    if size == 40 {
+        return None; // Header only. Do not add a fifth shell/PE size.
+    }
+    let mut bgra = frame(size, dark)?.to_vec();
+    if badge != Badge::Normal {
+        // Preserve the premultiplied base where the status disc has partial coverage.
+        let scale = 32.0 / size as f32;
+        for (i, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as u32 % size, i as u32 / size);
+            if x < size / 2 || y < size / 2 {
+                continue;
+            }
             let mut sum = [0_u32; 4];
-            // Four samples per axis preserve the diagonal at 16 physical pixels.
             for sy in 0..4 {
                 for sx in 0..4 {
-                    let px = (x as f32 + (sx as f32 + 0.5) / 4.0) * 32.0 / size as f32;
-                    let py = (y as f32 + (sy as f32 + 0.5) / 4.0) * 32.0 / size as f32;
-                    if let Some([r, g, b]) = sample(px, py, dark, badge) {
-                        for (total, value) in sum.iter_mut().zip([b, g, r, 255]) {
-                            *total += u32::from(value);
-                        }
+                    let px = (x as f32 + (sx as f32 + 0.5) / 4.0) * scale;
+                    let py = (y as f32 + (sy as f32 + 0.5) / 4.0) * scale;
+                    let sample = match badge_at(px, py, dark, badge) {
+                        Some([r, g, b]) => [b, g, r, 255],
+                        None => [pixel[0], pixel[1], pixel[2], pixel[3]],
+                    };
+                    for (total, value) in sum.iter_mut().zip(sample) {
+                        *total += u32::from(value);
                     }
                 }
             }
-            bgra.extend(sum.map(|value| ((value + 8) / 16) as u8));
+            pixel.copy_from_slice(&sum.map(|value| ((value + 8) / 16) as u8));
         }
     }
     Some(Pixels { size, bgra })
 }
 
-fn sample(x: f32, y: f32, dark: bool, badge: Badge) -> Option<[u8; 3]> {
-    let ink = if dark { [245, 245, 245] } else { [28, 31, 36] };
+fn badge_at(x: f32, y: f32, dark: bool, badge: Badge) -> Option<[u8; 3]> {
     let rim = if dark { [30, 30, 30] } else { [248, 249, 251] };
-    // Baton from lower-left to upper-right, with rounded ends and two grips.
-    let t = (((x - 8.0) - (y - 24.0)) / 32.0).clamp(0.0, 1.0);
-    let dx = x - (8.0 + 16.0 * t);
-    let dy = y - (24.0 - 16.0 * t);
-    let distance = dx.hypot(dy);
-    let mut color = if distance <= 4.4 {
-        Some(if distance > 3.4 {
+    let mut color = None;
+    let distance = (x - 24.0).hypot(y - 24.0);
+    if distance <= 7.0 {
+        color = Some(if distance > 5.5 {
             rim
-        } else if !(0.13..=0.87).contains(&t) {
-            if dark { [91, 156, 255] } else { [35, 104, 210] }
         } else {
-            ink
-        })
-    } else {
-        None
-    };
-    if badge != Badge::Normal {
-        let distance = (x - 24.0).hypot(y - 24.0);
-        if distance <= 7.0 {
-            color = Some(if distance > 5.5 {
-                rim
-            } else {
-                match (badge, dark) {
-                    (Badge::Attention, true) => [247, 194, 92],
-                    (Badge::Attention, false) => [174, 108, 0],
-                    (Badge::Error, true) => [255, 139, 139],
-                    _ => [190, 45, 45],
-                }
-            });
-            // Error has a geometric cross, attention a solid disc; no hand font.
-            if badge == Badge::Error
-                && distance < 3.8
-                && ((x - y).abs() < 1.0 || (x + y - 48.0).abs() < 1.0)
-            {
-                color = Some(rim);
+            match (badge, dark) {
+                (Badge::Attention, true) => [247, 194, 92],
+                (Badge::Attention, false) => [174, 108, 0],
+                (Badge::Error, true) => [255, 139, 139],
+                _ => [190, 45, 45],
             }
+        });
+        // Error has a geometric cross, attention a solid disc; no hand font.
+        if badge == Badge::Error
+            && distance < 3.8
+            && ((x - y).abs() < 1.0 || (x + y - 48.0).abs() < 1.0)
+        {
+            color = Some(rim);
         }
     }
     color
@@ -112,7 +121,36 @@ mod tests {
             }
         }
         assert!(render(0, false, Badge::Normal).is_none());
+        assert!(render(40, false, Badge::Normal).is_none());
         assert!(render(u32::MAX, false, Badge::Normal).is_none());
+    }
+
+    #[test]
+    fn every_physical_size_preserves_both_lanes_and_the_orange_baton() {
+        for size in [16, 20, 24, 32] {
+            for dark in [false, true] {
+                let pixels = frame(size, dark).unwrap();
+                // Sample away from the baton (upper right) and seam (lower left).
+                let column = |y: u32| {
+                    let x = if y < size / 2 { size / 3 } else { size * 2 / 3 };
+                    pixels[((y * size + x) * 4 + 3) as usize]
+                };
+                let runs = (1..size)
+                    .filter(|&y| column(y - 1) < 128 && column(y) >= 128)
+                    .count();
+                assert_eq!(runs, 4, "{size}px, dark={dark}");
+                for badge in [Badge::Normal, Badge::Attention, Badge::Error] {
+                    let image = render(size, dark, badge).unwrap();
+                    let orange = image
+                        .bgra
+                        .chunks_exact(4)
+                        .take((size * size / 2) as usize)
+                        .filter(|p| p[2].saturating_sub(p[1]) > 70)
+                        .count();
+                    assert!(orange >= 6, "{size}px, dark={dark}, {badge:?}: {orange}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -132,7 +170,10 @@ mod tests {
                 .sum()
         }
         for (dark, background) in [(false, [248, 249, 251]), (true, [30, 30, 30])] {
-            let body = sample(16.0, 16.0, dark, Badge::Normal).unwrap();
+            let row = frame(32, dark).unwrap();
+            let offset = (7 * 32 + 16) * 4;
+            assert_eq!(row[offset + 3], 255);
+            let body = [row[offset + 2], row[offset + 1], row[offset]];
             let a = luminance(body);
             let b = luminance(background);
             assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) > 7.0);

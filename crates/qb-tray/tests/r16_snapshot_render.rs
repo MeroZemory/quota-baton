@@ -78,7 +78,7 @@ fn r16_real_dto_renders_every_view_in_both_themes_and_languages() {
                 );
             }
             for dark in [false, true] {
-                for view in ["overview", "usage", "events", "flyout", "menu"] {
+                for view in ["flyout", "accounts", "chats", "menu"] {
                     let file = output.join(format!(
                         "{code}-{}-{view}.png",
                         if dark { "dark" } else { "light" }
@@ -140,7 +140,7 @@ fn r16_snapshot_scale_two_doubles_output_pixels() {
     snapshot_render::save(
         &data,
         &snapshot_render::Options {
-            view: snapshot_render::View::Overview,
+            view: snapshot_render::View::Flyout,
             size: [640, 480],
             scale: 2,
             dark: false,

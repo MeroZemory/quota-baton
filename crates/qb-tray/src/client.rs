@@ -21,9 +21,6 @@ pub mod reset_credits;
 #[path = "client/reset_automation.rs"]
 pub mod reset_automation;
 
-#[path = "client/settings_server.rs"]
-pub mod settings_server;
-
 #[path = "client/history.rs"]
 mod history;
 
@@ -578,7 +575,9 @@ impl AdminClient {
         Self::check_response(response).await.map(|_| ())
     }
 
-    async fn check_response(response: reqwest::Response) -> Result<reqwest::Response, ClientError> {
+    pub(crate) async fn check_response(
+        response: reqwest::Response,
+    ) -> Result<reqwest::Response, ClientError> {
         if response.status().is_success() {
             Ok(response)
         } else {
@@ -586,7 +585,7 @@ impl AdminClient {
         }
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let url = format!("{}{}", self.base_url, path);
         self.http
             .request(method, url)
@@ -597,7 +596,7 @@ impl AdminClient {
             )
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+    pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         // Delay admission on the worker, not an already-timed response body.
         test_response_delay().await;
         let response = self
