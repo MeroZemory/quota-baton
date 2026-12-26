@@ -551,6 +551,7 @@ mod help_order_tests {
                 "enable",
                 "refresh-usage",
                 "release-hold",
+                "training",
                 "adopt",
                 "refresh",
                 "import"

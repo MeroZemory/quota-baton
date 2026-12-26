@@ -65,9 +65,35 @@ pub enum AccountsCommand {
     #[command(about = "계정 사용량을 갱신합니다")]
     #[command(display_order = 7)]
     RefreshUsage { id: String },
+    #[command(
+        about = "Claude 계정의 대화를 모델 학습에 쓰도록 허용했는지 보고 바꿉니다 (Claude Code의 /privacy-settings와 같은 설정)"
+    )]
+    #[command(display_order = 8)]
+    Training {
+        #[arg(help = "계정 ID. 생략하면 모든 Claude 계정을 보여 줍니다")]
+        id: Option<String>,
+        #[arg(
+            value_enum,
+            requires = "id",
+            help = "off: 허용 안 함, on: 허용. 생략하면 현재 값만 확인합니다"
+        )]
+        change: Option<OnOff>,
+        #[arg(
+            long,
+            requires = "change",
+            help = "on으로 바꿀 때 필요합니다. 이 계정으로 보내는 모든 대화가 대상입니다"
+        )]
+        yes: bool,
+    },
     #[command(about = "사용량 한도를 해제하고 다음 요청으로 다시 시도합니다")]
     #[command(display_order = 8)]
     ReleaseHold { id: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -105,6 +131,10 @@ pub async fn run(command: AccountsCommand, home: &Path, config: &Config) -> anyh
             .await?;
         }
         AccountsCommand::ReleaseHold { id } => release_hold(home, config, &id).await?,
+        AccountsCommand::Training { id, change, yes } => {
+            let change = change.map(|value| value == OnOff::On);
+            training(home, config, id.as_deref(), change, yes).await?
+        }
         AccountsCommand::RefreshUsage { id } => refresh_usage(home, config, &id).await?,
         AccountsCommand::Pause { id } => action(home, config, &id, "pause").await?,
         AccountsCommand::Resume { id } => action(home, config, &id, "resume").await?,
@@ -681,6 +711,155 @@ pub(crate) async fn refresh_usage(home: &Path, config: &Config, id: &str) -> any
         .map_err(|_| account_error("계정 응답 형식이 올바르지 않습니다."))?;
     println_utf8!("계정 {}의 사용량을 갱신했습니다.", id);
     Ok(())
+}
+
+/// One account's training choice, or every Claude account's.
+async fn training(
+    home: &Path,
+    config: &Config,
+    id: Option<&str>,
+    change: Option<bool>,
+    yes: bool,
+) -> anyhow::Result<()> {
+    if let Some(id) = id {
+        valid_account_id(id)?;
+    }
+    if change == Some(true) && !yes {
+        return Err(account_error(
+            "허용하면 이 계정으로 보내는 모든 대화가 모델 학습에 쓰이고 최대 5년 보관됩니다. 계속하려면 --yes를 붙여 주세요.",
+        ));
+    }
+    let mut rows = AccountStore::list_metadata(home)?
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    hide_saved_names(home, config, &mut rows);
+    rows.retain(|row| match id {
+        Some(id) => row["id"] == id,
+        None => row["provider"] == "claude",
+    });
+    if rows.is_empty() {
+        return Err(account_error(if id.is_some() {
+            "계정을 찾을 수 없습니다."
+        } else {
+            "Claude 계정이 없습니다."
+        }));
+    }
+    let (client, base, token) = running_admin(home, config).await?.ok_or(account_error(
+        "학습 설정을 확인하려면 코어를 먼저 실행해 주세요.",
+    ))?;
+    let english = config.ui.language == qb_core::config::UiLanguage::En;
+    let mut asked = tokio::task::JoinSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        let url = format!("{base}/accounts/{}/training", cell(&row["id"]));
+        let (client, base, token) = (client.clone(), base.clone(), token.clone());
+        asked.spawn(async move {
+            let request = match change {
+                Some(allowed) => client
+                    .post(url)
+                    .json(&qb_proto::training::SetTraining { allowed }),
+                None => client.get(url),
+            };
+            let response = request
+                .timeout(Duration::from_secs(45))
+                .bearer_auth(token.trim())
+                .send()
+                .await?;
+            let response = admin_route_response(response, &client, &base, &token).await?;
+            let status = response.status();
+            let answer = if status.is_success() {
+                Some(response.json::<qb_proto::training::Training>().await?)
+            } else {
+                None
+            };
+            anyhow::Ok((index, status, answer))
+        });
+    }
+    let mut answers = vec![None; rows.len()];
+    while let Some(done) = asked.join_next().await {
+        let (index, status, answer) = done??;
+        answers[index] = Some((status, answer));
+    }
+    let mut failed = false;
+    for (row, answer) in rows.iter().zip(answers) {
+        let (status, answer) = answer.expect("every account was asked");
+        failed |= answer.is_none();
+        println_utf8!(
+            "{}\t{}\t{}",
+            cell(&row["id"]),
+            cell(&row["email"]),
+            training_text(status, answer.as_ref(), english)
+        );
+    }
+    if change.is_some() && failed {
+        return Err(account_error("학습 설정을 바꾸었다고 확인하지 못했습니다."));
+    }
+    Ok(())
+}
+
+fn training_text(
+    status: reqwest::StatusCode,
+    answer: Option<&qb_proto::training::Training>,
+    english: bool,
+) -> String {
+    use reqwest::StatusCode as S;
+    let say = |ko: &str, en: &str| if english { en } else { ko }.to_owned();
+    let Some(answer) = answer else {
+        return match status {
+            S::CONFLICT => say("다시 로그인해야 볼 수 있음", "Sign in again to see it"),
+            S::UNPROCESSABLE_ENTITY => {
+                say("Anthropic이 받아들이지 않음", "Not accepted by Anthropic")
+            }
+            S::BAD_GATEWAY => say(
+                "바뀌었는지 확인하지 못함",
+                "It is unknown whether this changed",
+            ),
+            _ => say("지금은 확인할 수 없음", "Cannot be checked right now"),
+        };
+    };
+    if !answer.applies {
+        return say(
+            "이 요금제는 학습에 쓰이지 않음",
+            "Not used for training on this plan",
+        );
+    }
+    let value = match answer.allowed {
+        Some(true) => say("학습 허용", "Training allowed"),
+        Some(false) => say("학습 허용 안 함", "Training not allowed"),
+        None => return say("아직 고르지 않음", "Not chosen yet"),
+    };
+    match answer.changed_at {
+        Some(at) if english => format!("{value} (since {})", at.format("%Y-%m-%d")),
+        Some(at) => format!("{value} ({}부터)", at.format("%Y-%m-%d")),
+        None => value,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_training_choice_is_never_guessed() {
+    use qb_proto::training::Training;
+    use reqwest::StatusCode as S;
+    let one = |allowed| Training {
+        applies: true,
+        allowed,
+        changed_at: "2025-09-07T01:02:03Z".parse().ok(),
+    };
+    assert_eq!(
+        training_text(S::OK, Some(&one(Some(false))), false),
+        "학습 허용 안 함 (2025-09-07부터)"
+    );
+    assert_eq!(
+        training_text(S::OK, Some(&one(Some(true))), true),
+        "Training allowed (since 2025-09-07)"
+    );
+    assert_eq!(
+        training_text(S::OK, Some(&one(None)), false),
+        "아직 고르지 않음"
+    );
+    assert!(training_text(S::OK, Some(&Training::default()), false).contains("요금제"));
+    assert!(training_text(S::BAD_GATEWAY, None, false).contains("확인하지 못함"));
+    assert!(training_text(S::CONFLICT, None, true).contains("Sign in"));
 }
 
 pub(crate) fn status_heading(home: &Path, running: bool) -> anyhow::Result<Vec<String>> {

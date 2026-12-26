@@ -1142,3 +1142,11 @@ Decisions:
 - Read only the conversation. Resume opens the requested rollout and its ancestors, not the whole home.
 
 Alternative considered: keep refusing and only correct the message. Rejected because the user could then not even read a conversation until the reset, while an identical one that was never closed stays usable.
+
+## D46. Offer the training choice per account (2026-12-24)
+
+Claude Code's `/privacy-settings` refuses to open behind quota-baton: "needs a Claude subscription. This session uses ANTHROPIC_AUTH_TOKEN instead." The command needs a Claude login held by Claude Code. It then asks `api.anthropic.com` directly, not `ANTHROPIC_BASE_URL`, about that one login.
+
+Making the command work would mean signing Claude Code in as well, which can bypass quota-baton, or handing it a credential it would send to Anthropic. It would also show one account, while a conversation can move between several.
+
+The choice belongs to the account, so it is on the account: in the app window's account page and in `quota-baton accounts training`, which also shows every account at once and runs inside Claude Code with `!`. See C9.3. The provider does not document this endpoint, so a missing or changed answer is shown as unknown, never as a value.

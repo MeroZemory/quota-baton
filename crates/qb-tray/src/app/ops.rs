@@ -178,6 +178,7 @@ args! {
     Reserve { id: String, reserve_5h: u8, reserve_7d: u8 }
     Account { id: String, operation: Operation, #[serde(default)] accept_paid: bool }
     Delete { id: String, confirm: bool }
+    TrainingSet { id: String, allowed: bool, #[serde(default)] confirm: bool }
     ResetPreview { id: String, #[serde(default)] grant_id: Option<String> }
     ResetUse { id: String, preview_token: String, phrase: String }
     ResetAuto {
@@ -295,6 +296,8 @@ pub enum Op {
     Reserve(Reserve),
     Account(Account),
     AccountDelete(Delete),
+    Training(Id),
+    TrainingSet(TrainingSet),
     ResetRefresh(Id),
     ResetPreview(ResetPreview),
     ResetUse(ResetUse),
@@ -349,6 +352,8 @@ pub fn decode(body: &[u8]) -> Outcome<Request> {
         "reserve" => Op::Reserve(args(body)?),
         "account" => Op::Account(args(body)?),
         "account_delete" => Op::AccountDelete(args(body)?),
+        "training" => Op::Training(args(body)?),
+        "training_set" => Op::TrainingSet(args(body)?),
         "reset_refresh" => Op::ResetRefresh(args(body)?),
         "reset_preview" => Op::ResetPreview(args(body)?),
         "reset_use" => Op::ResetUse(args(body)?),
@@ -472,6 +477,51 @@ pub(super) async fn reserve(
         json!({"revision": revision, "reserve_5h": a.reserve_5h, "reserve_7d": a.reserve_7d}),
     )
     .await
+}
+
+/// Whether the provider may train on this account's conversations. Null: this
+/// core cannot tell.
+pub(super) async fn training(client: &AdminClient, a: &Id) -> Outcome<Value> {
+    ask_training(client, &a.id, None).await
+}
+
+/// Allowing covers every conversation the account serves, so it needs a yes.
+pub(super) async fn set_training(client: &AdminClient, a: &TrainingSet) -> Outcome<Value> {
+    if a.allowed && !a.confirm {
+        return Err(Failure::new("invalid"));
+    }
+    ask_training(client, &a.id, Some(a.allowed)).await
+}
+
+async fn ask_training(client: &AdminClient, id: &str, change: Option<bool>) -> Outcome<Value> {
+    if !plain_id(id) {
+        return Err(Failure::new("invalid"));
+    }
+    let path = format!("/admin/v1/accounts/{id}/training");
+    let request = match change {
+        None => client.request(reqwest::Method::GET, &path),
+        Some(allowed) => client
+            .request(reqwest::Method::POST, &path)
+            .json(&json!({"allowed": allowed})),
+    };
+    let lost = |e| match change {
+        None => read_error(ClientError::Transport(e)),
+        Some(_) => write_error(ClientError::Transport(e)),
+    };
+    // The core asks the provider up to twice, and may renew the sign-in first.
+    let response = request
+        .timeout(std::time::Duration::from_secs(45))
+        .send()
+        .await
+        .map_err(lost)?;
+    Err(match response.status() {
+        StatusCode::OK => return response.json().await.map_err(lost),
+        StatusCode::METHOD_NOT_ALLOWED if change.is_none() => return Ok(Value::Null),
+        StatusCode::NOT_FOUND => Failure::new("account_not_found"),
+        StatusCode::UNPROCESSABLE_ENTITY => Failure::new("training_refused"),
+        StatusCode::BAD_GATEWAY => Failure::unknown(),
+        _ => Failure::new("training_unavailable"),
+    })
 }
 
 pub(super) async fn account(

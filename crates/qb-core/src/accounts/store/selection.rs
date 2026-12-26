@@ -182,6 +182,26 @@ mod tests {
         assert!(store.selection_absence("../sample").is_none());
     }
 
+    /// A save that lands between listing the accounts and reading a credential
+    /// used to reject the only account, and the request got a 409.
+    #[test]
+    fn a_save_after_the_listing_does_not_make_an_account_unselectable() {
+        let (_root, store, _cpa, mut listed) = fixture();
+        let saved = store
+            .update_metadata(&listed.id, |a| a.label = "sample-renamed".into())
+            .unwrap();
+        let (usable, proof) = store.selection_credentials_now(&mut listed);
+        assert!(usable && proof.is_none());
+        assert_eq!(listed.generation, saved.generation);
+        assert_eq!(listed.label, "sample-renamed");
+        // A row newer than the file is still no proof of anything.
+        listed.generation += 1;
+        let (usable, proof) = store.selection_credentials_now(&mut listed);
+        assert!(!usable && proof.is_none());
+        store.stop_writes();
+        assert!(!store.selection_credentials_now(&mut listed).0);
+    }
+
     #[test]
     fn n6t_store_usage_report_revokes_before_its_specialized_callback() {
         struct Report {

@@ -686,6 +686,15 @@ For a known window starting at S and resetting at R, the white mark at time t sh
 
 Require fresh dated grant details for expiry marks. Omit unknown, expired, undated or stale evidence (age ≥ 300 seconds) and unrelated Claude windows. Hover reports the applicable expiry, time left, current usage and target usage (one minus the reference fraction). Neither mark changes the observed quota, forecast, assignment, effort or redemption state.
 
+### C9.3 Training choice of a Claude account (D46)
+
+The choice is the one behind Claude Code's `/privacy-settings`. Read and change it with `GET` and `PATCH {"grove_enabled":bool}` on `/api/oauth/account/settings`, using the account's own token and the `User-Agent` of quota-baton. Forward no other field of that response.
+
+- **Reply.** `{applies, allowed, changed_at}`. `applies:false` means a plan without this choice (Team, Enterprise); the provider is not asked. `allowed:null` means nobody has chosen yet. A missing or malformed value is an error, never `false`.
+- **Change.** Report success only when a fresh read after the change shows the requested value.
+- **Errors.** 404 unknown account. 409 not a Claude account, or it needs a new sign-in. 422 the provider refused or kept the old value. 502 the change was sent and the value could not be read back. 503 the provider cannot be asked, or a change during drain; nothing was changed.
+- **Limits.** Ask only when a person opens or changes the setting. Store no value and log neither it nor the reply. No answer to these requests changes account health, selection or usage state. Any surface that allows training asks for confirmation first.
+
 ## C10. OAuth parameters
 
 These are the public CLI client registrations. They are the official CLIs' public values and are **verified by [V6]**. quota-baton's own calls send `User-Agent: quota-baton/<ver>`.
@@ -748,6 +757,8 @@ Base: `http://127.0.0.1:<admin_port>/admin/v1`. Every route requires `Authorizat
 | `POST /accounts/{id}/reset-credits/refresh` | Read-only provider detail lookup and reconciliation of a prior uncertain attempt. Never redeems or retries a redemption. |
 | `POST /accounts/{id}/reset-credits/preview` optional `{grant_id}` | Fresh read-only account/inventory/window-set validation. Returns the exact grant, account identity and one-use preview token with a 60-second deadline; no consumption. |
 | `POST /accounts/{id}/reset-credits/commit` `{preview_token, confirm:true}` | Revalidates the preview and dispatches one explicit grant-ID redemption under a durable unknown fence. Stale, expired, replayed, concurrent or draining requests refuse; uncertain dispatches are never automatically retried. Success refreshes actual inventory and usage independently of the ordinary poll cooldown. |
+| `GET /accounts/{id}/training` | Asks the provider now whether it may train on this Claude account's conversations (C9.3). |
+| `POST /accounts/{id}/training` `{allowed:bool}` | Changes that choice, reads it back and returns what was read (C9.3). |
 | `POST /lifecycle/drain` | Takeover handover, in this order:<br>1. stop refresh-ahead and 401-triggered refresh (a 401 during drain is relayed without refresh or health change)<br>2. stop writing account and state files<br>3. flush bindings<br>4. close the data listener<br>5. **release the credential lease**<br>6. return `{bindings:[...], lease_released:true}`<br>In-flight streams continue until done or `drain_timeout_secs`. |
 | `POST /lifecycle/shutdown` `{drain_timeout_secs}` | Graceful exit; flushes bindings |
 | `POST /debug/pin` `{session_key?, account_id}` / `DELETE /debug/pin` | **Phase 0 only.** Forces selection for that session key, or for all sessions if the key is omitted, to the given account, overriding C7. Logged at warn level and shown in the tray. Cleared on restart. |

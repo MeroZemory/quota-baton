@@ -1222,6 +1222,21 @@ impl RelayState {
                 .filter(|a| a.provider == provider)
                 .enumerate()
             {
+                // Preserve the original short-circuit order and credential reads.
+                let retry_excluded = tried.contains(&account.id);
+                let probing = !retry_excluded && runtime.probing(&account.id);
+                let runtime_excluded =
+                    probing || (!retry_excluded && runtime.blocked_in_memory(&account.id));
+                if runtime_excluded {
+                    runtime_evidence.extend(runtime.selection_unavailable(&account.id));
+                }
+                let credential = if !retry_excluded && !runtime_excluded {
+                    let (readable, proof) = store.selection_credentials_now(&mut account);
+                    store_evidence.extend(proof);
+                    Some(readable)
+                } else {
+                    None
+                };
                 if account.quota_cooling.is_none()
                     && let Some(reset) = runtime.observed_quota_reset(&account)
                 {
@@ -1239,21 +1254,6 @@ impl RelayState {
                     account,
                 };
                 let account = &candidate.account;
-                // Preserve the original short-circuit order and credential reads.
-                let retry_excluded = tried.contains(&account.id);
-                let probing = !retry_excluded && runtime.probing(&account.id);
-                let runtime_excluded =
-                    probing || (!retry_excluded && runtime.blocked_in_memory(&account.id));
-                if runtime_excluded {
-                    runtime_evidence.extend(runtime.selection_unavailable(&account.id));
-                }
-                let credential = if !retry_excluded && !runtime_excluded {
-                    let (readable, proof) = store.selection_credentials(account);
-                    store_evidence.extend(proof);
-                    Some(readable)
-                } else {
-                    None
-                };
                 let gate = if retry_excluded {
                     Some("retry_exclusion")
                 } else if provider == Provider::Claude && probing {

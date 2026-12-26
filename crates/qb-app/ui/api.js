@@ -66,6 +66,8 @@ window.QB ??= {};
         consumption:({range}) => data("consumption", {range}),
         history:() => data("history"),
         activity:({days}) => data("activity", {days}),
+        // Asked of the provider each time. Null: this core cannot ask.
+        training:id => data("training", {id}),
         conversation:id => data("conversation", {id}),
         act,
     };

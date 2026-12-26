@@ -397,6 +397,17 @@ impl Host {
                 let result = ops::delete(&self.connected()?, &a).await;
                 self.saved(result, json!({})).await
             }
+            Op::Training(a) => {
+                let data = ops::training(&self.connected()?, &a).await?;
+                Ok(json!({"ok": true, "data": data}))
+            }
+            Op::TrainingSet(a) => {
+                let _one = self.writing.lock().await;
+                match ops::set_training(&self.connected()?, &a).await {
+                    Ok(now) => self.saved(Ok(()), json!({"training": now})).await,
+                    Err(failure) => self.saved(Err(failure), json!({})).await,
+                }
+            }
             Op::ConversationUrgent(a) => {
                 let _one = self.writing.lock().await;
                 let facts = self.facts().await?;

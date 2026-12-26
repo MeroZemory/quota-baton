@@ -347,6 +347,30 @@
             QB.row([icon("power"), t("사용 중단", "Stop using")], h("div.inline", null, button(a.user_state === "disabled" ? t("계정 켜기","Turn on") : t("계정 끄기…","Turn off…"), off, {icon:"power", key:"off"}),
                 button(t("계정 삭제…","Remove account…"), remove, {icon:"trash", key:"delete", kind:"danger", disabled:!a.can.delete})), t("끄면 일시정지와 달리 사용량 확인도 멈춥니다. 삭제하면 로그인도 지웁니다.", "Unlike Pause, turning it off also stops usage checks. Removing it deletes the sign-in too.")));
     };
+    // What /privacy-settings shows for one account. Claude Code cannot open it through a relay, so it is here.
+    const training = a => {
+        if (a.provider !== "claude") return null;
+        const title = t("개인정보 보호", "Privacy");
+        const label = [icon("shield"), t("대화로 모델 학습", "Train on chats")];
+        const about = t("허용하면 Anthropic이 이 계정으로 보낸 대화를 모델 학습에 쓰고 최대 5년 보관합니다. 허용하지 않으면 30일 보관합니다. 대화는 여러 계정을 오갈 수 있으니 계정마다 확인하세요. Claude Code의 /privacy-settings에 있는 설정과 같습니다.",
+            "If allowed, Anthropic may train on the chats this account sends and keeps them for up to 5 years. If not, for 30 days. A conversation can move between accounts, so check each one. This is the setting behind /privacy-settings in Claude Code.");
+        if (!a.login.ok) return QB.section(title, QB.row(label, h("span.muted", null, t("다시 로그인하면 볼 수 있음", "Sign in again to see it")), about));
+        const at = h("div.inline", {"aria-live":"polite"}, h("span.muted", null, t("확인 중…", "Checking…")));
+        const set = async allowed => {
+            if (allowed && !await QB.ask({title:t("모델 학습에 쓰도록 허용할까요?", "Allow training on your chats?"), confirm:t("허용", "Allow"), body:[h("p", null, QB.name(a.name)),
+                h("p", null, t("지금부터 이 계정으로 보내는 모든 대화와 코딩 내용이 대상이며, Anthropic이 최대 5년 보관합니다.", "This covers every chat and coding session sent through this account from now on. Anthropic keeps them for up to 5 years."))]})) return;
+            const r = await QB.run("training_set", {id:a.id, allowed, confirm:allowed}, allowed ? t("이 계정의 대화를 학습에 쓰도록 허용했습니다.", "Training is allowed for this account.") : t("이 계정의 대화를 학습에 쓰지 않게 했습니다.", "Training is off for this account."),
+                {unknown:t("바뀌었는지 확인하지 못했습니다. 현재 값을 다시 확인합니다.", "It is unknown whether this changed. The current value is being read.")});
+            QB.loaded("training", a.id, r?.training);
+        };
+        // A failure is kept like an answer: the page redraws often, and each reading goes to the provider.
+        QB.load({slot:"training", id:a.id, fresh:300000, node:at, read:() => QB.api.training(a.id).catch(e => ({failed:e.code || "core_unavailable"})), failed:() => {},
+            draw:r => at.replaceChildren(...(!r ? [h("span.muted", null, t("코어를 업데이트하면 볼 수 있음", "Update the core to see it"))]
+                : r.failed ? [h("span.muted", null, QB.errorText(r.failed)), button(t("다시 확인","Check again"), () => QB.loaded("training", a.id), {icon:"refresh", key:"training:again"})]
+                : !r.applies ? [h("span", null, t("이 요금제는 학습에 쓰이지 않음", "Not used for training on this plan"))]
+                : [QB.choices(label[1], [[false, t("허용 안 함", "Not allowed")], [true, t("허용", "Allowed")]], r.allowed, set, {key:"training"}), r.allowed === null && h("span.muted", null, t("아직 고르지 않음", "Not chosen yet"))].filter(Boolean)))});
+        return QB.section(title, QB.row(label, at, about));
+    };
     // The same story in a glance: one line for now, one icon line for what comes next. The full sentences are behind the info button.
     const brief = a => {
         const limited = a.windows.find(w => w.limited);
@@ -391,7 +415,7 @@
                     a.pacing_until && new Date(a.pacing_until) > QB.now() && h("p", null, t("요청이 몰려 잠시 간격을 두고 보내고 있습니다.", "Requests are being spaced out for a moment.")),
                     a.state === "quota" && a.credits?.balance > 0 && !a.credits.allowed && QB.state.providers.find(p => p.provider === a.provider)?.usable === 0 && button(t("유료 크레딧으로 이어 가기…","Continue on paid credits…"), () => creditFlip(a)(true), {key:"credits:go"})), primary),
                 a.model_limits.map(m => h("p.note", null, t(`${m.model}만 ${fmt.whenLong(m.until)}까지 사용 불가`, `${m.model} unavailable until ${fmt.whenLong(m.until)}`)))),
-            usage(a), newWork(a), credits(a), resets(a), talks(a), signin(a)];
+            usage(a), newWork(a), credits(a), resets(a), talks(a), training(a), signin(a)];
     };
 
     /* ---------- right: summary of everything ---------- */

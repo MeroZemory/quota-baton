@@ -148,6 +148,8 @@
     const shown = new Map();  // slot: where it is on the screen now
     const under = new Set();  // readings on their way
     QB.loadFailed = again => h("p.none", null, QB.t("불러오지 못했습니다. ","Could not load. "), QB.button(QB.t("다시 시도","Try again"), again, {icon:"refresh", kind:"small"}));
+    // Something newer than the last reading is known. Without data the next draw reads again.
+    QB.loaded = (slot, id, data) => { kept.delete(slot); if (data !== undefined) kept.set(slot, {one:`${slot}:${id}:${QB.lang}`, data, at:Date.now()}); QB.refresh(); };
     QB.load = ({slot, id = "", fresh = 1000, node, read, draw, failed}) => {
         const one = `${slot}:${id}:${QB.lang}`;
         const had = kept.get(slot)?.one === one ? kept.get(slot) : null;
@@ -180,7 +182,7 @@
             input && h("div.phrase", null, h("label", {for:"phrase"}, QB.t(`계속하려면 “${phrase}”를 직접 입력하세요.`, `Type “${phrase}” to continue.`)), input)),
             h("div.foot", null, no, ok));
         let done = false;
-        const finish = value => { if (done) return; done = true; if (input) input.value = ""; dialog.close(); resolve(value);
+        const finish = value => { if (done) return; done = true; if (input) input.value = ""; dialog.close(); dialog.replaceChildren(); resolve(value);
             if (back) document.querySelector(`[data-key="${CSS.escape(back)}"]`)?.focus(); };
         dialog.oncancel = e => { e.preventDefault(); finish(false); };
         dialog.showModal();

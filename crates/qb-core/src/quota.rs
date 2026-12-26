@@ -3,6 +3,8 @@ mod parse;
 mod profile;
 mod reserve_watch;
 mod reset_credits;
+mod training;
+pub(crate) use training::TrainingError;
 
 use crate::{
     account_runtime::AccountRuntime,
@@ -1538,6 +1540,7 @@ mod tests {
     mod profile_linked_tests;
 
     include!("quota/profile_tests.rs");
+    include!("quota/training_tests.rs");
     include!("quota/tests/reset_credit_tests.rs");
     include!("quota/tests/reset_automation_tests.rs");
     include!("quota/tests/claude_reset_credit_tests.rs");

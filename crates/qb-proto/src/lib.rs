@@ -28,6 +28,7 @@ pub mod native_reset;
 pub mod reset_automation;
 pub mod reset_credit_action;
 pub mod reset_credits;
+pub mod training;
 pub use admin_state::{AdminState, StateBindings, StateCapabilities, StateInflight, StateMemory};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -101,6 +101,7 @@ mod cli_surface_tests {
             "resume",
             "refresh-usage",
             "release-hold",
+            "training",
         ] {
             assert!(names.contains(&expected), "missing accounts {expected}");
         }
@@ -128,6 +129,9 @@ mod cli_surface_tests {
             vec!["qb", "accounts", "resume", "synthetic"],
             vec!["qb", "accounts", "refresh-usage", "synthetic"],
             vec!["qb", "accounts", "release-hold", "synthetic"],
+            vec!["qb", "accounts", "training"],
+            vec!["qb", "accounts", "training", "synthetic", "off"],
+            vec!["qb", "accounts", "training", "synthetic", "on", "--yes"],
             vec!["qb", "routing", "list"],
             vec!["qb", "sessions", "urgent", "synthetic", "on"],
             vec!["qb", "sessions", "urgent", "synthetic", "off"],

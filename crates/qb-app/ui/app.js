@@ -59,8 +59,9 @@
             const r = await QB.api.act(op, {...args, revision:(QB.drafts.revisions.get(draft) || QB.state).revision, paid_revision:paid ? (QB.drafts.revisions.get(draft) || QB.state).paid_revision : undefined});
             if (!r.ok) {
                 if (r.state) { apply(r.state); QB.redraw(); }
+                // The message comes last: from then on the same button counts as a new press.
+                if (r.error === "conflict") { const fresh = await QB.api.act("read").catch(() => ({})); if (fresh.ok) { apply(fresh.state); if (draft) QB.drafts.mark(draft); QB.redraw(); } }
                 QB.notice([r.result?.message || QB.errorText(r.error), r.result?.detail || r.detail].filter(Boolean).join(" "), "bad");
-                if (r.error === "conflict") { const fresh = await QB.api.act("read"); if (fresh.ok) { apply(fresh.state); if (draft) QB.drafts.mark(draft); QB.redraw(); } }
                 return null;
             }
             if (r.state) { apply(r.state); QB.redraw(); }

@@ -681,8 +681,31 @@ impl AccountStore {
         self.tokens_unlocked(account)
     }
 
-    /// Same credential read as ordinary collection. A generation race is not
-    /// evidence of unusable credentials and cannot authorize relocation.
+    /// Same credential read as ordinary collection. A listed row may be older
+    /// than the file by now: usage, renewals and names are saved at any time. The
+    /// current row replaces it under the gate that covers the credential, so a
+    /// save between the two reads cannot make a usable account look unusable.
+    pub(crate) fn selection_credentials_now(
+        &self,
+        account: &mut Account,
+    ) -> (bool, Option<StoreUnavailableEvidence>) {
+        let Ok(_guard) = self.transaction() else {
+            return (false, None);
+        };
+        if self.writes_stopped() {
+            return (false, None);
+        }
+        if let Ok(record) = self.read(&account.id)
+            && record.account.generation > account.generation
+        {
+            *account = record.account;
+        }
+        self.selection_credentials_unlocked(account)
+    }
+
+    /// A generation race is not evidence of unusable credentials and cannot
+    /// authorize relocation.
+    #[cfg(test)]
     pub(crate) fn selection_credentials(
         &self,
         account: &Account,
@@ -693,6 +716,13 @@ impl AccountStore {
         if self.writes_stopped() {
             return (false, None);
         }
+        self.selection_credentials_unlocked(account)
+    }
+
+    fn selection_credentials_unlocked(
+        &self,
+        account: &Account,
+    ) -> (bool, Option<StoreUnavailableEvidence>) {
         match self.tokens_unlocked(account) {
             Ok(tokens) if !tokens.access_token.is_empty() => (true, None),
             Err(StoreError::GenerationConflict { .. }) => (false, None),

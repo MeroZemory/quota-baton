@@ -57,6 +57,8 @@ window.QB = window.QB || {};
         core_rejected:t("코어가 요청을 받아들이지 않았습니다.","The core refused the request."),
         phrase:t("동의 문구를 정확히 입력하세요.","Type the consent phrase exactly."),
         preview_expired:t("확인 시간이 지났습니다. 다시 확인하세요.","The confirmation expired. Check again."),
+        training_refused:t("Anthropic이 이 계정의 변경을 받아들이지 않았습니다. claude.ai의 설정 › 개인정보 보호에서 확인하세요.","Anthropic did not accept the change for this account. Check Settings › Privacy on claude.ai."),
+        training_unavailable:t("지금은 Anthropic에 확인할 수 없습니다. 바뀐 것은 없습니다.","Anthropic cannot be asked right now. Nothing was changed."),
         rate_limited:t("너무 자주 확인했습니다. 잠시 뒤 다시 시도하세요.","Checked too often. Try again shortly."),
         reset_check_failed:t("리셋권을 확인하지 못했습니다. 쓰지는 않았습니다.","The reset credits could not be checked. None was used."),
         tray_unavailable:t("트레이가 응답하지 않습니다. 바뀐 것은 없습니다.","The tray is not responding. Nothing was changed."),

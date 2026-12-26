@@ -14,6 +14,7 @@ use qb_proto::admin_action::{
 };
 mod models;
 mod reset_credits;
+mod training;
 
 pub use source_features::{account_routes, account_routes_with_poller};
 
@@ -215,6 +216,10 @@ fn runtime_router(state: RuntimeAdmin) -> Router {
             .route(
                 "/admin/v1/accounts/{id}/reset-credits/commit",
                 post(reset_credits::commit),
+            )
+            .route(
+                "/admin/v1/accounts/{id}/training",
+                axum::routing::get(training::read).post(training::set),
             )
             .route(
                 "/admin/v1/accounts/{id}",

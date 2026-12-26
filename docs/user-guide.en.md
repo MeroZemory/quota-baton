@@ -294,6 +294,7 @@ An automatic attempt within an hour of any reset request, even a manual one, is 
 | `quota-baton accounts pause <id>` | Stop using an account. Existing sessions may switch accounts |
 | `quota-baton accounts resume <id>` | Make the account available again |
 | `quota-baton accounts release-hold <id>` | Retry a quota hold on the next request. Paid credit protection still applies |
+| `quota-baton accounts training` | Show, for every Claude account, whether Anthropic may train on its conversations. Add an ID and `off`, or `on --yes`, to change it. Use this, or **Privacy** on the account’s page in the app window, instead of `/privacy-settings`, which Claude Code cannot open behind quota-baton |
 | `quota-baton routing list` | Inspect project policies and root session IDs |
 | `codex-qb resume <id>` | Reopen a Codex conversation by its conversation ID |
 | `codex-qb --account <id>` | Prefer an account for a new session |

@@ -54,6 +54,7 @@ class Fake:
     """로그인, 사용량, 리셋권, 모델 요청에 답하는 가짜 제공자."""
 
     def __init__(self):
+        self.training, self.training_takes = {}, True
         self.next, self.people, self.resets, self.device, self.seen = None, {}, {}, None, []
         self.first, self.second = ahead(days=2, minutes=1), ahead(days=20)
         fake = self
@@ -76,7 +77,7 @@ class Fake:
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_GET = do_POST = answer
+            do_GET = do_POST = do_PATCH = answer
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_port
@@ -106,6 +107,10 @@ class Fake:
         provider, email, n = self.people[who]
         if path.endswith("/profile"):
             return 200, {"account": {"uuid": f"user-{email}", "email": email}, "organization": {"uuid": f"org-{email}"}}, ok
+        if path.endswith("/account/settings"):
+            if method == "PATCH" and self.training_takes:
+                self.training[email] = json.loads(body)["grove_enabled"]
+            return 200, {"grove_enabled": self.training.get(email), "grove_updated_at": "2025-09-07T00:00:00Z"}, ok
         if path.endswith("/rate-limit-reset-credits"):
             left = 2 - self.resets.get(email, 0)
             rows = [{"id": i, "reset_type": "codex_rate_limits", "status": s, "granted_at": "2026-12-01T00:00:00Z", "expires_at": at}
@@ -898,6 +903,49 @@ def settings(s):
         s.until(f"QB.state.settings.{key}==={value}")
     saved = s.api("GET", "/admin/v1/settings")
     assert saved["gate_weekly_pct"] == 80 and saved["spread_threshold"] == 7, saved
+
+
+@test
+def training_is_chosen_per_account(s):
+    """실제 값을 보여 주고, 허용할 때만 먼저 묻고, 받아들여지지 않으면 바뀐 척하지 않는다."""
+    fake = s.fake
+    id = next(a["id"] for a in s.p.evaluate("QB.state.accounts") if a["provider"] == "claude")
+    email = s.account(id, "a.name.email")
+    on = lambda: s.p.evaluate("[...document.querySelectorAll('[data-key^=\"training:\"]')].map(b=>b.getAttribute('aria-pressed'))")
+    shows = lambda *want: s.until(f"JSON.stringify([...document.querySelectorAll('[data-key^=\"training:\"]')].map(b=>b.getAttribute('aria-pressed')))==={json.dumps(json.dumps(want, separators=(',', ':')))}")
+    s.go(page="accounts", account=id)
+    shows("false", "false")   # 아직 고르지 않은 계정은 어느 쪽도 고른 것으로 보이지 않는다.
+    s.k("training:false").click()
+    s.note("쓰지 않게 했습니다")
+    shows("true", "false")
+    assert fake.training[email] is False
+    s.k("training:false").scroll_into_view_if_needed()
+    s.shot("training")
+    s.k("training:true").click()
+    assert s.p.evaluate("document.activeElement.textContent") == "취소"
+    s.shot("training-ask")
+    s.p.locator("#dialog .foot button").first.click()
+    assert fake.training[email] is False and on() == ["true", "false"]
+    s.k("training:true").click()
+    s.confirm()
+    s.note("쓰도록 허용했습니다")
+    shows("false", "true")
+    assert fake.training[email] is True
+    fake.training_takes = False
+    s.k("training:false").click()
+    s.note("받아들이지 않았습니다")
+    shows("false", "true")
+    fake.training_takes = True
+    s.k("training:false").click()
+    shows("true", "false")
+    # 화면은 자주 다시 그려지지만 그때마다 제공자에게 묻지는 않는다.
+    before = sum(x.endswith("/account/settings") for x in fake.seen)
+    for _ in range(5):
+        s.p.evaluate("QB.redraw()")
+        time.sleep(0.05)
+    assert sum(x.endswith("/account/settings") for x in fake.seen) == before
+    s.go(page="accounts", account=s.id("studio@one.invalid", "codex"))
+    assert on() == []
 
 
 @test
