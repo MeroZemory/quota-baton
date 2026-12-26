@@ -804,7 +804,7 @@ pub(crate) fn account_cooling(a: &Account) -> bool {
 pub(crate) fn quota(a: &Account) -> bool {
     account_cooling(a) && a.health.reason.as_deref() == Some("quota")
 }
-fn has_available_credits(a: &Account) -> bool {
+pub(crate) fn has_available_credits(a: &Account) -> bool {
     a.credits.as_ref().is_some_and(|c| {
         qb_core::credits::available(
             c.has_credits,

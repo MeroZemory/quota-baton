@@ -116,6 +116,8 @@ pub struct LiveSettings {
     pub private_names: bool,
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
+    pub codex_reset_at: Option<i64>,
+    pub claude_reset_at: Option<i64>,
     pub gate_weekly_pct: Option<f64>,
     pub gate_weekly_pct_max: Option<f64>,
     pub accounts: BTreeMap<String, AccountSettings>,
@@ -129,6 +131,7 @@ fn default_limit_text() -> String {
 }
 #[derive(Debug, Deserialize)]
 pub struct AccountSettings {
+    pub quota_policy: Option<qb_core::config::QuotaPolicy>,
     pub spread_threshold: Option<usize>,
 }
 
@@ -173,9 +176,9 @@ args! {
     TrayLimits { #[serde(default)] limit_layout: Option<String>, #[serde(default)] limit_text: Option<String> }
     Privacy { private_names: bool }
     Notifications { burst_new_sessions: u32 }
-    Placement { #[serde(default)] spread_threshold: Option<usize>, #[serde(default)] gate_weekly_pct: Option<f64> }
+    Placement { #[serde(default)] codex_reset_at: Option<i64>, #[serde(default)] claude_reset_at: Option<i64>, #[serde(default)] spread_threshold: Option<usize>, #[serde(default)] gate_weekly_pct: Option<f64> }
     AccountSpread { id: String, spread_threshold: Option<usize> }
-    Reserve { id: String, reserve_5h: u8, reserve_7d: u8 }
+    Reserve { id: String, reserve_5h: u8, reserve_7d: u8, quota_policy: Option<qb_core::config::QuotaPolicy> }
     Account { id: String, operation: Operation, #[serde(default)] accept_paid: bool }
     Delete { id: String, confirm: bool }
     TrainingSet { id: String, allowed: bool, #[serde(default)] confirm: bool }
@@ -446,6 +449,8 @@ pub(super) async fn settings(client: &AdminClient, op: &Op, revision: Option<&st
         Op::Notifications(a) => vec![("burst_new_sessions", json!(a.burst_new_sessions))],
         Op::Placement(a) => vec![
             ("spread_threshold", json!(a.spread_threshold)),
+            ("codex_reset_at", json!(a.codex_reset_at)),
+            ("claude_reset_at", json!(a.claude_reset_at)),
             ("gate_weekly_pct", json!(a.gate_weekly_pct)),
         ],
         Op::AccountSpread(a) => {
@@ -471,12 +476,11 @@ pub(super) async fn reserve(
     let revision = needed(revision)?;
     account_exists(client, &a.id).await?;
     check_revision(client, revision).await?;
-    patch(
-        client,
-        &format!("/admin/v1/accounts/{}", a.id),
-        json!({"revision": revision, "reserve_5h": a.reserve_5h, "reserve_7d": a.reserve_7d}),
-    )
-    .await
+    let mut body = json!({"revision":revision,"reserve_5h":a.reserve_5h,"reserve_7d":a.reserve_7d});
+    if let Some(policy) = a.quota_policy {
+        body["quota_policy"] = json!(policy);
+    }
+    patch(client, &format!("/admin/v1/accounts/{}", a.id), body).await
 }
 
 /// Whether the provider may train on this account's conversations. Null: this

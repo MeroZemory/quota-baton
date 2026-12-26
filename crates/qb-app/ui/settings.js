@@ -16,6 +16,57 @@
         const running = QB.state.runtime_mismatch && QB.state.runtime?.[field];
         return QB.row(label, h("div.inline", null, input, undo, save, warn, running !== false && running !== undefined && running !== null && String(running) !== saved && h("small.badtext", null, t(`실행 중인 값 ${running}`, `running with ${running}`))), note);
     };
+    const resetRow = (provider, at) => {
+        const field = provider + "_reset_at", key = "set:" + field;
+        const name = QB.words.provider(provider);
+        const date = new Date(at * 1000);
+        const saved = at && Number.isFinite(date.getTime()) ? new Date(date.getTime() - date.getTimezoneOffset()*60000).toISOString().slice(0,16) : "";
+        const label = t(`${name} 공통 초기화 예정 · 이 PC 기준`, `Planned ${name} reset · local time`);
+        const running = QB.state.runtime?.[field] ?? at;
+        const clock = h("small.reset-preview");
+        const seconds = () => Date.parse(input.value)/1000;
+        const submit = async value => {
+            const draft = QB.drafts.get(key);
+            if (await change("placement", {[field]:value}, undefined, draft === undefined ? undefined : key)) {
+                if (draft === QB.drafts.get(key)) QB.drafts.delete(key);
+                QB.redraw();
+            }
+        };
+        const save = button(t("저장","Save"), () => { sync(); if (!save.disabled) return submit(seconds()); }, {kind:"primary", key:key+":save"});
+        const undo = button(t("되돌리기","Undo"), () => { QB.drafts.delete(key); QB.redraw(); }, {key:key+":undo"});
+        const warn = h("small.effect.bad", {role:"alert"});
+        const sync = () => {
+            save.hidden = undo.hidden = !QB.drafts.has(key);
+            const left = seconds() - QB.now()/1000;
+            const preview = !save.hidden;
+            const time = preview ? seconds() : at;
+            clock.replaceChildren();
+            if (time > QB.now()/1000 && (!preview || left <= 366*86400)) {
+                if (preview) clock.append(t("저장하면 ", "After saving · "));
+                clock.append(QB.resetCountdown(time * 1000));
+            } else if (!preview && at > 0) {
+                clock.append(t("지난 시각 · 적용 안 함","Expired · inactive"));
+            }
+            if (running > QB.now()/1000 && (preview || running !== at)) {
+                clock.append(h("span.muted", null, t("현재 적용 중 · ", "In effect · "), QB.fmt.whenLong(new Date(running*1000).toISOString())));
+            } else if (running !== at && running <= QB.now()/1000) {
+                clock.append(h("span.badtext", null, t("현재 적용 중인 시각 없음","No shared reset in effect")));
+            }
+            save.disabled = !(left > 0 && left <= 366*86400);
+            warn.textContent = !save.hidden && save.disabled ? t("앞으로 366일 이내의 시각을 입력하세요.", "Choose a future time within 366 days.") : "";
+        };
+        const input = h("input", {type:"datetime-local", "data-key":key, "aria-label":label, value:QB.drafts.get(key) ?? saved,
+            oninput:e => {
+                if (e.target.value === saved) QB.drafts.delete(key);
+                else QB.drafts.set(key, e.target.value);
+                sync();
+            }});
+        sync();
+        return QB.row([icon("clock"), label], h("div.inline", null, input, undo, save,
+            at > 0 && button(t("해제","Clear"), () => submit(0), {key:key+":clear"}), warn,
+            clock),
+            t("계정별 마감이 더 이르면 그 시각을 우선합니다. 새 대화 배정과 예상 소진량에만 반영되며, 한도를 초기화하거나 리셋권을 쓰지 않습니다.", "An earlier account deadline takes priority. Used for new chats and estimates only. This does not reset limits or redeem credits."));
+    };
     const preview = s => {
         const line = (name, left, reset) => { const bar = h("div.bar.ok", null, h("i.fill", {vars:{"--v":`${left}%`}})); const text = h("span.ptext", null, h("b", null, `${name} ${left}%`), h("small", null, reset));
             return h("div.pline", {class:s.limit_text === "above" ? "above" : "inline-text"}, text, bar); };
@@ -31,6 +82,10 @@
         const keep = state.accounts.filter(a => a.reserve_5h || a.reserve_7d).length;
         return h("div.page.narrow.settings", null, h("div.toolbar", null, h("h1", null, t("설정","Settings")), h("p.muted", null, t("모든 계정에 공통","For every account"))),
             h("section.sec", {id:"s-placement"}, h("h3", null, icon("chatplus"), t("새 대화 맡기기","Placing new conversations")),
+                ...["codex", "claude"].map(provider => {
+                    const at = s[provider + "_reset_at"];
+                    return Number.isSafeInteger(at) && resetRow(provider, at);
+                }),
                 numberRow([icon("layers"), t("한 계정에 동시에 맡길 대화 수","Conversations at once per account")], "spread_threshold", {min:1, max:999, unit:t("개",""), note:t("이만큼 차면 새 대화를 여유 있는 다른 계정에 먼저 맡깁니다. 막는 한도는 아닙니다.","Once this many are running, new conversations prefer an account with room. It is not a hard cap.")}),
                 numberRow([icon("fast"), t("주간 한도를 거의 다 쓴 계정은 미루기","Hold back accounts near their weekly limit")], "gate_weekly_pct", {min:0, step:true, max:s.gate_weekly_pct_max, unit:"%", note:t(`초기화 때까지 이만큼 쓸 것으로 예상되면, 새 대화는 다른 계정에 먼저 맡깁니다. 초기화가 가까우면 최대 ${s.gate_weekly_pct_max}%까지 늦춥니다.`,`If an account is expected to use this much by its reset, new conversations prefer another. Near the reset this rises to at most ${s.gate_weekly_pct_max}%.`)}),
                 QB.row([icon("shield"), t("계정마다 남겨 둘 양", "Amount kept per account")], h("span", null, keep ? t(`계정 ${keep}개에 설정함`,`Set on ${QB.count(keep, "account")}`) : t("설정한 계정 없음","Not set")), t("‘계정’에서 계정을 고르면 남은 사용량 옆에서 바꿀 수 있습니다.","Choose an account under Accounts; it is next to the usage left."))),

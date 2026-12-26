@@ -229,9 +229,24 @@ In the tray, choose **Account settings** in the account’s menu. Next to the us
 
 For file-based configuration, under `[accounts."<account-id>"]` in `config.toml`, set `reserve_5h = 20` to keep 20% of the five-hour allowance or `reserve_7d = 10` to keep 10% of the weekly allowance. Both default to zero.
 
-A reserve is a routing threshold, not the observed remaining quota. If you set a reserve, the proxy checks that limit before routing requests. The proxy stops using the account at the reserve or if it can’t verify the current balance. It treats an idle window as full when the last known reset has passed or a fresh snapshot shows no active window. In-flight requests, delayed usage reports and usage outside quota-baton can still reduce the balance below the reserve.
+Hover over **Fixed** or **Flexible**, or focus either option with Tab, to see how it works before you choose.
+
+- **Fixed** stops new requests at the threshold. Choose this to leave quota for someone else. Existing reserves keep this behavior when you upgrade.
+- **Flexible** is the default for new reserves in the app. It can use part of the reserve only if doubling the faster of the recent and average rates would still leave more than one percentage point unused at reset. If the estimate is uncertain, the reserve stays in place.
+- In both modes, 100% blocks all new requests. In-flight requests, delayed reports and usage outside quota-baton can still reduce the balance. Paid credits have a separate switch.
 
 If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (**Keep unused** under Accounts in the quota-baton app).
+
+## Plan for a reset
+
+Open **Accounts → Summary → Set planned reset** to enter a local time for Codex or Claude. If an account has an earlier deadline under **Assignment priority**, it takes precedence. For example, a 4 pm shared deadline leaves a 2 pm account deadline in place and brings a 6 pm deadline forward to 4 pm. You can also clear the shared time in Settings.
+
+A shared deadline guides new conversations. It does not move existing conversations, enable Fast mode or spend a reset credit. On Codex, you can also prioritize an account until five minutes before its earliest eligible credit expires. Automatic use requires separate consent.
+
+When measurements are reliable, quota-baton compares how many input tokens each account can still handle after reserves and current work. The tighter of its five-hour and weekly limits wins. An account already on track to run out early can yield to another one. Without enough observations, quota-baton skips that comparison.
+
+Check **Summary** or **Usage** for the countdown and projected usage. A planned reset is an estimate. The provider might issue a credit instead. **Overall pace** estimates how much faster you could work at the current split without hitting the tightest limit. It excludes paid credits and the flexible part of reserves. If the rate is too uncertain, the app omits the multiplier.
+
 
 ## Optional Claude API fallback on Windows
 
@@ -265,6 +280,8 @@ If you select **Refresh usage** too soon, the tray shows how long to wait before
 A reset credit restores eligible limits early. It is separate from a paid credit balance. Choose **Check reset credits** in the account menu to preview the effects and expiry without spending one. Codex selects the eligible credit that expires first. If Claude offers several, choose one before confirming. Spending a reset credit is irreversible.
 
 **To use one now**, choose **Confirm use…**, verify the account and expiry, then type `I agree` (`동의합니다` in Korean). Pasting is disabled. Click **Use one reset credit**. If the outcome is unclear, refresh the details before trying again.
+
+The ten-minute alert is a reminder. Automatic use checks again five minutes before expiry. If you use the scheduled Codex credit manually on this PC and the provider confirms it, quota-baton cancels that attempt without substituting another credit. Recurring consent stays in effect for future expiries.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ui-confirm-dark.png">

@@ -325,6 +325,11 @@ def sign_in_with_a_code(s):
         s.p.get_by_text(text).last.wait_for(timeout=9000)
         s.k("flow:back" if how == "failed" else "flow:done").click()
     s.until("QB.state.accounts.length===2")
+    # 유료 잔액이 있어도 새 계정은 사용자가 직접 동의하기 전까지 구독만 쓴다.
+    id = s.id(PEOPLE[1][1], "codex")
+    s.until_account(id, "a.credits?.allowed===false")
+    row = next(a for a in s.api("GET", "/admin/v1/state")["accounts"] if a["id"] == id)
+    assert row["allow_credits"] is False
 
 
 @test
@@ -388,13 +393,120 @@ def keep_unused(s):
     assert next(a for a in s.api("GET", "/admin/v1/state")["accounts"] if a["id"] == id)["reserve_5h"] == 90
     s.until_account(id, "a.state==='reserve'")
     assert "남겨 둘 양" in s.p.locator(".detail").inner_text()
+    s.note("90%")
+    s.k("main").click()
+    s.until_account(id, "a.user_state==='paused'")
+    s.k("main").click()
+    s.note("일시정지를 해제")
+    s.note("90%")
+    s.until_account(id, "a.user_state==='active' && a.state==='reserve'")
     s.shot("reserve-reached")
     s.k(f"keep:{id}:5h").fill("101")
     assert s.k("keep:save").is_disabled()
     s.k("keep:undo").click()
     s.k(f"keep:{id}:5h").fill("0")
     s.k("keep:save").click()
-    s.until_account(id, "a.reserve_5h===0")
+    s.until_account(id, "a.reserve_5h===0 && a.state!=='reserve'")
+
+
+@test
+def shared_codex_reset(s):
+    s.go(page="settings")
+    field = "set:codex_reset_at"
+    date = time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time()+7200))
+    s.k(field).fill(date)
+    s.k(field+":save").click()
+    s.until("QB.state.settings.codex_reset_at > Date.now()/1000 && !QB.drafts.size")
+    expected = int(time.mktime(time.strptime(date, "%Y-%m-%dT%H:%M")))
+    settings = s.api("GET", "/admin/v1/settings")
+    assert settings["codex_reset_at"] == settings["runtime"]["codex_reset_at"] == expected
+    s.go(page="accounts", account=s.id("work@one.invalid", "codex"))
+    assert s.p.locator(".shared-time").is_visible()
+    s.go(page="accounts", account=s.id("dev@one.invalid", "claude"))
+    assert not s.p.locator(".shared-time").count()
+    s.go(page="settings")
+    assert s.k(field).input_value() == date
+    peer = "set:claude_reset_at"
+    other = time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time()+3600))
+    s.k(peer).fill(other)
+    s.k(peer+":save").click()
+    s.until("QB.state.runtime.claude_reset_at > Date.now()/1000 && !QB.drafts.size")
+    assert s.p.locator("#s-placement .reset-count").count() == 2
+    assert s.k(field).input_value() == date
+    s.go(page="accounts", summary=True)
+    assert s.p.locator(".prov-sum .reset-plan").count() == 2
+    s.k("deadline:claude").click()
+    s.until("document.activeElement.dataset.key==='set:claude_reset_at'")
+    assert s.k(peer).input_value() == other
+    s.k(peer+":clear").click()
+    s.until("QB.state.runtime.claude_reset_at === 0 && !QB.drafts.size")
+    assert s.api("GET", "/admin/v1/settings")["runtime"]["codex_reset_at"] == expected
+    s.k(field+":clear").click()
+    s.until("QB.state.settings.codex_reset_at === 0")
+    assert s.api("GET", "/admin/v1/settings")["runtime"]["codex_reset_at"] == 0
+
+
+@test
+def flexible_limits_and_boost(s):
+    id = s.id("work@one.invalid", "codex")
+    s.go(page="accounts", account=id)
+    assert s.k("mode:5h:soft").get_attribute("aria-pressed") == "true"
+    for mode in ("hard", "soft"):
+        option = s.k("mode:5h:" + mode)
+        option.hover()
+        assert option.locator(".mode-tip").is_visible()
+        s.p.mouse.move(0, 0)
+        option.focus()
+        s.p.keyboard.press("Shift+Tab")
+        s.p.keyboard.press("Tab")
+        assert option.locator(".mode-tip").is_visible()
+        s.p.keyboard.press("Escape")
+        assert not option.locator(".mode-tip").is_visible()
+        assert s.k("mode:5h:soft").get_attribute("aria-pressed") == "true"
+    s.k("mode:5h:hard").click()
+    s.k(f"keep:{id}:5h").fill("10")
+    s.k(f"keep:{id}:7d").fill("15")
+    s.k("boost:manual").click()
+    assert s.k("keep:save").is_disabled()
+    s.k("boost:date").fill(time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time()+7200)))
+    s.k("keep:save").click()
+    s.until_account(id, "a.quota_policy?.boost_until>Date.now()/1000 && !a.quota_policy.soft_5h && a.quota_policy.soft_7d")
+    s.k("boost:existing").click()
+    s.k("boost:expiry").click()
+    s.k("keep:save").click()
+    s.until_account(id, "a.quota_policy?.boost_expiry && a.quota_policy.boost_until===0 && a.quota_policy.boost_existing")
+    s.shot("flexible-limits")
+    s.k("boost:off").click()
+    for name in ["5h", "7d"]:
+        s.k(f"keep:{id}:{name}").fill("0")
+    s.k("keep:save").click()
+    s.until_account(id, "a.reserve_5h===0 && a.reserve_7d===0 && !a.quota_policy.boost_expiry && !a.quota_policy.boost_existing")
+
+
+@test
+def keep_edit_during_save(s):
+    id = s.id("dev@one.invalid", "claude")
+    s.go(page="accounts", account=id)
+    field = s.k(f"keep:{id}:5h")
+    # 첫 저장 응답만 붙잡아, 저장 전 값으로 되돌려 입력한 경우도 검사한다.
+    s.p.evaluate("""()=>{ window.finishSave=null; window.tamper=async(op,args,send)=>{
+        if(op!=='reserve')return;
+        window.tamper=null;
+        const reply=await send(op,args);
+        await new Promise(resolve=>window.finishSave=resolve);
+        return reply;
+    }}""")
+    field.fill("15")
+    s.k("keep:save").click()
+    s.until("typeof window.finishSave==='function'")
+    try:
+        field.fill("0")
+    finally:
+        s.p.evaluate("window.finishSave()")
+    s.note("새 입력")
+    assert field.input_value() == "0"
+    s.k("keep:save").click()
+    s.until_account(id, "a.reserve_5h===0 && !QB.drafts.has('keep:'+a.id)")
 
 
 @test

@@ -910,6 +910,8 @@ impl Host {
                 private_names: config.tray.private_names,
                 burst_new_sessions: 0,
                 spread_threshold: 0,
+                codex_reset_at: None,
+                claude_reset_at: None,
                 gate_weekly_pct: None,
                 gate_weekly_pct_max: None,
                 accounts: Default::default(),

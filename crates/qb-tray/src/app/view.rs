@@ -109,12 +109,16 @@ pub fn state(input: &Inputs<'_>) -> Value {
             "private_names": settings.private_names,
             "burst_new_sessions": settings.burst_new_sessions,
             "spread_threshold": settings.spread_threshold,
+            "codex_reset_at": settings.codex_reset_at,
+            "claude_reset_at": settings.claude_reset_at,
             "gate_weekly_pct": settings.gate_weekly_pct,
             "gate_weekly_pct_max": settings.gate_weekly_pct_max,
         },
         "runtime": settings.runtime.as_ref().map(|r| json!({
             "burst_new_sessions": r.burst_new_sessions,
             "spread_threshold": r.spread_threshold,
+            "codex_reset_at": r.codex_reset_at,
+            "claude_reset_at": r.claude_reset_at,
             "gate_weekly_pct": r.gate_weekly_pct,
         })),
         // Without a core read there is nothing to compare.
@@ -155,6 +159,8 @@ fn runtime_mismatch(settings: &LiveSettings, accounts: &[&str]) -> bool {
     settings.runtime.as_ref().is_none_or(|runtime| {
         runtime.burst_new_sessions != settings.burst_new_sessions
             || runtime.spread_threshold != settings.spread_threshold
+            || runtime.codex_reset_at != settings.codex_reset_at
+            || runtime.claude_reset_at != settings.claude_reset_at
             || runtime.gate_weekly_pct != settings.gate_weekly_pct
             || accounts.iter().any(|id| {
                 let expected = settings
@@ -253,6 +259,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
         "subscription": subscription,
         "notes": row.subscription_lines,
         "outside_used": a.outside_used,
+        "pool_eligible": a.pool_eligible,
         "state": state,
         "state_text": row.chip.as_ref().map(|c| &c.text),
         "state_until": opt(until),
@@ -275,6 +282,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
                 "reserve_field": v2::reserve_field(w),
                 "limited": if w.account_scoped { limited(w) } else { w.model_limited.then_some("quota") },
                 "forecast": f.map(window_forecast),
+                "pace": f.and_then(|f| pace_sample(&w.raw, f, a.usage_forecast.as_ref()?.as_of)),
             })
         }).collect::<Vec<_>>(),
         "model_limits": model_limit(a),
@@ -283,6 +291,8 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
         "forecast_warning": row.forecast_warning,
         "user_state": a.user_state,
         "drain": a.drain,
+        "quota_policy": input.settings.accounts.get(&a.id).and_then(|s|s.quota_policy),
+        "capacity_tokens":a.placement_capacity_tokens,
         "reserve_5h": a.reserve_5h,
         "reserve_7d": a.reserve_7d,
         "spread_threshold": input.settings.accounts.get(&a.id).and_then(|s| s.spread_threshold),
@@ -299,6 +309,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
             "allowed": a.allow_credits,
             "in_use": v2::actual_credits(a),
             "protected": v2::credit_protected(a),
+            "guard": !a.allow_credits && v2::has_available_credits(a),
         })),
         "reset": reset(a, input, now, reset_open),
         "login": {
@@ -328,6 +339,81 @@ fn marks(row: &v2::AccountRow, w: &v2::WindowMetric, now: DateTime<Utc>) -> Vec<
         .iter()
         .map(|p| json!({"pct": percent(f64::from(p.fraction) * 100.), "tooltip": p.tooltip}))
         .collect()
+}
+
+// 주간 예측의 대표값은 회차 평균이다. 통합 속도에는 같은 관측의 최근 표본을 따로 준다.
+fn pace_sample(w: &v2::Window, f: &fc::WindowUsageForecast, as_of: DateTime<Utc>) -> Option<Value> {
+    if f.awaiting_usage
+        || w.observed_at.as_deref().and_then(v2::timestamp)? != f.observed_at
+        || (w.reset_at.as_deref().and_then(v2::timestamp)? - f.reset_at?).abs()
+            > Duration::seconds(1)
+        || w.used_pct? != f.used_pct
+        || f.observed_at > as_of
+    {
+        return None;
+    }
+    Some(json!({
+        "as_of": at(as_of),
+        "recent_start": opt(f.recent_span_start),
+        "recent_rate": f.recent_pct_per_hour,
+        "recent_changing": f.secondary_recent.as_ref().map_or(f.changing, |r| r.changing),
+        "average_rate": f.average_pct_per_hour,
+        "truncated": f.truncated,
+    }))
+}
+
+#[test]
+fn weekly_pace_keeps_recent_changes_separate_and_rejects_mixed_samples() {
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let reset = now + Duration::days(2);
+    let start = now - Duration::minutes(30);
+    let mut raw = v2::Window {
+        name: "7d".into(),
+        observed_at: Some(now.to_rfc3339()),
+        reset_at: Some(reset.to_rfc3339()),
+        used_pct: Some(22.0),
+        ..Default::default()
+    };
+    let f = fc::WindowUsageForecast {
+        name: raw.name.clone(),
+        window_seconds: 604800,
+        observed_at: now,
+        used_pct: 22.0,
+        reset_at: Some(reset),
+        awaiting_usage: false,
+        recent_pct_per_hour: Some(4.0),
+        average_pct_per_hour: Some(0.2),
+        recent_span_start: Some(start),
+        measurement_start: Some(now - Duration::days(5)),
+        basis: Some(fc::ForecastBasis::Average),
+        exhaustion_at: None,
+        seconds_to_exhaustion: None,
+        outcome: fc::ForecastOutcome::NoExhaustionBeforeReset,
+        changing: true,
+        secondary_recent: Some(fc::UsageProjection {
+            pct_per_hour: 4.0,
+            measurement_start: start,
+            exhaustion_at: None,
+            seconds_to_exhaustion: None,
+            outcome: fc::ForecastOutcome::NoFiniteForecast,
+            changing: false,
+        }),
+        truncated: false,
+    };
+    let sample = pace_sample(&raw, &f, now).unwrap();
+    assert_eq!(window_forecast(&f)["pct_per_hour"], 0.2);
+    assert_eq!(sample["recent_rate"], 4.0);
+    assert_eq!(sample["recent_changing"], false);
+    raw.reset_at = Some((reset + Duration::seconds(1)).to_rfc3339());
+    assert!(pace_sample(&raw, &f, now).is_some());
+    raw.reset_at = Some((reset + Duration::seconds(2)).to_rfc3339());
+    assert!(pace_sample(&raw, &f, now).is_none());
+    raw.reset_at = Some(reset.to_rfc3339());
+    raw.used_pct = Some(23.0);
+    assert!(pace_sample(&raw, &f, now).is_none());
+    raw.used_pct = Some(22.0);
+    raw.observed_at = Some(start.to_rfc3339());
+    assert!(pace_sample(&raw, &f, now).is_none());
 }
 
 fn window_forecast(f: &fc::WindowUsageForecast) -> Value {
