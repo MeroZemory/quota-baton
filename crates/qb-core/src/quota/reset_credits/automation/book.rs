@@ -13,11 +13,15 @@ pub(super) struct Permission {
     pub next: DateTime<Utc>,
     pub expires: Option<DateTime<Utc>>,
     pub plan: Option<Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_sha256: Option<String>,
     pub digest: String,
     pub warned: DateTime<Utc>,
     pub expires: DateTime<Utc>,
@@ -110,11 +114,30 @@ impl Book {
         self.enabled.get(id) == Some(expected)
     }
 
+    pub fn retire_plan(&mut self, id: &str) {
+        let Some(slot) = self.enabled.get_mut(id) else {
+            return;
+        };
+        if slot.once_sha256.is_some() {
+            self.enabled.remove(id);
+        } else if let Some(plan) = slot.plan.take() {
+            slot.next = plan.expires;
+        } else {
+            return;
+        }
+        self.advance();
+    }
+
     pub fn skip(&mut self, id: &str, now: DateTime<Utc>, kind: Kind) {
         let Some(slot) = self.enabled.get_mut(id) else {
             return;
         };
         let expires = slot.expires;
+        if slot.once_sha256.is_some() {
+            self.enabled.remove(id);
+            self.notice(now, id, expires, kind);
+            return;
+        }
         slot.plan = None;
         slot.next = expires
             .filter(|t| *t > now)
@@ -135,8 +158,16 @@ impl Book {
                         p.generation == 0
                             || p.generation > value.revision
                             || p.binding.len() != 64
+                            || p.once_sha256.as_ref().is_some_and(|hash| {
+                                p.expires.is_none()
+                                    || hash.len() != 64
+                                    || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
                             || p.plan.as_ref().is_some_and(|plan| {
                                 p.expires != Some(plan.expires)
+                                    || plan.grant_sha256.as_ref().is_some_and(|h| {
+                                        h.len() != 64 || !h.bytes().all(|c| c.is_ascii_hexdigit())
+                                    })
                                     || plan.digest.len() != 64
                                     || plan.expires.signed_duration_since(plan.warned)
                                         > Delta::minutes(10)

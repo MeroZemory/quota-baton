@@ -61,6 +61,14 @@ pub enum Action {
         binding: String,
         consent: String,
     },
+    /// 지정한 Codex 리셋권 한 장에만 유효하다. 원래 ID는 저장하지 않는다.
+    EnableOnce {
+        account: String,
+        binding: String,
+        consent: String,
+        grant_sha256: String,
+        expires_at: String,
+    },
     Disable {
         account: String,
     },

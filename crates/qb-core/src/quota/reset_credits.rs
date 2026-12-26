@@ -34,6 +34,38 @@ struct Fence {
     outcome: ResetCreditOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude: Option<claude::Witness>,
+    // 다음 장을 사용하다 중단돼도 이전 장의 사용 확인은 만료 시각까지 보존한다.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    spent: std::collections::BTreeMap<String, DateTime<Utc>>,
+}
+
+impl Fence {
+    // 공급자 목록 갱신이 늦어도 이미 쓴 장이 우선 배정 근거로 되살아나지 않게 한다.
+    fn guard_cached(&self, account: &Account, inv: &mut ResetCreditInventory) {
+        if account.provider == Provider::Codex
+            && (self.outcome == ResetCreditOutcome::Unknown
+                || self.identity != account.identity.canonical_key()
+                || inv.grants.iter().any(|grant| {
+                    grant.status == ResetCreditStatus::Available
+                        && self.spent_codex(account, &grant.id)
+                }))
+        {
+            inv.state = ResetCreditState::Stale;
+            inv.refusal = Some(ResetCreditRefusal::Stale);
+        }
+    }
+
+    fn spent_codex(&self, account: &Account, grant: &str) -> bool {
+        account.provider == Provider::Codex
+            && ((self.grant == grant
+                && matches!(
+                    self.outcome,
+                    ResetCreditOutcome::Reset | ResetCreditOutcome::AlreadyRedeemed
+                ))
+                || self
+                    .spent
+                    .contains_key(&format!("{:x}", Sha256::digest(grant.as_bytes()))))
+    }
 }
 
 // Process-local authority captured before the confirmed Claude mutation.
@@ -343,7 +375,7 @@ impl UsagePoller {
         entry.preview = None;
         let result = async {
             let (account, tokens) = self.reset_credentials(id).await?;
-            let inventory = self.reset_details(&account, &tokens).await?;
+            let mut inventory = self.reset_details(&account, &tokens).await?;
             let fence = self.reset_fence(id, None).await?;
             if let Some(mut fence) = fence {
                 if fence.identity != account.identity.canonical_key() {
@@ -362,7 +394,22 @@ impl UsagePoller {
                     } {
                         let claude_settlement = fence.claude.is_some();
                         fence.outcome = ResetCreditOutcome::AlreadyRedeemed;
-                        self.reset_fence(id, Some(fence)).await?;
+                        let settled = inventory.grants.iter().find(|g| g.id == fence.grant);
+                        if !claude_settlement
+                            && let Some(grant) = settled
+                            && let ResetCreditExpiry::At { at } = &grant.expires_at
+                            && let Ok(expires) = at.parse::<DateTime<Utc>>()
+                            && fence.spent.len() < 96
+                        {
+                            fence.spent.insert(
+                                format!("{:x}", Sha256::digest(grant.id.as_bytes())),
+                                expires,
+                            );
+                        }
+                        self.reset_fence(id, Some(fence.clone())).await?;
+                        if let Some(grant) = settled {
+                            self.finish_manual_plan(&account, &inventory, grant).await;
+                        }
                         if claude_settlement {
                             // Positive read-only proof may release old native quota
                             // holds only through another real usage observation.
@@ -373,6 +420,7 @@ impl UsagePoller {
                         return Err(Error::Unknown);
                     }
                 }
+                fence.guard_cached(&account, &mut inventory);
             }
             Ok(inventory)
         }
@@ -427,13 +475,14 @@ impl UsagePoller {
         let _process_lock = self.reset_process_lock(id).await?;
         entry.preview = None;
         let (account, tokens) = self.reset_credentials(id).await?;
-        if self.reset_fence(id, None).await?.is_some_and(|f| {
+        let prior = self.reset_fence(id, None).await?;
+        if prior.as_ref().is_some_and(|f| {
             f.outcome == ResetCreditOutcome::Unknown
                 || f.identity != account.identity.canonical_key()
         }) {
             return Err(Error::Unknown);
         }
-        let inventory = match self.reset_details(&account, &tokens).await {
+        let mut inventory = match self.reset_details(&account, &tokens).await {
             Ok(value) => value,
             Err(error) => {
                 if let Some(value) = &mut entry.inventory {
@@ -443,6 +492,13 @@ impl UsagePoller {
                 return Err(error);
             }
         };
+        if let Some(fence) = &prior {
+            fence.guard_cached(&account, &mut inventory);
+            if inventory.state == ResetCreditState::Stale && account.provider == Provider::Codex {
+                entry.inventory = Some(inventory);
+                return Err(Error::Stale);
+            }
+        }
         entry.inventory = Some(inventory.clone());
         // Several usable Claude grants have different effects: a recommendation
         // is a highlight, never the user's selection or consumption consent.
@@ -460,6 +516,12 @@ impl UsagePoller {
         let grant = claude::choose(&inventory, grant_id, Utc::now())
             .map_err(|_| Error::Ineligible)?
             .clone();
+        if prior
+            .as_ref()
+            .is_some_and(|f| f.spent_codex(&account, &grant.id))
+        {
+            return Err(Error::Stale);
+        }
         let windows = self.reset_windows(&account, &tokens).await?;
         let current = self.load(id).await.map_err(|_| Error::Unavailable)?;
         if !same_confirmation_account(&current, &account) {
@@ -545,7 +607,8 @@ impl UsagePoller {
         if !same_confirmation_account(&account, &preview.account) {
             return Err(Error::Stale);
         }
-        if self.reset_fence(&id, None).await?.is_some_and(|f| {
+        let prior = self.reset_fence(&id, None).await?;
+        if prior.as_ref().is_some_and(|f| {
             f.outcome == ResetCreditOutcome::Unknown
                 || f.identity != account.identity.canonical_key()
         }) {
@@ -554,7 +617,10 @@ impl UsagePoller {
         let inventory = self.reset_details(&account, &tokens).await?;
         let grant = claude::choose(&inventory, Some(&preview.wire.grant.id), Utc::now())
             .map_err(|_| Error::Stale)?;
-        if grant != &preview.wire.grant
+        if prior
+            .as_ref()
+            .is_some_and(|f| f.spent_codex(&account, &grant.id))
+            || grant != &preview.wire.grant
             || inventory.available_count != preview.wire.inventory.available_count
             || inventory.grants != preview.wire.inventory.grants
             || !claude::same_grant(&inventory, &preview.wire.inventory, &grant.id)
@@ -606,7 +672,35 @@ impl UsagePoller {
             .and_then(|facts| facts.grants.iter().find(|g| g.id == grant.id))
             .map(|g| g.clears.clone())
             .unwrap_or_default();
+        let mut spent = std::collections::BTreeMap::new();
+        if account.provider == Provider::Codex
+            && let Some(previous) = self.reset_fence(&id, None).await?
+        {
+            if previous.identity != account.identity.canonical_key()
+                || previous.outcome == ResetCreditOutcome::Unknown
+            {
+                return Err(Error::Unknown);
+            }
+            if previous.spent_codex(&account, &grant.id) {
+                return Err(Error::Stale);
+            }
+            spent = previous.spent;
+            if matches!(
+                previous.outcome,
+                ResetCreditOutcome::Reset | ResetCreditOutcome::AlreadyRedeemed
+            ) {
+                // 이전 버전이 남긴 만료 미상 ID도 버리지 않는다.
+                spent
+                    .entry(format!("{:x}", Sha256::digest(previous.grant.as_bytes())))
+                    .or_insert(DateTime::<Utc>::MAX_UTC);
+            }
+            spent.retain(|_, expiry| *expiry > time.now());
+            if spent.len() >= 96 {
+                return Err(Error::Unavailable);
+            }
+        }
         let mut fence = Fence {
+            spent,
             version: 1,
             identity: account.identity.canonical_key(),
             grant: grant.id.clone(),
@@ -708,12 +802,37 @@ impl UsagePoller {
             (outcome, None)
         };
         fence.outcome = outcome;
+        if account.provider == Provider::Codex
+            && matches!(
+                outcome,
+                ResetCreditOutcome::Reset | ResetCreditOutcome::AlreadyRedeemed
+            )
+        {
+            let expiry = match &grant.expires_at {
+                ResetCreditExpiry::At { at } => at
+                    .parse::<DateTime<Utc>>()
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC),
+                _ => DateTime::<Utc>::MAX_UTC,
+            };
+            fence
+                .spent
+                .insert(format!("{:x}", Sha256::digest(grant.id.as_bytes())), expiry);
+        }
         // If terminal persistence fails the durable pre-send Unknown remains.
-        if self.reset_fence(&id, Some(fence)).await.is_err() {
+        if self.reset_fence(&id, Some(fence.clone())).await.is_err() {
             return Err(Error::Unknown);
         }
         if let Some(ticket) = automatic.as_ref() {
             self.finish_automatic(&id, ticket, outcome).await?;
+        } else if matches!(
+            outcome,
+            ResetCreditOutcome::Reset | ResetCreditOutcome::AlreadyRedeemed
+        ) || (outcome == ResetCreditOutcome::Refused
+            && claude_result
+                .as_ref()
+                .is_some_and(|r| r.result == "already_used"))
+        {
+            self.finish_manual_plan(&account, &inventory, &grant).await;
         }
         let refreshed = if claude_result
             .as_ref()
@@ -725,6 +844,7 @@ impl UsagePoller {
         };
         let mut refresh_failed = refreshed.is_err();
         let mut inventory = refreshed.unwrap_or(inventory);
+        fence.guard_cached(&account, &mut inventory);
         if outcome == ResetCreditOutcome::Unknown || refresh_failed {
             inventory.state = ResetCreditState::Stale;
             inventory.refusal = Some(ResetCreditRefusal::Stale);
@@ -919,7 +1039,13 @@ impl UsagePoller {
                     Ok(bytes) if bytes.len() <= 16 * 1024 => {
                         let value: Fence =
                             serde_json::from_slice(&bytes).map_err(|_| Error::Unknown)?;
-                        if value.version != 1 {
+                        if value.version != 1
+                            || value.spent.len() > 96
+                            || value
+                                .spent
+                                .keys()
+                                .any(|h| h.len() != 64 || !h.bytes().all(|c| c.is_ascii_hexdigit()))
+                        {
                             return Err(Error::Unknown);
                         }
                         Ok(Some(value))

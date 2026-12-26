@@ -1639,6 +1639,79 @@ mod r28_claude_reset_tests {
     }
 
     #[tokio::test]
+    async fn manual_claude_reset_retires_the_matching_plan_even_with_one_use_left() {
+        use qb_proto::reset_automation::{Action, Change, Kind};
+        for matching in [true, false] {
+            let f = fixture().await;
+            let q = &f.relay.quota;
+            let now = Utc::now();
+            let expires = now + chrono::Duration::minutes(10);
+            let status = q.automation_status().await.unwrap();
+            q.change_automation(Change {
+                revision: status.revision,
+                action: Action::Enable {
+                    account: f.ids[0].clone(),
+                    binding: status.accounts[0].binding.clone(),
+                    consent: "동의합니다".into(),
+                },
+            })
+            .await
+            .unwrap();
+            let inventory = |left| {
+                let mut value = details(left);
+                value["cedar_ember"]["grants"][1]["ends_at"] = json!(expires.to_rfc3339());
+                value
+            };
+            let mut scheduled = inventory(2);
+            let programme = &mut scheduled["cedar_ember"];
+            programme["grants"].as_array_mut().unwrap().remove(0);
+            if !matching {
+                programme["grants"][0]["id"] = json!("other");
+                programme["next_grant_id"] = json!("other");
+            }
+            f.fake.state.push(reply(scheduled));
+            q.test_automation_tick(now).await;
+            assert_eq!(
+                q.automation_status().await.unwrap().events[0].kind,
+                Kind::Scheduled
+            );
+
+            // 보유 목록이 바뀌었고 한 번 사용한 뒤에도 같은 ID로 1회가 남는다.
+            queue_preview(&f, inventory(2));
+            let wire = q
+                .preview_reset_credit_grant(&f.ids[0], Some("fable".into()))
+                .await
+                .unwrap();
+            queue_preview(&f, inventory(2));
+            f.fake.state.push(reset_reply());
+            f.fake.state.push(reply(inventory(1)));
+            f.fake.state.push(reply(usage(17)));
+            let result = q
+                .commit_reset_credit(f.ids[0].clone(), affirmative(&wire))
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, ResetCreditOutcome::Reset);
+            let before = f.fake.state.requests().len();
+            let restarted = fresh_poller(&f);
+            restarted
+                .test_automation_tick(expires - chrono::Duration::minutes(5))
+                .await;
+            assert_eq!(
+                restarted
+                    .automation
+                    .scheduled_steps
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(!matching)
+            );
+            let status = restarted.automation_status().await.unwrap();
+            assert_eq!(status.warning, (!matching).then_some(Kind::RapidStop));
+            assert_eq!(status.accounts[0].enabled, matching);
+            assert_eq!(f.fake.state.requests().len(), before);
+            assert_requests(&f, 1);
+        }
+    }
+
+    #[tokio::test]
     async fn durable_request_id_and_unknown_fence_exist_before_post_response() {
         let f = fixture().await;
         let wire = preview(&f, Some("fable")).await;

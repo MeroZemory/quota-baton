@@ -12,6 +12,8 @@ mod schedule;
 pub(super) use schedule::Ticket;
 
 pub(in crate::quota) struct Runtime {
+    #[cfg(test)]
+    pub(in crate::quota) scheduled_steps: std::sync::atomic::AtomicUsize,
     owner: u64,
     ticking: tokio::sync::Mutex<()>,
     failed: AtomicBool,
@@ -21,6 +23,8 @@ pub(in crate::quota) struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            scheduled_steps: Default::default(),
             owner: rand::random(),
             ticking: Default::default(),
             failed: AtomicBool::new(false),
@@ -210,10 +214,35 @@ impl UsagePoller {
         crate::boxes::spawn(async move {
             let _admission = admission;
             let owner = poller.automation.owner;
+            let once = if let Action::EnableOnce {
+                ref grant_sha256,
+                ref expires_at,
+                ..
+            } = change.action
+            {
+                let expires = expires_at
+                    .parse::<DateTime<Utc>>()
+                    .map_err(|_| Error::Stale)?;
+                if grant_sha256.len() != 64
+                    || !grant_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    || expires <= Utc::now() + Delta::minutes(9)
+                {
+                    return Err(Error::Stale);
+                }
+                Some((grant_sha256.clone(), expires))
+            } else {
+                None
+            };
             if let Action::Enable {
                 ref account,
                 binding: ref key,
                 ref consent,
+            }
+            | Action::EnableOnce {
+                ref account,
+                binding: ref key,
+                ref consent,
+                ..
             } = change.action
             {
                 if !matches!(consent.as_str(), "동의합니다" | "I agree")
@@ -223,7 +252,10 @@ impl UsagePoller {
                     return Err(Error::Stale);
                 }
                 let a = poller.load(account).await.map_err(|_| Error::Ineligible)?;
-                if !allowed(&a) || &binding(&a) != key {
+                if !allowed(&a)
+                    || &binding(&a) != key
+                    || (once.is_some() && a.provider != Provider::Codex)
+                {
                     return Err(Error::Ineligible);
                 }
                 if poller.reset_fence(account, None).await?.is_some_and(|f| {
@@ -243,6 +275,9 @@ impl UsagePoller {
                     match change.action {
                         Action::Enable {
                             account, binding, ..
+                        }
+                        | Action::EnableOnce {
+                            account, binding, ..
                         } => {
                             if b.pending.is_some()
                                 || (b.warning.is_some() && b.locked_out(now))
@@ -261,7 +296,8 @@ impl UsagePoller {
                                     binding,
                                     generation,
                                     next: DateTime::<Utc>::MIN_UTC,
-                                    expires: None,
+                                    expires: once.as_ref().map(|(_, at)| *at),
+                                    once_sha256: once.map(|(hash, _)| hash),
                                     plan: None,
                                 },
                             );

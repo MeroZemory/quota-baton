@@ -133,6 +133,7 @@ impl UsagePoller {
                 .unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
+        let last_attempt = book.attempted;
         let mut due: Vec<_> = book
             .enabled
             .into_iter()
@@ -141,6 +142,13 @@ impl UsagePoller {
         due.sort_by_key(|(_, p)| (p.plan.is_none(), p.next));
         futures_util::stream::iter(due)
             .for_each_concurrent(4, |(id, slot)| async move {
+                // 수동 성공 기록과 예약 정리 사이에 종료됐어도 그 장을 실행 대기로 넘기지 않는다.
+                if let Some(plan) = &slot.plan
+                    && last_attempt.is_some_and(|at| at >= plan.warned)
+                    && self.recover_manual_plan(&id, &slot, plan).await
+                {
+                    return;
+                }
                 let result = self.automation_step(&id, &slot, time).await;
                 if let Err(err) = result {
                     if err == Error::Busy {
@@ -183,7 +191,52 @@ impl UsagePoller {
             .await;
     }
 
+    async fn recover_manual_plan(&self, id: &str, slot: &Permission, plan: &Plan) -> bool {
+        let Some(hash) = slot.once_sha256.as_ref().or(plan.grant_sha256.as_ref()) else {
+            return false;
+        };
+        let Ok(Some(fence)) = self.reset_fence(id, None).await else {
+            return false;
+        };
+        if !matches!(
+            fence.outcome,
+            ResetCreditOutcome::Reset | ResetCreditOutcome::AlreadyRedeemed
+        ) || fence.spent.get(hash) != Some(&plan.expires)
+            || format!("{:x}", Sha256::digest(fence.grant.as_bytes())) != *hash
+        {
+            return false;
+        }
+        let Ok(account) = self.load(id).await else {
+            return false;
+        };
+        // Claude 다회권은 ID만으로 이전 사용과 새 예약을 구분할 수 없다.
+        if account.provider != Provider::Codex
+            || binding(&account) != slot.binding
+            || fence.identity != account.identity.canonical_key()
+        {
+            return false;
+        }
+        let id = id.to_owned();
+        let slot = slot.clone();
+        let _ = self
+            .edit_automation(move |book| {
+                if book.matches(&id, &slot) {
+                    book.retire_plan(&id);
+                }
+                Ok(())
+            })
+            .await;
+        true
+    }
+
     async fn automation_step(&self, id: &str, slot: &Permission, time: Time) -> Result<(), Error> {
+        // 잠금이나 연속 사용 차단으로 끝난 경우까지 포함해 예약 실행 진입을 센다.
+        #[cfg(test)]
+        if slot.plan.is_some() {
+            self.automation
+                .scheduled_steps
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let entry = self.reset_credits.entry(id)?;
         let mut entry = entry.try_lock().map_err(|_| Error::Busy)?;
         let _process = self.reset_process_lock(id).await?;
@@ -195,6 +248,13 @@ impl UsagePoller {
         let expected = self.load(id).await.map_err(|_| Error::Ineligible)?;
         if !allowed(&expected) || binding(&expected) != slot.binding {
             return Err(Error::Ineligible);
+        }
+        if slot.once_sha256.is_some()
+            && slot
+                .expires
+                .is_none_or(|expiry| expiry - time.now() <= MARGIN)
+        {
+            return Err(Error::Stale);
         }
         if let Some(plan) = &slot.plan {
             let now = time.now();
@@ -231,7 +291,25 @@ impl UsagePoller {
         let inv = self.reset_details_at(&account, &tokens, time).await?;
         let now = time.now();
         let choice = eligibility::select(account.provider, &inv, now);
+        if choice.is_some_and(|(g, _)| {
+            fence
+                .as_ref()
+                .is_some_and(|f| f.spent_codex(&account, &g.id))
+        }) {
+            return Err(Error::Stale);
+        }
+        if let Some(expected) = &slot.once_sha256 {
+            let (grant, expiry) = choice.ok_or(Error::Stale)?;
+            if account.provider != Provider::Codex
+                || Some(expiry) != slot.expires
+                || format!("{:x}", Sha256::digest(grant.id.as_bytes())) != *expected
+            {
+                return Err(Error::Stale);
+            }
+        }
         if slot.plan.is_none() {
+            let grant_sha256 =
+                choice.map(|(g, _)| format!("{:x}", Sha256::digest(g.id.as_bytes())));
             let next = choice
                 .map(|(g, expires)| fingerprint(&inv, g).map(|digest| (digest, expires)))
                 .transpose()?;
@@ -252,6 +330,7 @@ impl UsagePoller {
                             p.next = p.next.min(expires - NOTICE);
                         } else if left >= REDEEM + LEAD {
                             p.plan = Some(Plan {
+                                grant_sha256,
                                 digest,
                                 expires,
                                 warned: now,
@@ -283,6 +362,7 @@ impl UsagePoller {
         let checked = time.now();
         if !eligibility::benefit(account.provider, &inv, grant, &snapshot, expires, checked)
             .map_err(|_| Error::Unavailable)?
+            && slot.once_sha256.is_none()
         {
             let id = id.to_owned();
             let slot = slot.clone();
@@ -379,9 +459,14 @@ impl UsagePoller {
                         b.trip(now, &id, Kind::RapidStop);
                         return Err(Error::Stale);
                     }
-                    let p = b.enabled.get_mut(&id).unwrap();
-                    p.plan = None;
-                    p.next = plan.expires;
+                    if slot.once_sha256.is_some() {
+                        // 전송 전에 한 번의 승인부터 소진한다. 실패해도 다른 장을 시도하지 않는다.
+                        b.enabled.remove(&id);
+                    } else {
+                        let p = b.enabled.get_mut(&id).unwrap();
+                        p.plan = None;
+                        p.next = plan.expires;
+                    }
                     b.pending = Some(Pending {
                         owner,
                         account: id,
@@ -395,6 +480,50 @@ impl UsagePoller {
         })
         .await
         .map_err(|_| Error::Unavailable)?
+    }
+
+    // 수동으로 같은 장을 썼다면 그 예약만 끝낸다. 한 시간 연속 사용 차단은 남긴다.
+    // 자동화 장부 오류로 이미 성공한 수동 사용의 결과를 뒤집거나 재전송하지 않는다.
+    pub(in crate::quota::reset_credits) async fn finish_manual_plan(
+        &self,
+        account: &Account,
+        inventory: &ResetCreditInventory,
+        grant: &ResetCreditGrant,
+    ) {
+        let ResetCreditExpiry::At { at } = &grant.expires_at else {
+            return;
+        };
+        let Ok(expires) = at.parse::<DateTime<Utc>>() else {
+            return;
+        };
+        let id = account.id.clone();
+        let key = binding(account);
+        let hash = format!("{:x}", Sha256::digest(grant.id.as_bytes()));
+        let digest = fingerprint(inventory, grant).ok();
+        let _ = self
+            .edit_automation(move |book| {
+                let Some(slot) = book.enabled.get(&id) else {
+                    return Ok(());
+                };
+                if slot.binding != key || slot.expires != Some(expires) || key.is_empty() {
+                    return Ok(());
+                }
+                if let Some(once) = &slot.once_sha256 {
+                    if *once != hash {
+                        return Ok(());
+                    }
+                } else if !slot.plan.as_ref().is_some_and(|p| {
+                    p.expires == expires
+                        && p.grant_sha256
+                            .as_ref()
+                            .map_or_else(|| Some(&p.digest) == digest.as_ref(), |id| *id == hash)
+                }) {
+                    return Ok(());
+                }
+                book.retire_plan(&id);
+                Ok(())
+            })
+            .await;
     }
 
     pub(in crate::quota::reset_credits) async fn finish_automatic(

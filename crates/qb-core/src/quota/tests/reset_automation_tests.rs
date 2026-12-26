@@ -220,6 +220,227 @@ mod d38_reset_automation_tests {
     }
 
     #[tokio::test]
+    async fn manual_success_retires_only_its_own_scheduled_credit_without_a_second_post() {
+        use sha2::{Digest, Sha256};
+        let steps = |q: &UsagePoller| {
+            q.automation
+                .scheduled_steps
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        for (once, matching) in [(true, true), (false, true), (true, false), (false, false)] {
+            let f = fixture().await;
+            let q = &f.relay.quota;
+            let now = Utc::now();
+            let expiry = now + chrono::Duration::minutes(10);
+            let grant = if matching { "manual" } else { "different" };
+            if once {
+                let s = q.automation_status().await.unwrap();
+                let a = &s.accounts[0];
+                q.change_automation(Change {
+                    revision: s.revision,
+                    action: Action::EnableOnce {
+                        account: a.id.clone(),
+                        binding: a.binding.clone(),
+                        consent: "동의합니다".into(),
+                        grant_sha256: format!("{:x}", Sha256::digest(grant.as_bytes())),
+                        expires_at: expiry.to_rfc3339(),
+                    },
+                })
+                .await
+                .unwrap();
+            } else {
+                enable(&f).await;
+            }
+            let mut scheduled = details(expiry, grant, false);
+            if !once {
+                scheduled["available_count"] = json!(2);
+                scheduled["credits"].as_array_mut().unwrap().push(
+                    details(expiry + chrono::Duration::days(1), "later", false)["credits"][0]
+                        .clone(),
+                );
+            }
+            queue(&f, [scheduled]);
+            q.test_automation_tick(now).await;
+            assert_eq!(
+                q.automation_status().await.unwrap().events[0].kind,
+                Kind::Scheduled
+            );
+            manual_use(&f, &f.ids[0], expiry).await;
+            let after = q.automation_status().await.unwrap();
+            assert_eq!(after.accounts[0].enabled, !(once && matching));
+            let before = paths(&f).len();
+            assert_eq!(steps(q), 0);
+            if matching {
+                q.test_automation_tick(expiry - chrono::Duration::minutes(5))
+                    .await;
+                assert_eq!(steps(q), 0);
+            }
+            let restarted = fresh_poller(&f);
+            restarted
+                .test_automation_tick(now + chrono::Duration::seconds(301))
+                .await;
+            restarted
+                .test_automation_tick(expiry - chrono::Duration::seconds(1))
+                .await;
+            // 다른 장을 수동 사용했을 때만 예약이 실제로 실행되어 RapidStop에 걸린다.
+            assert_eq!(steps(&restarted), usize::from(!matching));
+            assert_eq!(paths(&f).len(), before);
+            assert_eq!(posts(&f), 1);
+            let status = restarted.automation_status().await.unwrap();
+            assert_eq!(status.warning, (!matching).then_some(Kind::RapidStop));
+            assert_eq!(status.accounts[0].enabled, matching && !once);
+            // 늦게 갱신된 목록에서 방금 쓴 장이 다시 보이더라도 재확인하지 않는다.
+            queue(&f, [details(expiry, "manual", false)]);
+            assert_eq!(
+                restarted.preview_reset_credit(&f.ids[0]).await,
+                Err(crate::reset_credits::Error::Stale)
+            );
+            assert_eq!(posts(&f), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_proof_before_a_restart_retires_the_plan_before_dispatch() {
+        for interrupted in [false, true] {
+            let f = fixture().await;
+            let q = &f.relay.quota;
+            let now = Utc::now();
+            let expiry = now + chrono::Duration::minutes(10);
+            let id = &f.ids[0];
+            enable(&f).await;
+            queue(&f, [details(expiry, "manual", false)]);
+            q.test_automation_tick(now).await;
+            let file = f._root.path().join("state/reset-credits/automation.json");
+            let scheduled = std::fs::read(&file).unwrap();
+            if interrupted {
+                // 성공 기록 저장과 예약 정리 사이의 중단을 재현한다.
+                manual_use(&f, id, expiry).await;
+                std::fs::write(&file, &scheduled).unwrap();
+            } else {
+                queue(&f, [details(expiry, "manual", false), usage(50, 50)]);
+                let preview = q.preview_reset_credit(id).await.unwrap();
+                queue(
+                    &f,
+                    [
+                        details(expiry, "manual", false),
+                        usage(50, 50),
+                        json!({}),
+                        details(expiry, "manual", true),
+                    ],
+                );
+                let result = q
+                    .commit_reset_credit(
+                        id.clone(),
+                        qb_proto::reset_credit_action::ResetCreditCommitRequest {
+                            preview_token: preview.preview_token,
+                            confirm: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result.outcome,
+                    qb_proto::reset_credit_action::ResetCreditOutcome::Unknown
+                );
+                queue(&f, [details(expiry, "manual", true)]);
+                q.refresh_reset_credits(id).await.unwrap();
+                assert_ne!(std::fs::read(&file).unwrap(), scheduled);
+            }
+            let before = paths(&f);
+            let restarted = fresh_poller(&f);
+            restarted
+                .test_automation_tick(now + chrono::Duration::seconds(301))
+                .await;
+            assert_eq!(
+                restarted
+                    .automation
+                    .scheduled_steps
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert_eq!(paths(&f), before);
+            assert_eq!(posts(&f), 1);
+            let status = restarted.automation_status().await.unwrap();
+            assert_eq!(status.warning, None);
+            assert!(status.accounts[0].enabled);
+            let book: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert!(book["enabled"][id]["plan"].is_null());
+            // ID가 같더라도 만료가 다르면 동일 장으로 단정해 보호를 해제하지 않는다.
+            let mut other: Value = serde_json::from_slice(&scheduled).unwrap();
+            let different = expiry - chrono::Duration::seconds(15);
+            other["enabled"][id]["expires"] = json!(different);
+            other["enabled"][id]["plan"]["expires"] = json!(different);
+            std::fs::write(&file, serde_json::to_vec(&other).unwrap()).unwrap();
+            restarted
+                .test_automation_tick(now + chrono::Duration::seconds(301))
+                .await;
+            assert_eq!(
+                restarted.automation_status().await.unwrap().warning,
+                Some(Kind::RapidStop)
+            );
+            assert_eq!(paths(&f), before);
+            q.store.set_quota_policy(
+                id,
+                crate::config::QuotaPolicy {
+                    boost_expiry: true,
+                    ..Default::default()
+                },
+            );
+            queue(&f, [details(expiry, "manual", false)]);
+            restarted.poll_boost_inventory(id).await;
+            assert!(
+                restarted
+                    .boost_deadline(&f.account(0), Utc::now())
+                    .is_none()
+            );
+            assert_eq!(posts(&f), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn spent_codex_grant_remains_blocked_across_a_different_terminal_request() {
+        let f = fixture().await;
+        let q = &f.relay.quota;
+        let expiry = Utc::now() + chrono::Duration::hours(3);
+        let id = &f.ids[0];
+        manual_use(&f, id, expiry).await;
+        let other = details(expiry, "second", false);
+        queue(&f, [other.clone(), usage(50, 50)]);
+        let preview = q.preview_reset_credit(id).await.unwrap();
+        queue(
+            &f,
+            [
+                other.clone(),
+                usage(50, 50),
+                json!({"code":"nothing_to_reset","windows_reset":0}),
+                other,
+            ],
+        );
+        let result = q
+            .commit_reset_credit(
+                id.clone(),
+                qb_proto::reset_credit_action::ResetCreditCommitRequest {
+                    preview_token: preview.preview_token,
+                    confirm: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            qb_proto::reset_credit_action::ResetCreditOutcome::NothingToReset
+        );
+        assert_eq!(posts(&f), 2);
+        let restarted = fresh_poller(&f);
+        queue(&f, [details(expiry, "manual", false)]);
+        assert_eq!(
+            restarted.preview_reset_credit(id).await,
+            Err(crate::reset_credits::Error::Stale)
+        );
+        assert_eq!(posts(&f), 2);
+    }
+
+    #[tokio::test]
     async fn manual_use_on_other_account_after_warning_stops_due_automatic_use() {
         let f = fixture_count(2).await;
         let now = Utc::now();
@@ -488,6 +709,78 @@ mod d38_reset_automation_tests {
         assert_eq!(f.account(0).user_state, before.user_state);
         assert_eq!(f.account(0).drain, before.drain);
         assert_eq!(f.account(0).identity, before.identity);
+    }
+
+    #[tokio::test]
+    async fn one_shot_only_uses_the_named_grant_and_never_a_successor() {
+        use sha2::{Digest, Sha256};
+        for case in ["normal", "other_id", "other_expiry", "replaced", "expired"] {
+            let f = fixture().await;
+            let q = &f.relay.quota;
+            let now = Utc::now();
+            let expiry = now + chrono::Duration::minutes(10);
+            let later = expiry + chrono::Duration::days(2);
+            let status = q.automation_status().await.unwrap();
+            let a = &status.accounts[0];
+            q.change_automation(Change {
+                revision: status.revision,
+                action: Action::EnableOnce {
+                    account: a.id.clone(),
+                    binding: a.binding.clone(),
+                    consent: "동의합니다".into(),
+                    grant_sha256: format!("{:x}", Sha256::digest(b"pinned")),
+                    expires_at: expiry.to_rfc3339(),
+                },
+            })
+            .await
+            .unwrap();
+            let mut both = details(expiry, "pinned", false);
+            both["available_count"] = json!(2);
+            both["credits"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, details(later, "future", false)["credits"][0].clone());
+            let first = match case {
+                "other_id" => details(expiry, "different", false),
+                "other_expiry" => details(later, "pinned", false),
+                _ => both.clone(),
+            };
+            queue(&f, [first]);
+            q.test_automation_tick(now).await;
+            if case == "normal" {
+                queue(
+                    &f,
+                    [
+                        both,
+                        usage(1, 1),
+                        json!({"code":"reset","windows_reset":2}),
+                        details(later, "future", false),
+                        usage(0, 0),
+                    ],
+                );
+            } else {
+                queue(&f, [details(later, "future", false), usage(40, 40)]);
+            }
+            q.test_automation_tick(
+                now + chrono::Duration::seconds(if case == "expired" { 601 } else { 301 }),
+            )
+            .await;
+            q.test_automation_tick(later - chrono::Duration::minutes(10))
+                .await;
+            let after = q.automation_status().await.unwrap();
+            assert!(!after.accounts[0].enabled, "{case}");
+            assert_eq!(posts(&f), usize::from(case == "normal"), "{case}");
+            if case == "normal" {
+                let requests = f.fake.state.requests();
+                let sent = requests
+                    .iter()
+                    .find(|r| r.method == reqwest::Method::POST)
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&sent.body).unwrap();
+                assert_eq!(body["credit_id"], "pinned");
+                assert_eq!(after.events[0].kind, Kind::Used);
+            }
+        }
     }
 
     #[tokio::test]
