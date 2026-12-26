@@ -456,7 +456,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 1362,
+        "line": 1364,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"account_changed\",\"data\":{\"id\":account.id,\"health\":account.health,\"user_state\":account.user_state,\"plan\":account.plan,\"generation\":account.generation}})",
         "field": "",
@@ -470,7 +470,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 1555,
+        "line": 1557,
         "rule": "admin-json",
         "snippet": "json!({\"action\":\"credits\",\"window\":window,\r\n                \"reset_at\":reset_at,\"next_account\":null,\"earliest_account\":null,\"observed_at\":Utc::now(),\"model_limited\":false})",
         "field": "",
@@ -484,7 +484,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 1905,
+        "line": 1907,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"account_changed\",\"data\":{\"id\":id,\"refresh_attention\":attention}})",
         "field": "",
@@ -498,7 +498,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 1969,
+        "line": 1971,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"account_changed\",\"data\":{\"id\":account.id,\"health\":account.health,\"user_state\":account.user_state}})",
         "field": "",
@@ -512,7 +512,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2041,
+        "line": 2043,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"account_changed\",\"data\":{\"id\":account.id,\"health\":account.health,\"user_state\":account.user_state}})",
         "field": "",
@@ -526,7 +526,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2458,
+        "line": 2479,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"account_changed\",\"data\":{\"id\":id,\"removed\":true}})",
         "field": "",
@@ -540,7 +540,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2681,
+        "line": 2705,
         "rule": "admin-json",
         "snippet": "json!(earliest.as_ref().map(|(_, reset)| *reset))",
         "field": "",
@@ -554,7 +554,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2682,
+        "line": 2706,
         "rule": "admin-json",
         "snippet": "json!(earliest.map(|(id, _)| id))",
         "field": "",
@@ -568,7 +568,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2683,
+        "line": 2707,
         "rule": "admin-json",
         "snippet": "json!(accounts.iter().any(|other| {\n                    other.provider == a.provider\n                        && entitled.contains(&other.id)\n                        && other.user_state == UserState::Active\n                        && !other.drain\n                        && self\n                            .model_quota_status(other, model, now)\n                            .is_some_and(|status| status.model_limited)\n                }))",
         "field": "",
@@ -582,7 +582,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 2699,
+        "line": 2723,
         "rule": "admin-json",
         "snippet": "json!(now)",
         "field": "",
@@ -596,7 +596,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3679,
+        "line": 3714,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"quota_updated\",\"data\":{\"id\":id,\"snapshot\":snapshot}})",
         "field": "",
@@ -610,7 +610,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3953,
+        "line": 3988,
         "rule": "admin-json",
         "snippet": "json!({\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"quota-baton: bound account is cooling\",\"resets_at\":until.timestamp(),\"resets_in_seconds\":seconds}})",
         "field": "",
@@ -624,7 +624,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3955,
+        "line": 3990,
         "rule": "admin-json",
         "snippet": "json!({\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"quota-baton: bound account is cooling\"}})",
         "field": "",
@@ -638,7 +638,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 4231,
+        "line": 4265,
         "rule": "admin-json",
         "snippet": "json!({\"error\":{\"type\":\"usage_limit_reached\",\"message\":message,\"resets_at\":until.timestamp(),\"resets_in_seconds\":seconds}})",
         "field": "",
@@ -652,7 +652,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 4233,
+        "line": 4267,
         "rule": "admin-json",
         "snippet": "json!({\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":message}})",
         "field": "",
@@ -666,7 +666,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 4202,
+        "line": 4236,
         "rule": "admin-json",
         "snippet": "json!({\"error\":{\"type\":\"invalid_request_error\",\"message\":message}})",
         "field": "",
@@ -680,7 +680,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 5118,
+        "line": 5152,
         "rule": "admin-json",
         "snippet": "json!(\"quota_notice\")",
         "field": "",
@@ -694,7 +694,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 5119,
+        "line": 5153,
         "rule": "admin-json",
         "snippet": "json!(account.id)",
         "field": "",
@@ -708,7 +708,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 5120,
+        "line": 5154,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"core_warning\",\"data\":data})",
         "field": "",
@@ -722,7 +722,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 5166,
+        "line": 5200,
         "rule": "admin-json",
         "snippet": "json!([\r\n        account.health,\r\n        account.user_state,\r\n        account.drain,\r\n        account.allow_credits,\r\n        account.quota_cooling,\r\n        account.payment_until\r\n    ])",
         "field": "",
@@ -862,7 +862,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/admin.rs",
-        "line": 793,
+        "line": 794,
         "rule": "serde-default",
         "snippet": "default",
         "field": "force",
@@ -876,7 +876,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/bindings.rs",
-        "line": 1366,
+        "line": 1405,
         "rule": "admin-json",
         "snippet": "json!({\"id\":crate::routing::session_id(key),\"account\":g.account,\"policy\":self.policies.plan(launch::policy_key(&d, Some(key)))})",
         "field": "",
@@ -1310,7 +1310,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1985,
+        "line": 1993,
         "rule": "admin-json",
         "snippet": "json!(Utc::now())",
         "field": "",
@@ -1324,7 +1324,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2015,
+        "line": 2023,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\": Utc::now().to_rfc3339(), \"event\": \"account_changed\",\r\n            \"account\": account.id, \"provider\": account.provider,\r\n            \"generation\": account.generation, \"plan\": plan,\r\n            \"health\": account.health, \"user_state\": account.user_state,\r\n        })",
         "field": "",
@@ -1338,7 +1338,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2050,
+        "line": 2058,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now().to_rfc3339(),\"event\":\"health_changed\",\"account\":id,\"from\":from,\"to\":to,\"reason\":value[\"reason\"],\"until\":value[\"until\"]})",
         "field": "",
@@ -1352,7 +1352,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2067,
+        "line": 2075,
         "rule": "admin-json",
         "snippet": "json!({\"ts\": Utc::now().to_rfc3339(), \"event\": \"linked_reload\", \"account\": account_id, \"trigger\": trigger, \"outcome\": outcome, \"expires_at\": expires_at})",
         "field": "",
@@ -1366,7 +1366,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2091,
+        "line": 2099,
         "rule": "admin-json",
         "snippet": "json!({\r\n                \"destination\": destination,\r\n                \"shape\": crate::capture::response_shape(headers)\r\n            })",
         "field": "",
@@ -1394,7 +1394,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/relay.rs",
-        "line": 2296,
+        "line": 2321,
         "rule": "admin-json",
         "snippet": "json!({\"error\": {\"type\": kind, \"message\": message}})",
         "field": "",
@@ -1870,7 +1870,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3377,
+        "line": 3412,
         "rule": "admin-json",
         "snippet": "json!({\"name\":cause.window,\"observed_at\":cause.started_at})",
         "field": "",
@@ -1884,7 +1884,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3402,
+        "line": 3437,
         "rule": "admin-json",
         "snippet": "json!(report.started_at)",
         "field": "",
@@ -1898,7 +1898,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
-        "line": 3665,
+        "line": 3700,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"quota_hold_cleared\",\"data\":{\n                        \"id\":account_id,\"reason\":\"window_gone_after_plan_change\"\n                    }})",
         "field": "",
@@ -1982,7 +1982,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/quota/reset_credits.rs",
-        "line": 960,
+        "line": 1258,
         "rule": "serde-default",
         "snippet": "default",
         "field": "_windows_reset",
@@ -2052,7 +2052,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/quota/reset_credits.rs",
-        "line": 620,
+        "line": 886,
         "rule": "admin-json",
         "snippet": "json!({\"program\":\"cedar_ember\",\"grant_id\":fence.grant,\"request_id\":fence.request})",
         "field": "",
@@ -2272,6 +2272,48 @@
       },
       "count": 1,
       "reason": "D41: overshoot exists only when a reading exists; absent stays None and omitted, an actual zero overshoot stays present."
+    },
+    {
+      "key": {
+        "file": "crates/qb-core/src/quota/reset_credits.rs",
+        "line": 38,
+        "rule": "serde-default",
+        "snippet": "default",
+        "field": "spent",
+        "field_type": "std::collections::BTreeMap<String, DateTime<Utc>>",
+        "owner": "struct:Fence",
+        "attribute": "#[serde(default, skip_serializing_if = \"std::collections::BTreeMap::is_empty\")]"
+      },
+      "count": 1,
+      "reason": "Older checkpoints have no history map. Preserve the prior grant and outcome checks even when the map is empty."
+    },
+    {
+      "key": {
+        "file": "crates/qb-core/src/quota/reset_credits/automation/book.rs",
+        "line": 16,
+        "rule": "serde-default",
+        "snippet": "default",
+        "field": "once_sha256",
+        "field_type": "Option<String>",
+        "owner": "struct:Permission",
+        "attribute": "#[serde(default, skip_serializing_if = \"Option::is_none\")]"
+      },
+      "count": 1,
+      "reason": "Existing recurring permissions predate single-credit consent. An absent digest keeps that existing scope without creating a permission."
+    },
+    {
+      "key": {
+        "file": "crates/qb-core/src/quota/reset_credits/automation/book.rs",
+        "line": 23,
+        "rule": "serde-default",
+        "snippet": "default",
+        "field": "grant_sha256",
+        "field_type": "Option<String>",
+        "owner": "struct:Plan",
+        "attribute": "#[serde(default, skip_serializing_if = \"Option::is_none\")]"
+      },
+      "count": 1,
+      "reason": "Old plans lack a separate grant fingerprint. Missing evidence does not identify a replacement credit or authorize a new redemption."
     }
   ]
 }
