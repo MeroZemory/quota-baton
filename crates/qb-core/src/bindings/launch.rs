@@ -575,6 +575,18 @@ impl BindingTable {
     pub(crate) fn lock_launch_mutations_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
         self.mutations.lock().unwrap()
     }
+    /// A launcher heartbeat must not extend a grant detached from its binding.
+    /// Contention is transient, never evidence that the anchor was removed.
+    pub(crate) fn try_launch_attached(&self, anchor: &str) -> Option<bool> {
+        let d = self.data.try_lock().ok()?;
+        if self.writes_stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(d.launch_anchors.get(anchor).is_some_and(|row| {
+            d.groups.contains_key(&row.canonical_key) && d.launches.contains_key(&row.canonical_key)
+        }))
+    }
+
     /// Issue-worker-only registration of a bounded, process-local activity stamp.
     /// A stamp can retain existing identity, never create or authorize one.
     pub(crate) fn bind_launch_activity(

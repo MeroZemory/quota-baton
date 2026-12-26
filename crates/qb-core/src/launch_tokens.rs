@@ -171,6 +171,11 @@ impl Default for LaunchTokenRegistry {
 
 impl LaunchTokenRegistry {
     #[cfg(test)]
+    pub(crate) fn with_test_clock(clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self::with_clock(Arc::new(clock))
+    }
+
+    #[cfg(test)]
     pub(crate) fn entry_count_for_test(&self) -> usize {
         self.0.lock().len()
     }
@@ -296,6 +301,30 @@ impl LaunchTokenRegistry {
         if let Some((anchor, stamp)) = activity {
             table.bind_launch_activity(&anchor, &stamp);
         }
+    }
+
+    /// Check attachment before touching either clock. Never hold the registry
+    /// lock while inspecting bindings. The final pin rechecks scope and expiry.
+    pub(crate) fn try_keepalive(
+        &self,
+        token: &str,
+        scope: Option<&BoxScope>,
+        table: &crate::bindings::BindingTable,
+    ) -> Option<bool> {
+        let Ok(digest) = incoming_digest(token) else {
+            return Some(false);
+        };
+        let anchor = {
+            let entries = self.0.lock();
+            let Some(entry) = entries.get(&digest) else {
+                return Some(false);
+            };
+            if entry.box_scope.as_ref() != scope || entry.expired((self.0.clock)()) {
+                return Some(false);
+            }
+            entry.metadata.binding_anchor_key.clone()
+        };
+        Some(table.try_launch_attached(&anchor)? && self.get_or_pin_scoped(token, scope).is_ok())
     }
 
     /// Atomically validate and pin. Each request obtains its own non-cloneable guard.

@@ -769,6 +769,15 @@ Enabling paid credits can release an active quota hold. Record the setting chang
 
 A successor may negotiate a memory-only managed-launch handover by sending exactly one `x-qb-launch-handover: 1` header to the authenticated loopback drain endpoint. The reply then optionally includes `managed` with the full native binding snapshot and existing launch digest grants. Old peers retain the two-field reply. The whole reply is limited to 16 MiB before parsing, is never logged or persisted, and its transient owned buffers and typed grant fields are zeroized. Grants preserve their Box scope and remaining lifetime; no pin, pending receipt, or account authority is invented. The successor validates and prepares all grants before importing bindings, then commits the registry before serving. Managed restore refusal falls back to legacy real C8 bindings without any partial launch registry; genuinely missing/expired authority retains the existing relaunch path. Malformed outer replies, a false lease receipt, or an oversized reply still refuse startup. Continuity requires both incumbent and successor to support managed-grant export: an old-to-patched upgrade retains the existing relaunch path because the old process cannot supply its registry.
 
+The Windows managed Codex launcher sends an authenticated local `POST` to
+`/qb/keepalive` relative to its issued v1 base every four hours while it owns
+the client tree. A live grant attached to its managed binding renews both
+idle clocks and returns 204. Session headers cannot replace the grant. Invalid,
+expired, detached or wrong-scope grants return 401. Drain or contention returns
+503. This endpoint never forwards upstream or selects an account. The launcher
+stops on 401 or child exit and retries transient failures at the next interval.
+The 24-hour idle limit still applies across long outages and suspended hosts.
+
 `GET /consumption` (added 2026-12-23) returns exactly `{from, to, step, metrics, rows, incomplete}`. Times are RFC 3339 in the core's local zone.
 
 - **Slots.** `24h` has 24 hour slots (`step:"hour"`) ending with the current hour; `7d` and `30d` have local-day slots (`step:"day"`) ending with today. `from` is the start of the first slot and `to` the end of the last. A request belongs to the slot it started in. Slots without a request have no row. A day with a clock change is one slot of 23 or 25 hours.

@@ -577,6 +577,136 @@ mod tests {
     mod r30_acceptance;
     mod scoped_issue_tests;
 
+    #[tokio::test]
+    async fn launch_keepalive_retains_new_side_after_64h_but_stops_at_expiry() {
+        use crate::launch_tokens::LaunchTokenRegistry;
+        let mut f = Fixture::new().await;
+        let start = Instant::now();
+        let hours = Arc::new(AtomicU64::new(0));
+        let clock = hours.clone();
+        Arc::get_mut(&mut f.relay).unwrap().launch_tokens =
+            LaunchTokenRegistry::with_test_clock(move || {
+                start + Duration::from_secs(clock.load(Ordering::SeqCst) * 3600)
+            });
+        warm_issue_catalog(&f, &f.id, &["common"]).await;
+        let first = f
+            .relay
+            .issue_launch(issue_request(Some("common")), 10200)
+            .await
+            .unwrap();
+        let token = issued_handle(&first);
+        let anchor = f
+            .relay
+            .launch_tokens
+            .get_or_pin(token)
+            .unwrap()
+            .metadata()
+            .binding_anchor_key;
+        let main = "codex:12345678-1234-4234-8234-123456789abc";
+        let side = "codex:12345678-1234-4234-8234-123456789abd";
+        f.relay
+            .bindings
+            .resolve_launch(Some(&anchor), Some(main), chrono::Utc::now())
+            .unwrap();
+        let mut config = Config::default();
+        config.server.data_port = 0;
+        config.server.admin_port = 0;
+        let mut servers = crate::http::spawn_with_routes(
+            &config,
+            crate::local_secrets::LocalSecrets {
+                client_key: "synthetic-client".into(),
+                admin_token: "synthetic-admin".into(),
+            },
+            crate::relay::router(f.relay.clone()),
+            Router::new(),
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let request = |handle: &str| {
+            client.post(format!(
+                "http://{}/l/{handle}/v1/qb/keepalive",
+                servers.data_addr
+            ))
+        };
+        let ping = |handle: &str| {
+            let response = request(handle)
+                .bearer_auth("synthetic-client")
+                .header("session-id", &main[6..])
+                .send();
+            async move { response.await.unwrap() }
+        };
+        let calls = f.upstream.state.requests().len();
+        assert_eq!(
+            request(token).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(ping("missing").await.status(), StatusCode::UNAUTHORIZED);
+        let orphan = f
+            .relay
+            .launch_tokens
+            .issue(crate::launch_tokens::LaunchMetadata {
+                binding_anchor_key: "launch:detached".into(),
+                advertised_models: BTreeSet::new(),
+            })
+            .unwrap();
+        for hour in (4..=64).step_by(4) {
+            hours.store(hour, Ordering::SeqCst);
+            if hour == 20 {
+                assert_eq!(
+                    ping(orphan.expose_secret()).await.status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+            if hour == 24 {
+                assert!(
+                    f.relay
+                        .launch_tokens
+                        .get_or_pin(orphan.expose_secret())
+                        .is_err()
+                );
+            }
+            assert_eq!(ping(token).await.status(), StatusCode::NO_CONTENT);
+        }
+        let pin = f.relay.launch_tokens.get_or_pin(token).unwrap();
+        let resolved = f
+            .relay
+            .bindings
+            .resolve_launch(
+                Some(&pin.metadata().binding_anchor_key),
+                Some(side),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(resolved.canonical_key, main);
+        assert_eq!(resolved.account, first.account);
+        drop(pin);
+        hours.store(88, Ordering::SeqCst);
+        assert_eq!(ping(token).await.status(), StatusCode::UNAUTHORIZED);
+        assert!(f.relay.launch_tokens.get_or_pin(token).is_err());
+        let expired = LaunchIngress { pin: None };
+        let resolve = |key| {
+            f.relay.resolve_data_launch(
+                Some(&expired),
+                Some(key),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+        };
+        assert_eq!(resolve(main).await.unwrap().unwrap().account, first.account);
+        assert!(matches!(
+            resolve("codex:12345678-1234-4234-8234-123456789abe").await,
+            Err(DataLaunchError::Relaunch)
+        ));
+        assert_eq!(f.upstream.state.requests().len(), calls);
+        servers.shutdown();
+        (&mut servers.data_task).await.unwrap().unwrap();
+        (&mut servers.admin_task).await.unwrap().unwrap();
+    }
+
     #[test]
     fn request_model_bounds_compressed_metadata_windows() {
         use std::io::Write;
@@ -647,7 +777,7 @@ mod tests {
                 .unwrap()
                 .parent()
                 .unwrap()
-                .join(".sandbox/r11-catalog-tests");
+                .join(".work/r11-catalog-tests");
             fs::create_dir_all(&base).unwrap();
             let root = qb_testkit::fixture::tempdir_in(base).unwrap();
             let home = qb_testkit::fixture::home_in(root.path()).unwrap().keep();

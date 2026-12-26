@@ -2536,6 +2536,38 @@ async fn relay(State(state): State<Arc<RelayState>>, mut request: Request) -> Re
         }
     };
     *request.uri_mut() = normalized.uri;
+    // Only an existing, live grant may renew itself. In particular, a known
+    // session header cannot substitute for a missing grant on this endpoint.
+    if request.method() == Method::POST && request.uri().path() == "/v1/qb/keepalive" {
+        if state.is_draining() || !crate::boxes::dispatch_allowed() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if request.uri().query().is_some() || request.headers().contains_key("origin") {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Some(token) = normalized.token else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        // Pin/drop updates both clocks without adopting a thread, selecting
+        // an account, fetching a catalog, or entering the upstream pipeline.
+        if box_authority
+            .as_ref()
+            .is_some_and(crate::boxes::BoxAuthority::is_revoked)
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let scope = box_authority
+            .as_ref()
+            .map(crate::boxes::BoxAuthority::scope);
+        return match state
+            .launch_tokens
+            .try_keepalive(&token, scope, &state.bindings)
+        {
+            Some(true) => StatusCode::NO_CONTENT.into_response(),
+            Some(false) => StatusCode::UNAUTHORIZED.into_response(),
+            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
     // Scoped endpoints must resolve local binding authority before forwarding.
     if normalized.token.is_some()
         && !(request.method() == Method::POST

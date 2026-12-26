@@ -171,6 +171,15 @@ async fn run_issued(
 ) -> Result<i32> {
     let status = async {
         let args = issued.native_args(snapshot.path())?;
+        // JoinSet aborts on drop, including cancellation and early returns.
+        // A runtime worker can renew while the owner waits synchronously.
+        let _keepalive = launch_keepalive(
+            issued
+                .client
+                .post(format!("{}/qb/keepalive", issued.base_url))
+                .bearer_auth(&issued.client_key),
+            qb_core::launch_tokens::IDLE_TIMEOUT / 6,
+        );
         #[cfg(windows)]
         if let Some(status) = crate::native_resume::try_run(
             program,
@@ -196,6 +205,30 @@ async fn run_issued(
     // on errors. Explicit release also covers argument construction failure.
     drop(snapshot);
     status
+}
+
+fn launch_keepalive(
+    request: reqwest::RequestBuilder,
+    period: Duration,
+) -> tokio::task::JoinSet<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        loop {
+            // No catch-up bursts after suspend. A failed local request (e.g.
+            // during handover) gets another chance at the next interval.
+            tokio::time::sleep(period).await;
+            let Some(next) = request.try_clone() else {
+                return;
+            };
+            // Errors can contain the private URL. Never log or forward them.
+            if let Ok(reply) = next.send().await
+                && reply.status() == reqwest::StatusCode::UNAUTHORIZED
+            {
+                return;
+            }
+        }
+    });
+    tasks
 }
 
 const NATIVE: Localized = Localized(
@@ -832,6 +865,61 @@ mod tests {
 
     const UUID: &str = "12345678-1234-4234-8234-123456789abc";
     const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[tokio::test]
+    async fn launch_keepalive_retries_transient_error_and_stops_on_refusal() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/v1/qb/keepalive",
+            post(move |headers: HeaderMap| {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sent.send(headers).unwrap();
+                async move {
+                    match n {
+                        0 => StatusCode::SERVICE_UNAVAILABLE,
+                        1 => StatusCode::NO_CONTENT,
+                        _ => StatusCode::UNAUTHORIZED,
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = local_client()
+            .unwrap()
+            .post(format!("http://{addr}/v1/qb/keepalive"))
+            .bearer_auth("synthetic");
+        let mut tasks = launch_keepalive(request, Duration::from_millis(10));
+        tokio::time::timeout(Duration::from_secs(5), tasks.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                events.try_recv().unwrap()["authorization"],
+                "Bearer synthetic"
+            );
+        }
+        assert!(events.try_recv().is_err());
+        // Child exit drops the owner even if the next tick is still pending.
+        let request = local_client()
+            .unwrap()
+            .post(format!("http://{addr}/v1/qb/keepalive"));
+        let guard = launch_keepalive(request, Duration::from_millis(25));
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(events.try_recv().is_err());
+        server.abort();
+        let _ = server.await;
+    }
 
     fn argv(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
