@@ -6817,6 +6817,7 @@ mod tests {
     #[test]
     fn soft_reserve_recheck_allows_one_admitted_turn_but_not_a_second_placement() {
         let (dir, t) = table();
+        qb_testkit::fixture::configure_home(dir.path()).unwrap();
         let store = crate::accounts::AccountStore::acquire(dir.path()).unwrap();
         let obs = crate::observability::Observability::new(dir.path(), None).unwrap();
         let id = "cl-123abc";
