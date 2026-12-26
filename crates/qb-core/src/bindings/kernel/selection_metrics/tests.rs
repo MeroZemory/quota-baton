@@ -31,6 +31,9 @@ fn raw_candidate(c: &Candidate) -> CandidateInput {
 
 fn raw(d: &Data, config: RoutingConfig) -> MetricInputs {
     MetricInputs {
+        boost_deadlines: Default::default(),
+        boost_moves: Default::default(),
+        boost_runout: Default::default(),
         capacity: Some(BTreeMap::new()),
         config,
         recent: d

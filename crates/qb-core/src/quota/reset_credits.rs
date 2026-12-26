@@ -98,6 +98,178 @@ impl UsagePoller {
     pub(crate) async fn close_reset_credits(&self) {
         self.reset_credits.close().await;
     }
+    // 배정 경로에서는 네트워크나 디스크를 읽지 않는다. 목록이 불완전하면 우선권이 없다.
+    pub(crate) fn boost_existing(&self, id: &str) -> bool {
+        self.store.quota_policy(id).boost_existing
+    }
+
+    pub(crate) fn boost_deadline(&self, a: &Account, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let policy = self.store.quota_policy(&a.id);
+        let deadline = if policy.boost_expiry && a.provider == Provider::Codex {
+            let inventory = self.reset_credit_cached(&a.id, a.provider);
+            let grant = model::choose(&inventory, now).ok()?;
+            let ResetCreditExpiry::At { at } = &grant.expires_at else {
+                return None;
+            };
+            at.parse::<DateTime<Utc>>()
+                .ok()?
+                .checked_sub_signed(chrono::Duration::minutes(5))?
+        } else if !policy.boost_expiry && policy.boost_until > 0 {
+            DateTime::from_timestamp(policy.boost_until, 0)?
+        } else {
+            return None;
+        };
+        if deadline <= now {
+            return None;
+        }
+        Some(deadline)
+    }
+
+    pub(crate) fn boost_runout(
+        &self,
+        a: &Account,
+        quota: Option<&Value>,
+        now: DateTime<Utc>,
+        changed: Option<DateTime<Utc>>,
+    ) -> Option<(i64, i64)> {
+        let forecast = self
+            .obs
+            .dashboard()
+            .try_placement_usage_forecast(&a.id, now, changed)?;
+        Self::runout_bounds(a, quota?, &forecast, now)
+    }
+
+    pub(in crate::quota) fn runout_bounds(
+        a: &Account,
+        quota: &Value,
+        forecast: &crate::usage_forecast::AccountUsageForecast,
+        now: DateTime<Utc>,
+    ) -> Option<(i64, i64)> {
+        if forecast.truncated && !forecast.windows.iter().any(|w| w.truncated) {
+            return None;
+        }
+        let mut lower = i64::MAX;
+        let mut upper = i64::MAX;
+        let mut five_hour_reset = i64::MAX;
+        let mut seen = BTreeSet::new();
+        for row in quota["windows"].as_array()? {
+            let Some(weekly) = crate::bindings::account_window(a.provider, row) else {
+                continue;
+            };
+            let name = row["name"].as_str()?;
+            if !seen.insert(name) {
+                return None;
+            }
+            let w = forecast.windows.iter().find(|f| f.name == name)?;
+            let rate = w.recent_pct_per_hour?;
+            let raw_reset = row["reset_at"].as_str()?.parse::<DateTime<Utc>>().ok()?;
+            let reset = raw_reset.min(w.reset_at?);
+            let changing = w
+                .secondary_recent
+                .as_ref()
+                .map_or(w.changing, |r| r.changing);
+            // 표본 압축은 가장 오래된 경계와 마지막 실측을 보존한다. 배정 순위에서만
+            // 최근 속도의 절반부터 두 배까지 비교한다. 보호 하한은 이 값으로 해제하지 않는다.
+            let spread = if changing || w.truncated { 2.0 } else { 1.0 };
+            if w.observed_at > now
+                || now - w.observed_at > chrono::Duration::minutes(5)
+                || row["observed_at"].as_str()?.parse::<DateTime<Utc>>().ok()? != w.observed_at
+                || (raw_reset - w.reset_at?).abs() > chrono::Duration::seconds(1)
+                || row["used_pct"].as_f64()? != w.used_pct
+                || !(0.0..=100.0).contains(&w.used_pct)
+                || reset <= now
+                || w.awaiting_usage
+                || !rate.is_finite()
+                || rate <= 0.0
+            {
+                return None;
+            }
+            let floor = if weekly { a.reserve_7d } else { a.reserve_5h };
+            let left = 100.0 - w.used_pct - f64::from(floor);
+            if left <= 0.0 {
+                return None;
+            }
+            // 백분율 반올림과 관측 지연을 감안한다. 초기화 뒤의 속도는 외삽하지 않는다.
+            let horizon = (reset - now).num_seconds();
+            // 최근 속도의 분모에는 마지막 관측 뒤의 공백도 있다. 빨리 소진되는 쪽은
+            // 실측 구간의 속도로 복원한 뒤, 공백 중에도 사용이 계속됐다고 본다.
+            let start = w.recent_span_start?;
+            let measured = (w.observed_at - start).num_milliseconds();
+            let span = (now - start).num_milliseconds();
+            if measured < 600_000 || span < measured {
+                return None;
+            }
+            let observed_rate = rate * span as f64 / measured as f64;
+            if !observed_rate.is_finite() {
+                return None;
+            }
+            let elapsed = ((now - w.observed_at).num_milliseconds() + 999) / 1000;
+            let soon = ((left - 1.0).max(0.0) * 3600.0 / observed_rate / spread).floor() as i64;
+            let late = ((left + 1.0) * 3600.0 / rate * spread).ceil() as i64;
+            let earliest = soon.saturating_sub(elapsed).max(0);
+            // 5시간 한도가 소진보다 먼저 초기화된다면 주간 소진까지 남은 시간을
+            // 5시간 초기화 시각으로 자르지 않는다. 다음 관측 때 두 창을 다시 계산한다.
+            if !weekly && earliest > horizon {
+                five_hour_reset = five_hour_reset.min(horizon);
+                continue;
+            }
+            lower = lower.min(earliest.min(horizon));
+            if late < horizon {
+                upper = upper.min(late);
+            }
+        }
+        if lower == i64::MAX {
+            lower = five_hour_reset;
+        }
+        (!seen.is_empty()).then_some((lower, upper))
+    }
+
+    pub(super) async fn poll_boost_inventory(&self, id: &str) {
+        let Ok(_guard) = self.reset_credits.admit() else {
+            return;
+        };
+        let Ok(handle) = self.reset_credits.entry(id) else {
+            return;
+        };
+        let Ok(mut entry) = handle.try_lock() else {
+            return;
+        };
+        let now = Utc::now();
+        if entry.preview.as_ref().is_some_and(|p| {
+            p.wire
+                .expires_at
+                .parse::<DateTime<Utc>>()
+                .is_ok_and(|at| at > now)
+        }) || entry.inventory.as_ref().is_some_and(|inv| {
+            inv.observed_at
+                .as_deref()
+                .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+                .is_some_and(|at| {
+                    at <= now
+                        && now - at < chrono::Duration::seconds(model::INVENTORY_TTL_SECONDS - 90)
+                })
+                && (inv.available_count == Some(0) || model::choose(inv, now).is_ok())
+        }) {
+            return;
+        }
+        let Ok(_lock) = self.reset_process_lock(id).await else {
+            return;
+        };
+        let Ok((account, tokens)) = self.reset_credentials(id).await else {
+            return;
+        };
+        if account.provider == Provider::Codex
+            && self.store.quota_policy(id).boost_expiry
+            && let Ok(fence) = self.reset_fence(id, None).await
+            && let Ok(mut inventory) = self.reset_details(&account, &tokens).await
+        {
+            if let Some(fence) = fence {
+                fence.guard_cached(&account, &mut inventory);
+            }
+            entry.inventory = Some(inventory);
+        }
+    }
+
     pub(crate) fn reset_credit_cached(
         &self,
         id: &str,

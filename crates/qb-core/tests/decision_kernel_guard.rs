@@ -2981,7 +2981,8 @@ const SELECTION_SIGNATURES: &[&str] = &[
     "pub fn select(inputs: &DecisionInputs) -> Result<SelectionEvaluation, SelectionInputError>",
     "fn return_blocked(inputs: &DecisionInputs, row: &CandidateInput) -> bool",
     "pub(crate) fn rebind_budget_source(inputs: &DecisionInputs, to: &str) -> Option<String>",
-    "fn select_ordered(inputs: &DecisionInputs, candidates: &[CandidateInput]) -> SelectionEvaluation",
+    "pub(in crate::bindings) fn select_with_shadow(inputs:&DecisionInputs,shadow:Option<&RunwayComparison<'_>>,)->Result<SelectionEvaluation,SelectionInputError>",
+    "fn select_ordered(inputs: &DecisionInputs, candidates: &[CandidateInput], shadow: Option<&RunwayComparison<'_>>,) -> SelectionEvaluation",
     "fn prefer<T>(pool: &mut Vec<(&CandidateInput, T)>, preference: Option<&PreferenceInput>)",
     "fn prefer_root_hint<T>(pool: &mut Vec<(&CandidateInput, T)>, account: Option<&str>)",
     "fn prefer_pacing_and_evidence( pool: &mut Vec<(&CandidateInput, &m::Metrics)>, inputs: &DecisionInputs, rejections: &mut Vec<(String, &'static str)>, )",
@@ -2990,7 +2991,7 @@ const SELECTION_SIGNATURES: &[&str] = &[
     "fn account_cmp(inputs: &DecisionInputs, a: &str, b: &str) -> std::cmp::Ordering",
     "fn idle(now: DateTime<Utc>, last: DateTime<Utc>) -> u64",
     "fn protected(inputs: &DecisionInputs, key: &str) -> bool",
-    "fn select_ranked( inputs: &DecisionInputs, candidates: &[CandidateInput], plan: &crate::routing::Plan, hinted_account: Option<&str>, diagnostics: &mut Vec<HoldDiagnostic>, rejections: &mut Vec<(String, &'static str)>, ) -> (SelectionChoice, SelectionLabel)",
+    "fn select_ranked( inputs: &DecisionInputs, candidates: &[CandidateInput], plan: &crate::routing::Plan, hinted_account: Option<&str>, diagnostics: &mut Vec<HoldDiagnostic>, rejections: &mut Vec<(String, &'static str)>, shadow: Option<&RunwayComparison<'_>>,) -> (SelectionChoice, SelectionLabel)",
 ];
 
 const SELECTION_IMPORTS: &[&str] = &[
@@ -3046,6 +3047,8 @@ const METRICS_SIGNATURES: &[&str] = &[
     "pub(super) fn rebalance_target_for( inputs: &DecisionInputs, source: &str, c: &CandidateInput, except: Option<&str>, ) -> Option<bool>",
     "pub fn compare_gated( inputs: &DecisionInputs, a: &str, x: &Metrics, b: &str, y: &Metrics, anchor: Option<DateTime<Utc>>, ) -> Option<Ordering>",
     "fn compare_in_order( order: &[String], a: &str, x: &Metrics, b: &str, y: &Metrics, anchor: Option<DateTime<Utc>>, ) -> Option<Ordering>",
+    "pub(in crate::bindings) fn projected_windows_for(inputs:&DecisionInputs,c:&CandidateInput,)->Option<BTreeMap<String,f64>>",
+    "fn calculate_projected(c:&CandidateInput,raw:&MetricInputs,cfg:&RoutingConfig,pending:usize,now:DateTime<Utc>,stale:impl Fn(&Value)->bool,)->(Metrics,BTreeMap<String,f64>)",
     "fn calculate( c: &CandidateInput, raw: &MetricInputs, cfg: &RoutingConfig, pending: usize, now: DateTime<Utc>, stale: impl Fn(&Value) -> bool, ) -> Metrics",
 ];
 
@@ -3078,7 +3081,7 @@ const CAPACITY_IMPORTS: &[&str] = &[
     "use std::collections::BTreeMap;",
 ];
 const CAPACITY_TYPES: &str = "Account Provider DateTime Utc String BTreeMap Vec CapacityFacts WindowSamples CapacitySample Value Option f64 u64 i64 usize bool str";
-const CAPACITY_PATHS: &str = "Some None self MIN_SAMPLES MAX_SAMPLES MAX_WINDOWS MAX_AGE_SECS MAX_INTERVAL_SECS Duration::seconds f64::INFINITY f64::total_cmp Provider::Codex Provider::Claude known_plan supported compatible observation date";
+const CAPACITY_PATHS: &str = "Some None self MIN_SAMPLES MAX_SAMPLES MAX_WINDOWS MAX_AGE_SECS MAX_INTERVAL_SECS Duration::seconds f64::INFINITY f64::total_cmp Provider::Codex Provider::Claude known_plan supported compatible observation date crate::bindings::account_window f64::from";
 const CAPACITY_METHODS: &str = "valid len iter all is_finite is_multiple_of contains timestamp windows as_deref as_str is_empty as_array filter next is_some get any map collect sort_by max min then_some as_bytes last bytes is_ascii_digit parse is_ok_and ok is_none_or is_null as_f64";
 // Constants and raw fields are finite declarations, never general static admission.
 const CAPACITY_CONSTANTS: &[&str] = &[
@@ -3171,8 +3174,10 @@ pub(super) fn candidate_facts(
 // this syntax guard does NOT prove purity of infinitely many possible callees.
 // No native BindingTable/Data/PolicyStore type is allowed inside evaluation.
 const SELECTION_TYPES: &str = "Account AffinityInput BindingInput BTreeMap BTreeSet CandidateInput ChurnLimits DateTime DecisionInputs GroupInput Health HealthReason HoldDiagnostic LaunchInput MetricInputs Metrics Mode MovementInput On5hLimit Option Ordering OverloadInput PlacementAsOfInput PlacementEvidence PlacementInput PlacementState PlacementWindow PlacementWindowInput Plan PolicyInputRefusal PolicyKeyInput PolicyRowsInput PreferenceInput Provider Result RootHintInput RoutingConfig SelectionBinding SelectionChoice SelectionDecision SelectionEntry SelectionEvaluation SelectionEvidence SelectionInputError SelectionInputs SelectionLabel SelectionPolicyInput SelectionReturnInput SessionInput Settings String T UsageObservationAsOf UserState Utc Value Vec bool f64 i64 str u64 usize super::DecisionInputs super::permit::SoleTargetInput m::Metrics crate::routing::Plan std::cmp::Ordering super::selection_capacity::CapacityFacts";
-const SELECTION_PATHS: &str = "Some None Ok Err self CAPACITY IDLE_SECS Duration::from_secs Health::Cooling HealthReason::Quota SelectionChoice::Hold SelectionChoice::None SelectionChoice::Selected SelectionEntry::Ordered SelectionEntry::ReturnGuard SelectionInputError::AccountOrder SelectionInputError::MissingPool SelectionInputError::MissingReturnHistory SelectionInputError::MissingSelection SelectionInputError::MissingCapacityFacts SelectionInputError::PolicyScope SelectionLabel::ColdRebalance SelectionLabel::Forced SelectionLabel::Inherited SelectionLabel::MarkWait SelectionLabel::New SelectionLabel::Overload UserState::Active UserState::Disabled UserState::Paused Health::NeedsRelogin Vec::new affinity::protected_source affinity::retained_binding chrono::Duration::minutes chrono::Duration::seconds crate::accounts::health::UnusableEvidence::observe crate::routing::Mode::Rebalance crate::routing::Mode::Strict f64::total_cmp f64::INFINITY m::active_sessions m::compare_gated m::has_overload_mark m::metrics_for m::placement_capped_for m::placement_evidence_for m::rebalance_target_base_for m::rebalance_target_for m::rebalance_target_waiting_for m::reserved m::spread_threshold super::accepted_in super::candidate_facts super::effective_account super::semantic_evidence super::stale_window super::group String::as_str str::to_owned PlacementEvidence::Fresh PlacementEvidence::Weak PlacementState::default usize::from f64::from crate::accounts::health::ReserveBlockedEvidence::observe Mode::Rebalance Mode::Strict PolicyInputRefusal::MissingTargetPool super::selection_capacity::remaining_tokens BTreeMap::new";
-const SELECTION_METHODS: &str = "and_then any append as_array as_deref as_f64 as_ref as_str checked_sub clone cloned cmp collect contains contains_key copied count discretionary_allowed eligible_at reserve_eligible_at reserve_hold_until expect filter filter_map find first flatten get get_or_insert_with into into_iter is_empty is_err is_finite is_none is_none_or is_ok_and is_some is_some_and iter len map map_or map_or_else max min min_by num_seconds observe charge_count weak ok_or or or_else permits_dispatch placement_plan plan policy_id position push retain rev saturating_add selected_id settings signed_duration_since sort_by strip_prefix then then_with to_owned to_std total_cmp transpose unwrap_or zip fold insert";
+// 공통 시각과 비교하는 두 값은 공급자 상수와 입력 초의 UTC 변환뿐이다.
+// Utc::now 등 외부 시계 접근은 계속 금지한다.
+const SELECTION_PATHS: &str = "Some None Ok Err self Provider::Codex Provider::Claude DateTime::from_timestamp CAPACITY IDLE_SECS Duration::from_secs Health::Cooling HealthReason::Quota SelectionChoice::Hold SelectionChoice::None SelectionChoice::Selected SelectionEntry::Ordered SelectionEntry::ReturnGuard SelectionInputError::AccountOrder SelectionInputError::MissingPool SelectionInputError::MissingReturnHistory SelectionInputError::MissingSelection SelectionInputError::MissingCapacityFacts SelectionInputError::PolicyScope SelectionLabel::ColdRebalance SelectionLabel::Forced SelectionLabel::Inherited SelectionLabel::MarkWait SelectionLabel::New SelectionLabel::Overload UserState::Active UserState::Disabled UserState::Paused Health::NeedsRelogin Vec::new affinity::protected_source affinity::retained_binding chrono::Duration::minutes chrono::Duration::seconds crate::accounts::health::UnusableEvidence::observe crate::routing::Mode::Rebalance crate::routing::Mode::Strict f64::total_cmp f64::INFINITY m::active_sessions m::compare_gated m::has_overload_mark m::metrics_for m::placement_capped_for m::placement_evidence_for m::rebalance_target_base_for m::rebalance_target_for m::rebalance_target_waiting_for m::reserved m::spread_threshold super::accepted_in super::candidate_facts super::effective_account super::semantic_evidence super::stale_window super::group String::as_str str::to_owned PlacementEvidence::Fresh PlacementEvidence::Weak PlacementState::default usize::from f64::from crate::accounts::health::ReserveBlockedEvidence::observe Mode::Rebalance Mode::Strict PolicyInputRefusal::MissingTargetPool super::selection_capacity::remaining_tokens BTreeMap::new";
+const SELECTION_METHODS: &str = "all then_some and_then any append as_array as_deref as_f64 as_ref as_str checked_sub clone cloned cmp collect contains contains_key copied count discretionary_allowed eligible_at reserve_eligible_at reserve_hold_until expect filter filter_map find first flatten get get_or_insert_with into into_iter is_empty is_err is_finite is_none is_none_or is_ok_and is_some is_some_and iter len map map_or map_or_else max min min_by num_seconds observe charge_count weak ok_or or or_else permits_dispatch placement_plan plan policy_id position push retain rev saturating_add selected_id settings signed_duration_since sort_by strip_prefix then then_with to_owned to_std total_cmp transpose unwrap_or zip fold insert";
 
 fn listed(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|allowed| allowed == name)
@@ -3322,12 +3327,24 @@ impl<'ast> Visit<'ast> for SelectionBoundary<'_> {
         let mut raw = field.clone();
         raw.attrs.retain(|a| !a.path().is_ident("doc"));
         if self.imports == METRICS_IMPORTS
-            && compact(&tokens(&raw))
+            && (compact(&tokens(&raw))
                 == compact(
-                    r#"#[serde(default, skip_serializing_if = "Option::is_none")] pub(crate) capacity: Option<BTreeMap<String, super::selection_capacity::CapacityFacts>>"#,
+                    r#"#[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub(crate) boost_runout: BTreeMap<String,(i64,i64,bool)>"#,
                 )
+                || compact(&tokens(&raw))
+                    == compact(
+                        r#"#[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub(crate) boost_moves: BTreeMap<String,bool>"#,
+                    )
+                || compact(&tokens(&raw))
+                    == compact(
+                        r#"#[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub(crate) boost_deadlines: BTreeMap<String, DateTime<Utc>>"#,
+                    )
+                || compact(&tokens(&raw))
+                    == compact(
+                        r#"#[serde(default, skip_serializing_if = "Option::is_none")] pub(crate) capacity: Option<BTreeMap<String, super::selection_capacity::CapacityFacts>>"#,
+                    ))
         {
-            // This exact backward-compatible raw field is the only new serde seam.
+            // 재생용 원시 입력 네 필드의 정확한 직렬화 선언만 허용한다.
             self.visit_type(&field.ty);
         } else {
             visit::visit_field(self, field);
@@ -3335,6 +3352,9 @@ impl<'ast> Visit<'ast> for SelectionBoundary<'_> {
     }
 
     fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+        if self.imports == SELECTION_IMPORTS && compact(&tokens(ty)) == "RunwayComparison<'_>" {
+            return;
+        }
         if ty.qself.is_some()
             || ty.path.leading_colon.is_some()
             || !(listed(
@@ -3379,7 +3399,7 @@ impl<'ast> Visit<'ast> for SelectionBoundary<'_> {
         match expr {
             Expr::Path(p) => {
                 let name = path_name(&p.path);
-                let helpers = "select return_blocked rebind_budget_source select_ordered prefer prefer_root_hint prefer_pacing_and_evidence effective_for policy_key account_cmp idle protected select_ranked retained_binding protected_source launch_retained retained source metrics metrics_for placement_state evidence placement_evidence_for placement_capped_for activity active_sessions reservations reserved threshold spread_threshold has_overload_mark rebalance_target_waiting_for waiting rebalance_target_base_for rebalance_target_for compare_gated compare_in_order calculate account_window date group";
+                let helpers = "select select_with_shadow calculate_projected return_blocked rebind_budget_source select_ordered prefer prefer_root_hint prefer_pacing_and_evidence effective_for policy_key account_cmp idle protected select_ranked retained_binding protected_source launch_retained retained source metrics metrics_for placement_state evidence placement_evidence_for placement_capped_for activity active_sessions reservations reserved threshold spread_threshold has_overload_mark rebalance_target_waiting_for waiting rebalance_target_base_for rebalance_target_for compare_gated compare_in_order calculate account_window date group";
                 let known_local = self.locals.contains(&name);
                 let known_path = listed(
                     if self.imports == CAPACITY_IMPORTS {
@@ -3399,14 +3419,19 @@ impl<'ast> Visit<'ast> for SelectionBoundary<'_> {
                 }
             }
             Expr::MethodCall(c) => {
-                if !listed(
-                    if self.imports == CAPACITY_IMPORTS {
-                        CAPACITY_METHODS
-                    } else {
-                        SELECTION_METHODS
-                    },
-                    &c.method.to_string(),
-                ) {
+                let shadow_write = self.imports == SELECTION_IMPORTS
+                    && c.method == "set"
+                    && compact(&tokens(&c.receiver)) == "shadow.comparable";
+                if !shadow_write
+                    && !listed(
+                        if self.imports == CAPACITY_IMPORTS {
+                            CAPACITY_METHODS
+                        } else {
+                            SELECTION_METHODS
+                        },
+                        &c.method.to_string(),
+                    )
+                {
                     self.errors
                         .push(format!("unreviewed selection method: {}", c.method));
                 }
@@ -3438,7 +3463,7 @@ impl<'ast> Visit<'ast> for SelectionBoundary<'_> {
             Expr::Field(f) if self.imports == CAPACITY_IMPORTS => {
                 if let syn::Member::Named(name) = &f.member
                     && !listed(
-                        "provider plan windows samples input_tokens used_pct_delta start_at end_at reset_at",
+                        "provider plan reserve_5h reserve_7d windows samples input_tokens used_pct_delta start_at end_at reset_at",
                         &name.to_string(),
                     )
                 {
@@ -3527,6 +3552,12 @@ fn selection_guard(
                         .push("unreviewed capacity constant / state".into());
                 }
             }
+            Item::Struct(s)
+                if imports == SELECTION_IMPORTS
+                    && compact(&tokens(s))
+                        == compact(
+                            "pub(in crate::bindings) struct RunwayComparison<'a> { pub(in crate::bindings) runway: &'a BTreeMap<String,bool>, pub(in crate::bindings) comparable: std::cell::Cell<bool>, }",
+                        ) => {}
             Item::Struct(s) => {
                 if imports == CAPACITY_IMPORTS {
                     let fields = s.fields.iter().map(tokens).collect::<Vec<_>>().join(",") + ",";

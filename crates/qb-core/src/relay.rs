@@ -304,6 +304,8 @@ impl RelayState {
                             snapshot.gate_weekly_near_reset_pct,
                         )
                     }),
+                    patch.codex_reset_at,
+                    patch.claude_reset_at,
                     patch
                         .accounts
                         .iter()
@@ -320,6 +322,8 @@ impl RelayState {
             snapshot.runtime = Some(RuntimeSettings {
                 burst_new_sessions: burst.threshold(),
                 spread_threshold: spread.default,
+                codex_reset_at: Some(spread.codex_reset_at),
+                claude_reset_at: Some(spread.claude_reset_at),
                 gate_weekly_pct: Some(spread.weekly.0),
                 account_spread_thresholds: snapshot
                     .accounts
@@ -956,6 +960,7 @@ impl RelayState {
         }));
         bindings.policies.attach_observability(&observability);
         quota.set_bindings(&bindings);
+        let _ = bindings.boost_poller.set(Arc::downgrade(&quota));
         observability.configure_forecast(config.routing.forecast_shadow);
         observability.dashboard().attach(&bindings, config);
         for (id, settings) in &config.accounts {
@@ -1193,6 +1198,7 @@ impl RelayState {
         let runtime = self.accounts.clone();
         let obs = self.observability.clone();
         let bindings = self.bindings.clone();
+        let selection_key = key.map(str::to_owned);
         let collected = crate::boxes::spawn_blocking(move || {
             let mut candidates = Vec::new();
             let mut evidence = Vec::new();
@@ -1246,8 +1252,22 @@ impl RelayState {
                         started_at: chrono::Utc::now(),
                     });
                 }
+                let quota = runtime.selection_quota(&account, obs.quota_snapshot(&account.id));
+                if account.reserve_5h != 0 || account.reserve_7d != 0 {
+                    let existing =
+                        bindings.existing_placement(selection_key.as_deref(), &account.id);
+                    crate::account_runtime::quota_policy::project_at(
+                        &runtime.store,
+                        &obs,
+                        &mut account,
+                        quota.as_ref(),
+                        chrono::Utc::now(),
+                        existing,
+                        |id| bindings.try_count_change(id),
+                    );
+                }
                 let candidate = crate::bindings::Candidate {
-                    quota: runtime.selection_quota(&account, obs.quota_snapshot(&account.id)),
+                    quota,
                     // Every production attempt reserves the live table;
                     // a runtime count sampled before completion can be stale.
                     inflight: 0,
@@ -1497,9 +1517,14 @@ impl RelayState {
             if account.drain && !bindings.existing_placement(owned_key.as_deref(), &owned_id) {
                 return false;
             }
+            let mut account = account;
+            let quota = runtime.selection_quota(&account, obs.quota_snapshot(&owned_id));
+            crate::account_runtime::quota_policy::project(
+                &store, &obs, &mut account, quota.as_ref(), chrono::Utc::now(),
+            );
             bindings.account_dispatch_eligible(
                 &crate::bindings::Candidate {
-                    quota: runtime.selection_quota(&account, obs.quota_snapshot(&owned_id)),
+                    quota,
                     account,
                     inflight: 0,
                 },

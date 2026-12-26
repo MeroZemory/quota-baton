@@ -274,6 +274,58 @@ fn every_projected_window_needs_three_samples_and_non_gating_windows_are_ignored
 }
 
 #[test]
+fn websocket_handshake_is_not_a_turn_but_missing_turn_usage_breaks_the_interval() {
+    let a = account("ws", "pro");
+    for (outcome, bytes, expected) in [("ws_upgrade", 0, 1), ("client_drop", 0, 0), ("ok", 512, 0)]
+    {
+        let mut m = Measurements::default();
+        m.observe(&a, &poll(epoch(), 10.), false, epoch());
+        let mut connection = request(&a.id, epoch() + Duration::seconds(2), None);
+        connection.transport = "ws".into();
+        connection.status = 101;
+        connection.outcome = outcome.into();
+        connection.bytes_in = bytes;
+        connection.bytes_out = 0;
+        m.record_request(&connection);
+        m.record_request(&request(&a.id, epoch() + Duration::seconds(10), Some(200)));
+        let at = epoch() + Duration::minutes(1);
+        m.observe(&a, &poll(at, 12.), false, at);
+        assert_eq!(sample_count(&m, &a.id), expected, "{outcome}");
+    }
+}
+
+#[test]
+fn absolute_room_respects_both_reserves_once_and_never_adds_windows() {
+    let mut m = Measurements::default();
+    let mut a = account("reserve", "pro");
+    let mut q = train(&mut m, &a, 3, 200);
+    let at = epoch() + Duration::minutes(3);
+    let mut facts = m.facts("reserve").unwrap();
+    // 5시간은 1%p당 100토큰, 주간은 1%p당 500토큰이다.
+    for sample in &mut facts.windows.get_mut("7d").unwrap().samples {
+        sample.input_tokens = 1000;
+    }
+    let p = BTreeMap::from([("5h".into(), 40.0), ("7d".into(), 85.0)]);
+    for (five, week, room) in [
+        (0, 0, 6000.),
+        (30, 0, 3000.),
+        (30, 10, 2500.),
+        (60, 0, 0.),
+        (0, 20, 0.),
+    ] {
+        a.reserve_5h = five;
+        a.reserve_7d = week;
+        assert_eq!(remaining_tokens(&facts, &a, &q, &p, at), Some(room));
+    }
+    // 주간 한도만 제공하는 경우 5시간 설정을 이중으로 차감하지 않는다.
+    a.reserve_5h = 70;
+    a.reserve_7d = 10;
+    q["windows"].as_array_mut().unwrap().remove(0);
+    let weekly = BTreeMap::from([("7d".into(), 85.0)]);
+    assert_eq!(remaining_tokens(&facts, &a, &q, &weekly, at), Some(2500.));
+}
+
+#[test]
 fn minimum_window_capacity_and_median_resist_an_outlier() {
     let mut m = Measurements::default();
     let a = account("a", "promax");

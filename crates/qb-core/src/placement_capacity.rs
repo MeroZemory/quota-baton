@@ -46,6 +46,16 @@ impl Measurements {
         if record.attempts == 0 && record.attempt_details.is_empty() {
             return;
         }
+        // 연결 수립과 첫 모델 요청은 별도 기록이다. 연결에 토큰이 없다는
+        // 이유로 측정 구간을 지우지 않는다. 실제 턴의 누락은 계속 차단한다.
+        if record.transport == "ws"
+            && record.outcome == "ws_upgrade"
+            && record.status == 101
+            && record.bytes_in == 0
+            && record.bytes_out == 0
+        {
+            return;
+        }
         let mut ids = BTreeSet::new();
         if let Some(id) = &record.account {
             ids.insert(id.as_str());

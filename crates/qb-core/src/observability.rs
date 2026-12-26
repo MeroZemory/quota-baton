@@ -1953,8 +1953,12 @@ impl Observability {
         account: &crate::accounts::Account,
         quota: &serde_json::Value,
         now: DateTime<Utc>,
+        bindings: Option<&crate::bindings::BindingTable>,
     ) -> Option<u64> {
         let facts = self.placement_capacity_facts(&account.id)?;
+        let allowances = bindings
+            .map(|table| table.capacity_allowances(&account.id, quota))
+            .unwrap_or_default();
         let projected = quota["windows"]
             .as_array()?
             .iter()
@@ -1962,7 +1966,11 @@ impl Observability {
                 crate::bindings::account_window(account.provider, window)?;
                 Some((
                     window["name"].as_str()?.to_owned(),
-                    window["used_pct"].as_f64()?,
+                    window["used_pct"].as_f64()?
+                        + allowances
+                            .get(window["name"].as_str()?)
+                            .copied()
+                            .unwrap_or_default(),
                 ))
             })
             .collect();

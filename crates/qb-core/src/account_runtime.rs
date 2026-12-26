@@ -1143,6 +1143,8 @@ mod reserve_answer_tests;
 #[path = "account_runtime/orphan_reconciliation_tests.rs"]
 mod orphan_reconciliation_tests;
 
+pub(crate) mod quota_policy;
+
 pub struct AccountRuntime {
     pub store: Arc<AccountStore>,
     pub(crate) catalogs: Arc<crate::catalog::CatalogCache>,
@@ -2158,6 +2160,13 @@ impl AccountRuntime {
         let released = self.released_quota.lock().map_err(|_| ())?;
         let probes = self.probes.lock().map_err(|_| ())?;
         let volatile = self.volatile.lock().map_err(|_| ())?;
+        // 배정 콜백은 이미 바인딩 잠금을 보유하므로 그 전에 대화 수 변경 시각을 읽는다.
+        let changes: BTreeMap<_, _> = self
+            .store
+            .flexible_accounts()
+            .into_iter()
+            .filter_map(|id| bindings.try_count_change(&id).ok().map(|at| (id, at)))
+            .collect();
         let eligible = |id: &str, existing_placement: bool, model: Option<&str>| {
             if self.store.writes_stopped() || probes.contains(id) || volatile.contains_key(id) {
                 return false;
@@ -2182,6 +2191,15 @@ impl AccountRuntime {
             if let (Some(snapshot), Some(release)) = (quota.as_mut(), released.get(id)) {
                 filter_released_quota(&account, snapshot, release);
             }
+            quota_policy::project_at(
+                &self.store,
+                &self.obs,
+                &mut account,
+                quota.as_ref(),
+                Utc::now(),
+                existing_placement,
+                |id| changes.get(id).copied().ok_or(()),
+            );
             bindings.account_dispatch_eligible(
                 &crate::bindings::Candidate {
                     account,
@@ -2271,7 +2289,7 @@ impl AccountRuntime {
                     let now = Utc::now();
                     a.eligible_at(model.as_deref(), now)
                         && ((a.reserve_5h == 0 && a.reserve_7d == 0)
-                            || a.reserve_eligible_at(obs.quota_snapshot(&id).as_ref(), now))
+                            || quota_policy::eligible(&store, &obs, &a, now))
                 })
         })
         .await
@@ -2310,6 +2328,7 @@ impl AccountRuntime {
             reserve_5h,
             reserve_7d,
             None,
+            None,
         )
         .await
         .map_err(|_| ())
@@ -2325,6 +2344,7 @@ impl AccountRuntime {
         allow_credits: Option<bool>,
         reserve_5h: Option<u8>,
         reserve_7d: Option<u8>,
+        policy: Option<crate::config::QuotaPolicy>,
         revision: Option<String>,
     ) -> Result<Account, crate::accounts::StoreError> {
         use crate::accounts::StoreError;
@@ -2348,6 +2368,7 @@ impl AccountRuntime {
                 allow_credits,
                 reserve_5h,
                 reserve_7d,
+                policy,
                 revision.as_deref(),
                 |a| {
                     if let Some(state) = user_state {
@@ -2512,6 +2533,9 @@ impl AccountRuntime {
         let store = self.store.clone();
         crate::boxes::spawn_blocking(move || {
             for account in store.list().map_err(|_| ())? {
+                if let Some(policy) = settings.get(&account.id).and_then(|s| s.quota_policy) {
+                    store.set_quota_policy(&account.id, policy);
+                }
                 if let Some(settings) = settings.get(&account.id)
                     && (account.drain != settings.drain
                         || account.allow_credits != settings.allow_credits
@@ -2583,7 +2607,7 @@ impl AccountRuntime {
         let now = Utc::now();
         let reserve_eligible = |a: &Account| {
             (a.reserve_5h == 0 && a.reserve_7d == 0)
-                || a.reserve_eligible_at(self.obs.quota_snapshot(&a.id).as_ref(), now)
+                || self.effective_reserve_block(a, now).is_none()
         };
         let eligible: Vec<_> = accounts
             .iter()
@@ -2782,7 +2806,18 @@ impl AccountRuntime {
                     .and_then(|c| c.recent_credits_per_hour);
                 let usage_forecast = visible_usage_forecast(forecast, &quota, credits_in_use);
                 Ok(AdminAccount {
-                    placement_capacity_tokens: self.obs.placement_capacity_tokens(a, &quota, now),
+                    placement_capacity_tokens: {
+                        let mut effective = a.clone();
+                        quota_policy::project(
+                            &self.store,
+                            &self.obs,
+                            &mut effective,
+                            Some(&quota),
+                            now,
+                        );
+                        self.obs
+                            .placement_capacity_tokens(&effective, &quota, now, bindings)
+                    },
                     outside_used: self.outside_used(&a.id),
                     pool_eligible: a.user_state == UserState::Active
                         && reserve_eligible(a)
@@ -3737,7 +3772,7 @@ impl AccountRuntime {
         if (a.reserve_5h == 0 && a.reserve_7d == 0) || !a.eligible_at(model, now) {
             return None;
         }
-        let block = a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)?;
+        let block = self.effective_reserve_block(a, now)?;
         // A 100 % reserve never ends by itself: the account is unusable for
         // routing (row 15), not a limit to retry against (D41).
         if block.cause == crate::accounts::health::ReserveCause::Full {
@@ -4075,7 +4110,7 @@ impl AccountRuntime {
                 reserve_blocks.insert(a.id.clone(), (until, block));
             } else if provider == Provider::Claude
                 && rejections.get(&a.id) == Some(&"reserve")
-                && let Some(block) = a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)
+                && let Some(block) = self.effective_reserve_block(a, now)
                 && block.cause == crate::accounts::health::ReserveCause::Full
             {
                 reserve_blocks.insert(a.id.clone(), (now, block));
@@ -4188,10 +4223,9 @@ impl AccountRuntime {
         } else {
             if provider != Provider::Claude
                 && candidates.iter().any(|a| {
-                    a.reserve_block(self.obs.quota_snapshot(&a.id).as_ref(), now)
-                        .is_some_and(|block| {
-                            block.cause != crate::accounts::health::ReserveCause::Full
-                        })
+                    self.effective_reserve_block(a, now).is_some_and(|block| {
+                        block.cause != crate::accounts::health::ReserveCause::Full
+                    })
                 })
             {
                 tracing::warn!(

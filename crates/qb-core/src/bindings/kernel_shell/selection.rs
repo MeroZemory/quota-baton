@@ -7,6 +7,29 @@ use kernel::selection_metrics::{
     MetricInputs, OverloadInput, PlacementAsOfInput, PlacementInput, PlacementWindowInput,
 };
 
+// 공통 일정은 새 대화에만 쓴다. 기존 대화는 더 이른 개별 마감과 별도 동의가 있어야 한다.
+fn placement_deadline(
+    provider: Provider,
+    now: DateTime<Utc>,
+    codex: i64,
+    claude: i64,
+    personal: Option<DateTime<Utc>>,
+) -> (Option<DateTime<Utc>>, bool) {
+    let personal = personal.filter(|at| *at > now);
+    let shared = match provider {
+        Provider::Codex => codex,
+        Provider::Claude => claude,
+    };
+    let shared = DateTime::from_timestamp(shared, 0).filter(|at| shared > 0 && *at > now);
+    if let Some(at) = shared
+        && personal.is_none_or(|own| at <= own)
+    {
+        (Some(at), false)
+    } else {
+        (personal, personal.is_some())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::bindings) enum SnapshotRefusal {
     RootHint,
@@ -232,7 +255,70 @@ pub(in crate::bindings) fn snapshot(
     let spread = table.spread_threshold_snapshot();
     let mut config = table.config.clone();
     config.spread_threshold = spread.default;
+    config.codex_reset_at = spread.codex_reset_at;
+    config.claude_reset_at = spread.claude_reset_at;
     (config.gate_weekly_pct, config.gate_weekly_near_reset_pct) = spread.weekly;
+    let mut boost_deadlines = BTreeMap::new();
+    let mut boost_moves = BTreeMap::new();
+    let mut boost_runout = BTreeMap::new();
+    let mut thresholds: BTreeMap<String, usize> = spread
+        .overrides
+        .iter()
+        .filter(|(id, _)| activity_accounts.contains(*id))
+        .map(|(id, v)| (id.clone(), *v))
+        .collect();
+    if let Some(poller) = table.boost_poller.get().and_then(|weak| weak.upgrade()) {
+        for c in candidates {
+            let id = &c.account.id;
+            let changed = d.count_changes.get(id).copied();
+            let (deadline, personal) = placement_deadline(
+                c.account.provider,
+                now,
+                spread.codex_reset_at,
+                spread.claude_reset_at,
+                poller.boost_deadline(&c.account, now),
+            );
+            let bounds = poller.boost_runout(&c.account, c.quota.as_ref(), now, changed);
+            if let Some((lo, hi)) = bounds {
+                boost_runout.insert(
+                    id.clone(),
+                    (
+                        lo,
+                        hi,
+                        deadline.is_none_or(|end| hi < (end - now).num_seconds()),
+                    ),
+                );
+            }
+            let Some(deadline) = deadline else { continue };
+            // 속도를 모르면 이미 배정된 계정에 새 대화를 계속 몰지 않는다.
+            // 기록이 전혀 없는 신규 계정은 첫 배정 한 건만 일반 보호 아래 허용한다.
+            let Some((lo, _)) = bounds else {
+                if changed.is_none()
+                    && !d.accounts.contains_key(id)
+                    && !d.traffic.contains_key(id)
+                    && d.pending.get(id).copied().unwrap_or_default() == 0
+                    && c.inflight == 0
+                    && c.quota.is_some()
+                {
+                    boost_deadlines.insert(id.clone(), deadline);
+                }
+                continue;
+            };
+            if lo < (deadline - now).num_seconds() {
+                continue;
+            }
+            boost_deadlines.insert(id.clone(), deadline);
+            if personal && poller.boost_existing(id) {
+                thresholds
+                    .entry(id.clone())
+                    .or_insert(config.spread_threshold.max(32));
+                boost_moves.insert(
+                    id.clone(),
+                    changed.is_none_or(|at| now.signed_duration_since(at).num_seconds() >= 60),
+                );
+            }
+        }
+    }
     let selection = SelectionInputs {
         entry,
         provider,
@@ -270,6 +356,9 @@ pub(in crate::bindings) fn snapshot(
             session_binding_max_secs: table.config.session_binding_max_secs,
         },
         metrics: MetricInputs {
+            boost_deadlines,
+            boost_moves,
+            boost_runout,
             capacity: Some(
                 table
                     .move_observability()
@@ -290,12 +379,7 @@ pub(in crate::bindings) fn snapshot(
                 .filter(|key| launch::idle_placement(d, key))
                 .cloned()
                 .collect(),
-            thresholds: spread
-                .overrides
-                .iter()
-                .filter(|(id, _)| activity_accounts.contains(*id))
-                .map(|(id, value)| (id.clone(), *value))
-                .collect(),
+            thresholds,
             overload_marks,
             pacing: d
                 .pacing
@@ -392,4 +476,41 @@ pub(in crate::bindings) fn snapshot(
         permit: None,
         selection: Some(Box::new(selection)),
     })
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn codex_global_reset_is_a_fallback_and_never_grants_moves() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let early = now + chrono::Duration::minutes(20);
+        let late = now + chrono::Duration::hours(2);
+        for (shared, own, expected, moves) in [
+            (0, None, None, false),
+            (0, Some(early), Some(early), true),
+            (late.timestamp(), None, Some(late), false),
+            (late.timestamp(), Some(now), Some(late), false),
+            (late.timestamp(), Some(early), Some(early), true),
+            (late.timestamp(), Some(late), Some(late), false),
+            (early.timestamp(), Some(late), Some(early), false),
+            (now.timestamp(), Some(late), Some(late), true),
+            (now.timestamp() - 1, None, None, false),
+        ] {
+            assert_eq!(
+                placement_deadline(Provider::Codex, now, shared, early.timestamp(), own),
+                (expected, moves)
+            );
+            assert_eq!(
+                placement_deadline(Provider::Claude, now, early.timestamp(), shared, own),
+                (expected, moves)
+            );
+            let own = own.filter(|at| *at > now);
+            assert_eq!(
+                placement_deadline(Provider::Claude, now, shared, 0, own),
+                (own, own.is_some())
+            );
+        }
+    }
 }

@@ -718,6 +718,7 @@ struct AccountPatch {
     allow_credits: Option<bool>,
     reserve_5h: Option<u8>,
     reserve_7d: Option<u8>,
+    quota_policy: Option<crate::config::QuotaPolicy>,
     revision: Option<String>,
 }
 
@@ -999,6 +1000,7 @@ async fn change_account(
             patch.allow_credits,
             patch.reserve_5h,
             patch.reserve_7d,
+            patch.quota_policy,
             patch.revision,
         )
         .await

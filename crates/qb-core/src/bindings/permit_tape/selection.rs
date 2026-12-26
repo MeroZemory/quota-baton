@@ -269,6 +269,9 @@ fn remap(w: &mut WireSelectionInputs, map: &mut Mapper<'_>) -> Result<(), WireRe
         mark.target = map(A, &mark.target)?;
     }
     keys(&mut m.pacing, A, map)?;
+    keys(&mut m.boost_deadlines, A, map)?;
+    keys(&mut m.boost_moves, A, map)?;
+    keys(&mut m.boost_runout, A, map)?;
     if let Some(capacity) = &mut m.capacity {
         keys(capacity, A, map)?;
         if capacity.values().any(|facts| !facts.valid()) {

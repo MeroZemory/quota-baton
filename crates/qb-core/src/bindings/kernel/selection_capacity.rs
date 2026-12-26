@@ -110,7 +110,14 @@ pub(crate) fn remaining_tokens(
         } else {
             ratios[mid]
         };
-        let tokens = (100.0 - projected).max(0.0) * median;
+        // 같은 요청이 두 한도에서 함께 차감된다. 진행 중인 요청과 신규 배정은
+        // projected에 이미 포함되므로 창마다 남겨 둘 비율만 한 번 더 뺀다.
+        let reserve = if crate::bindings::account_window(account.provider, raw)? {
+            account.reserve_7d
+        } else {
+            account.reserve_5h
+        };
+        let tokens = (100.0 - projected - f64::from(reserve)).max(0.0) * median;
         if !tokens.is_finite() {
             return None;
         }

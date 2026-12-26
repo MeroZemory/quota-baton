@@ -1893,6 +1893,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_reset_save_and_clear_reach_the_next_placement_without_restart() {
+        let f = Fixture::new().await;
+        let initial = f.relay.live_settings(None).unwrap();
+        let reset = chrono::Utc::now().timestamp() + 3600;
+        let other = reset + 7200;
+        for at in [reset, 0] {
+            let current = f.relay.live_settings(None).unwrap();
+            let patch = serde_json::from_value(
+                json!({"revision":current.revision,"codex_reset_at":at,"claude_reset_at":other}),
+            )
+            .unwrap();
+            let saved = f.relay.live_settings(Some(&patch)).unwrap();
+            let runtime = saved.runtime.unwrap();
+            assert_eq!(runtime.codex_reset_at, Some(at));
+            assert_eq!(runtime.claude_reset_at, Some(other));
+            assert_eq!(
+                f.relay.bindings.spread_threshold_snapshot().claude_reset_at,
+                other
+            );
+            assert_eq!(f.relay.live_settings(None).unwrap().codex_reset_at, at);
+            assert_eq!(
+                f.relay.bindings.spread_threshold_snapshot().codex_reset_at,
+                at
+            );
+            let stale =
+                serde_json::from_value(json!({"revision":current.revision,"codex_reset_at":at}))
+                    .unwrap();
+            assert!(f.relay.live_settings(Some(&stale)).is_err());
+            assert_eq!(saved.gate_weekly_pct, initial.gate_weekly_pct);
+        }
+        let current = f.relay.live_settings(None).unwrap();
+        assert_eq!(current.claude_reset_at, other);
+        let clear =
+            serde_json::from_value(json!({"revision":current.revision,"claude_reset_at":0}))
+                .unwrap();
+        let saved = f.relay.live_settings(Some(&clear)).unwrap();
+        assert_eq!(saved.codex_reset_at, 0);
+        assert_eq!(saved.runtime.unwrap().claude_reset_at, Some(0));
+    }
+
+    #[tokio::test]
     async fn weekly_preference_save_updates_the_next_selection_snapshot() {
         let f = Fixture::new().await;
         let state = f.relay.live_settings(None).unwrap();

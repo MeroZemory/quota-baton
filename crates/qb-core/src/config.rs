@@ -396,6 +396,9 @@ pub struct RoutingConfig {
     pub move_guard: crate::bindings::MoveGuardLimits,
     pub gate_5h_pct: f64,
     pub gate_weekly_pct: f64,
+    /// 제공자별 공통 초기화 예정 시각(UTC 초). 0이거나 지난 시각이면 적용하지 않는다.
+    pub codex_reset_at: i64,
+    pub claude_reset_at: i64,
     pub gate_weekly_near_reset_pct: f64,
     pub near_reset_secs: u64,
     pub inflight_allowance_pct: f64,
@@ -423,6 +426,8 @@ impl Default for RoutingConfig {
             move_guard: crate::bindings::MoveGuardLimits::default(),
             gate_5h_pct: 90.0,
             gate_weekly_pct: 90.0,
+            codex_reset_at: 0,
+            claude_reset_at: 0,
             gate_weekly_near_reset_pct: 98.0,
             near_reset_secs: 18000,
             inflight_allowance_pct: 1.0,
@@ -448,6 +453,16 @@ impl Default for RoutingConfig {
 impl RoutingConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         self.churn.validate()?;
+        anyhow::ensure!(
+            self.codex_reset_at >= 0
+                && chrono::DateTime::from_timestamp(self.codex_reset_at, 0).is_some(),
+            "routing.codex_reset_at must be zero or a valid Unix timestamp"
+        );
+        anyhow::ensure!(
+            self.claude_reset_at >= 0
+                && chrono::DateTime::from_timestamp(self.claude_reset_at, 0).is_some(),
+            "routing.claude_reset_at must be zero or a valid Unix timestamp"
+        );
         anyhow::ensure!(
             self.mode != crate::routing::Mode::Strict,
             "global routing mode cannot be strict; set a project or root policy"
@@ -576,9 +591,24 @@ impl QuotaConfig {
     }
 }
 
+/// 기존 설정에는 이 항목이 없으므로 명시적으로 바꾸기 전까지 하한을 유지한다.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaPolicy {
+    pub soft_5h: bool,
+    pub soft_7d: bool,
+    pub boost_expiry: bool,
+    #[serde(default)]
+    pub boost_existing: bool,
+    /// 직접 지정한 UTC 마감 시각(초). 0이면 지정하지 않음.
+    pub boost_until: i64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AccountConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_policy: Option<QuotaPolicy>,
     /// Optional dedicated Codex launcher suffix; two ASCII lowercase letters.
     pub short: Option<String>,
     pub drain: bool,

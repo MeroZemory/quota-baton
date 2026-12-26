@@ -60,6 +60,7 @@ struct Clock {
     disabled_until: Option<Instant>,
     profile: profile::ProfileClock,
     placement_last: Option<Instant>,
+    boost_next: Option<Instant>,
     placement_polled_through: Option<u64>,
 }
 
@@ -783,6 +784,24 @@ impl UsagePoller {
             );
         hourly || subscription_end_due || (stale && (candidate || self.tray_open()))
     }
+    fn boost_due(&self, account: &Account) -> bool {
+        if account.provider != Provider::Codex
+            || account.user_state != UserState::Active
+            || matches!(account.health, Health::NeedsRelogin { .. })
+            || !self.store.quota_policy(&account.id).boost_expiry
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let mut clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+        let clock = clocks.entry(account.id.clone()).or_default();
+        if clock.boost_next.is_some_and(|next| next > now) {
+            return false;
+        }
+        clock.boost_next = Some(now + Duration::from_secs(60));
+        true
+    }
+
     pub async fn tick(&self) {
         let store = self.store.clone();
         let Ok(Ok(accounts)) = crate::boxes::spawn_blocking(move || store.list()).await else {
@@ -799,8 +818,19 @@ impl UsagePoller {
                     clock.running || clock.profile.running || ids.contains(id.as_str())
                 });
         }
+        let mut watched = accounts.clone();
+        for a in &mut watched {
+            let q = self.obs.quota_snapshot(&a.id);
+            crate::account_runtime::quota_policy::project(
+                &self.store,
+                &self.obs,
+                a,
+                q.as_ref(),
+                Utc::now(),
+            );
+        }
         self.reserve_watch.observe(
-            &accounts,
+            &watched,
             |id| self.obs.quota_snapshot(id),
             chrono::Duration::seconds(2 * self.min_interval.min(i64::MAX as u64 / 2) as i64),
             Utc::now(),
@@ -811,7 +841,8 @@ impl UsagePoller {
             let placement = self.placement_due(&account.id, Utc::now());
             let usage = self.scheduled(&account);
             let profile = self.profile_due(&account);
-            if usage || placement.is_some() || profile {
+            let boost = self.boost_due(&account);
+            if usage || placement.is_some() || profile || boost {
                 pending.push(async move {
                     let poll_usage = if placement.is_some() {
                         match self.poll_reason(&account.id, placement).await {
@@ -829,6 +860,9 @@ impl UsagePoller {
                         )
                     {
                         return;
+                    }
+                    if boost {
+                        self.poll_boost_inventory(&account.id).await;
                     }
                     if profile {
                         let _ = self.fetch_profile(&account.id).await;

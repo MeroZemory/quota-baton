@@ -131,6 +131,137 @@ mod r26_reset_credit_tests {
     }
 
     #[tokio::test]
+    async fn boost_runout_uses_both_reserves_and_fresh_matched_observations() {
+        let f = Fixture::new(1).await;
+        let mut a = f.account(0);
+        let now = Utc::now();
+        let reset = now + chrono::Duration::hours(5);
+        let mut obs = crate::usage_forecast::Forecasts::default();
+        for name in ["5h", "7d"] {
+            for i in 0..=4 {
+                obs.observe(
+                    &a.id,
+                    name,
+                    76.0 + i as f64,
+                    Some(reset),
+                    now - chrono::Duration::minutes(40 - i * 10),
+                );
+            }
+        }
+        let mut forecast = obs.view(&a.id, now, None);
+        let windows = ["5h", "7d"]
+            .map(|name| json!({"name":name,"used_pct":80,"observed_at":now,"reset_at":reset}));
+        let quota = json!({"windows":windows});
+        for (five, seven) in [(10, 0), (0, 10)] {
+            a.reserve_5h = five;
+            a.reserve_7d = seven;
+            for w in &mut forecast.windows {
+                w.recent_pct_per_hour = Some(60.0);
+            }
+            assert_eq!(
+                UsagePoller::runout_bounds(&a, &quota, &forecast, now),
+                Some((540, 660))
+            );
+        }
+        assert_eq!(
+            UsagePoller::runout_bounds(&a, &quota, &forecast, now + chrono::Duration::minutes(6)),
+            None
+        );
+        // 5시간 창은 10분 뒤 초기화되고 주간 창은 3시간가량 뒤 소진된다.
+        // 2시간 뒤의 공통 마감보다 일찍 소진될 계정으로 오인하면 안 된다.
+        let mut split = forecast.clone();
+        let mut split_quota = quota.clone();
+        let refill = now + chrono::Duration::minutes(10);
+        split_quota["windows"][0]["reset_at"] = json!(refill);
+        a.reserve_5h = 0;
+        a.reserve_7d = 0;
+        for w in &mut split.windows {
+            w.recent_pct_per_hour = Some(6.0);
+            if w.name == "5h" {
+                w.reset_at = Some(refill);
+            }
+        }
+        let (first, last) = UsagePoller::runout_bounds(&a, &split_quota, &split, now).unwrap();
+        assert!(first > 7200 && last < 14400);
+        split
+            .windows
+            .iter_mut()
+            .find(|w| w.name == "5h")
+            .unwrap()
+            .recent_pct_per_hour = Some(180.0);
+        assert!(
+            UsagePoller::runout_bounds(&a, &split_quota, &split, now)
+                .unwrap()
+                .0
+                < 600
+        );
+        let mut lag = forecast.clone();
+        for w in &mut lag.windows {
+            w.recent_span_start = Some(now - chrono::Duration::minutes(10));
+            w.recent_pct_per_hour = Some(20.0 * 60.0 / 14.0);
+        }
+        a.reserve_7d = 0;
+        let delayed =
+            UsagePoller::runout_bounds(&a, &quota, &lag, now + chrono::Duration::minutes(4))
+                .unwrap();
+        assert!((329..=330).contains(&delayed.0), "{delayed:?}");
+        assert!((882..=883).contains(&delayed.1));
+        let mut busy = obs.view(&a.id, now, Some(now - chrono::Duration::seconds(15)));
+        for w in &mut busy.windows {
+            w.recent_pct_per_hour = Some(60.0);
+        }
+        assert_eq!(
+            UsagePoller::runout_bounds(&a, &quota, &busy, now),
+            Some((570, 2520))
+        );
+        busy.truncated = true;
+        for w in &mut busy.windows {
+            w.truncated = true;
+            w.reset_at = Some(reset + chrono::Duration::seconds(1));
+        }
+        assert_eq!(
+            UsagePoller::runout_bounds(&a, &quota, &busy, now),
+            Some((570, 2520))
+        );
+        busy.windows[0].reset_at = Some(reset + chrono::Duration::seconds(2));
+        assert_eq!(UsagePoller::runout_bounds(&a, &quota, &busy, now), None);
+        forecast.windows[0].used_pct = 78.0;
+        assert_eq!(UsagePoller::runout_bounds(&a, &quota, &forecast, now), None);
+        forecast.windows[0].used_pct = 80.0;
+        forecast.windows[1].recent_pct_per_hour = None;
+        assert_eq!(UsagePoller::runout_bounds(&a, &quota, &forecast, now), None);
+    }
+
+    #[tokio::test]
+    async fn boost_inventory_is_read_only_deduplicated_and_uses_earliest_expiry() {
+        let f = Fixture::new(1).await;
+        assert_loopback(&f);
+        let a = f.account(0);
+        let q = &f.relay.quota;
+        assert!(!q.boost_due(&a));
+        q.store.set_quota_policy(
+            &a.id,
+            crate::config::QuotaPolicy {
+                boost_expiry: true,
+                ..Default::default()
+            },
+        );
+        assert!(q.boost_due(&a));
+        assert!(!q.boost_due(&a));
+        assert!(q.boost_deadline(&a, Utc::now()).is_none());
+        f.fake.state.push(reply(inventory(false)));
+        q.poll_boost_inventory(&a.id).await;
+        q.poll_boost_inventory(&a.id).await;
+        assert_eq!(
+            q.boost_deadline(&a, Utc::now()),
+            Some("2099-10-31T23:55:00Z".parse().unwrap())
+        );
+        assert_eq!(f.fake.state.requests().len(), 1);
+        assert_requests(&f, 0);
+        assert_eq!(f.account(0), a);
+    }
+
+    #[tokio::test]
     async fn preview_and_cancel_are_read_only_and_leave_account_unchanged() {
         let f = Fixture::new(1).await;
         let before = f.account(0);

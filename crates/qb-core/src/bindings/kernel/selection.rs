@@ -656,6 +656,7 @@ fn select_ranked(
     }
     let bound_account = bound.as_ref().map(|b| b.account.clone());
     let mut reason = SelectionLabel::New;
+    let mut boost_target = None;
     if let Some(b) = bound {
         reason = SelectionLabel::Forced;
         if let Some((c, eligible)) = entries.iter().find(|(c, _)| c.account.id == b.account) {
@@ -821,7 +822,56 @@ fn select_ranked(
                     >= m::spread_threshold(inputs, &b.account).expect("selection context");
                 let cold = !protected(inputs, g)
                     && idle(now, last) >= s.metrics.config.rebalance_idle_secs;
-                if !cold
+                // 세션이 이동을 허용하고 요청이 끝난 시점에만 부스트를 검토한다.
+                // 일반 재배치와 동일한 비용·권한·진동 방지 검사를 통과해야 한다.
+                if !protected(inputs, g)
+                    && parent.is_none()
+                    && pinned.is_none()
+                    && !model_move
+                    && s.root_hint.is_none()
+                    && preference.is_none_or(|p| p.account.is_none() && p.coverage.is_none())
+                    // 공통 마감만 적용된 출발 계정은 더 이른 개별 이동 요청을 막지 않는다.
+                    && s.metrics.boost_deadlines.get(&b.account).is_none_or(|at| {
+                        let shared = match s.provider {
+                            Provider::Codex => s.metrics.config.codex_reset_at,
+                            Provider::Claude => s.metrics.config.claude_reset_at,
+                        };
+                        shared > 0 && DateTime::from_timestamp(shared, 0) == Some(*at)
+                    })
+                    && s.last_request_bytes
+                        .get(g)
+                        .is_some_and(|n| *n > 0 && *n <= 524_288)
+                {
+                    boost_target = entries
+                        .iter()
+                        .filter(|(target, ok)| {
+                            *ok && target.account.id != b.account
+                                && s.metrics.boost_moves.get(&target.account.id) == Some(&true)
+                                && s.metrics
+                                    .boost_deadlines
+                                    .get(&target.account.id)
+                                    .is_some_and(|until| *until > now)
+                                && !s
+                                    .metrics
+                                    .pacing
+                                    .get(&target.account.id)
+                                    .copied()
+                                    .unwrap_or(false)
+                                && m::rebalance_target_for(inputs, &b.account, target, Some(g))
+                                    .expect("selection context")
+                                && s.policy
+                                    .discretionary_allowed(Some(&target.account.id), now)
+                                    .expect("validated target pool")
+                        })
+                        .min_by(|(x, _), (y, _)| {
+                            s.metrics
+                                .boost_deadlines
+                                .get(&x.account.id)
+                                .cmp(&s.metrics.boost_deadlines.get(&y.account.id))
+                        })
+                        .map(|(target, _)| target.account.id.as_str());
+                }
+                if (!cold && boost_target.is_none())
                     || !s
                         .policy
                         .discretionary_allowed(None, now)
@@ -830,7 +880,8 @@ fn select_ranked(
                     || s.last_request_bytes.get(group(&b.key)).is_none_or(|bytes| {
                         *bytes == 0 || *bytes > s.metrics.config.churn.max_move_bytes
                     })
-                    || (!at_capacity
+                    || (boost_target.is_none()
+                        && !at_capacity
                         && !c.account.drain
                         && m::metrics_for(inputs, c, true)
                             .expect("selection context")
@@ -899,15 +950,19 @@ fn select_ranked(
             ) {
                 return true;
             }
-            let allowed = bound_account.as_ref().is_some_and(|source| {
-                source != &c.account.id
-                    && m::rebalance_target_base_for(inputs, source, c, key.map(group))
-                        .expect("selection context")
-            }) && key.is_some_and(|_| {
-                s.policy
-                    .discretionary_allowed(Some(&c.account.id), now)
-                    .expect("validated target pool")
-            });
+            // 임시로 넓힌 분산 기준으로 일반 유휴·과부하 재배치가 우회하면 안 된다.
+            let boosted = s.metrics.boost_moves.contains_key(&c.account.id);
+            let allowed = (!boosted || boost_target == Some(c.account.id.as_str()))
+                && bound_account.as_ref().is_some_and(|source| {
+                    source != &c.account.id
+                        && m::rebalance_target_base_for(inputs, source, c, key.map(group))
+                            .expect("selection context")
+                })
+                && key.is_some_and(|_| {
+                    s.policy
+                        .discretionary_allowed(Some(&c.account.id), now)
+                        .expect("validated target pool")
+                });
             if !allowed {
                 rejections.push((c.account.id.clone(), "discretionary_target"));
             }
@@ -967,6 +1022,9 @@ fn select_ranked(
     }
     if reason == SelectionLabel::ColdRebalance {
         partition.retain(|(c, _)| {
+            if boost_target.is_some_and(|id| c.account.id != id) {
+                return false;
+            }
             let allowed = bound_account.as_ref().is_some_and(|source| {
                 source != &c.account.id
                     && m::rebalance_target_base_for(inputs, source, c, key.map(group))
@@ -1058,7 +1116,7 @@ fn select_ranked(
         .filter(|entry| entry.1.gate)
         .map(|entry| (entry.0, &entry.1))
         .collect();
-    let chosen = if !gated.is_empty() {
+    let compare_room = if !gated.is_empty() {
         prefer_pacing_and_evidence(&mut gated, inputs, rejections);
         prefer(&mut gated, preference);
         prefer_root_hint(&mut gated, hinted_account);
@@ -1095,11 +1153,68 @@ fn select_ranked(
             m::compare_gated(inputs, &a.account.id, x, &b.account.id, y, anchor)
                 .expect("validated native account order")
         });
-        // Resolve the legacy order first. An unmeasured winner keeps exactly
-        // that result; otherwise compare measured absolute room. Mixing a
-        // token comparator with percent pairwise would be non-transitive.
-        let legacy = gated.first().copied();
-        if !use_shadow && legacy.is_some_and(|(_, metric)| metric.remaining_tokens.is_some()) {
+        !use_shadow
+    } else {
+        // 모든 계정이 배정 권장선을 넘었어도 새 대화에는 같은 절대량 기준을 쓴다.
+        // 기존 대화의 이동과 측정치가 없는 경우는 기존 순서를 유지한다.
+        gated = partition.iter().map(|entry| (entry.0, &entry.1)).collect();
+        prefer_pacing_and_evidence(&mut gated, inputs, rejections);
+        prefer(&mut gated, preference);
+        prefer_root_hint(&mut gated, hinted_account);
+        gated.sort_by(|(a, x), (b, y)| {
+            x.usage
+                .total_cmp(&y.usage)
+                .then_with(|| account_cmp(inputs, &a.account.id, &b.account.id))
+        });
+        matches!(reason, SelectionLabel::New)
+    };
+    // 수동 배정, 대화 복귀, 강제 이동은 건드리지 않는다. 기존 보호와 분산 검사를 통과한
+    // 후보 중 마감이 같은 경우에만 남은 절대량으로 순위를 다시 정한다.
+    if matches!(reason, SelectionLabel::New)
+        && bound_account.is_none()
+        && parent.is_none()
+        && pinned.is_none()
+        && s.root_hint.is_none()
+        && !model_move
+        && preference.is_none_or(|p| p.account.is_none() && p.coverage.is_none())
+    {
+        if let Some(deadline) = gated
+            .iter()
+            .filter_map(|(row, _)| s.metrics.boost_deadlines.get(&row.account.id))
+            .filter(|d| **d > now)
+            .min()
+        {
+            gated.retain(|(row, _)| {
+                s.metrics.boost_deadlines.get(&row.account.id) == Some(deadline)
+            });
+        } else if gated.len() > 1 && !s.metrics.boost_runout.is_empty() {
+            // 마감 전 소진되고 오차 구간까지 확실히 앞서는 계정만 한 번 제외한다.
+            let first = gated
+                .iter()
+                .find(|(row, _)| {
+                    let Some((_, hi, true)) = s.metrics.boost_runout.get(&row.account.id) else {
+                        return false;
+                    };
+                    gated.iter().all(|(other, _)| {
+                        other.account.id == row.account.id
+                            || s.metrics
+                                .boost_runout
+                                .get(&other.account.id)
+                                .is_some_and(|(lo, _, _)| hi < lo)
+                    })
+                })
+                .map(|(row, _)| row.account.id.clone());
+            if let Some(id) = first {
+                gated.retain(|(row, _)| row.account.id != id);
+            }
+        }
+    }
+    // Resolve the legacy order first. An unmeasured winner keeps exactly
+    // that result; otherwise compare measured absolute room. Mixing a
+    // token comparator with percent pairwise would be non-transitive.
+    let legacy = gated.first().copied();
+    let chosen =
+        if compare_room && legacy.is_some_and(|(_, metric)| metric.remaining_tokens.is_some()) {
             gated
                 .iter()
                 .copied()
@@ -1118,23 +1233,7 @@ fn select_ranked(
                 .map(|(candidate, _)| candidate)
         } else {
             legacy.map(|(candidate, _)| candidate)
-        }
-    } else {
-        // Step 5: only when this set has no passing gate, apply its own
-        // pacing/cap ordering and then choose the most headroom.
-        let mut fallback: Vec<_> = partition.iter().map(|entry| (entry.0, &entry.1)).collect();
-        prefer_pacing_and_evidence(&mut fallback, inputs, rejections);
-        prefer(&mut fallback, preference);
-        prefer_root_hint(&mut fallback, hinted_account);
-        fallback
-            .iter()
-            .min_by(|(a, x), (b, y)| {
-                x.usage
-                    .total_cmp(&y.usage)
-                    .then_with(|| account_cmp(inputs, &a.account.id, &b.account.id))
-            })
-            .map(|(candidate, _)| *candidate)
-    };
+        };
     (
         chosen.map_or(SelectionChoice::None, |c| SelectionChoice::Selected {
             account: c.account.id.clone(),

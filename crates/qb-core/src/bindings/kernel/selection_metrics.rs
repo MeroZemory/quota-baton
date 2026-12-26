@@ -17,6 +17,13 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricInputs {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) boost_deadlines: BTreeMap<String, DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) boost_moves: BTreeMap<String, bool>,
+    /// 소진 예상 초의 하한·상한과 일반 배정 시 소진 시간 비교 가능 여부. 판정은 최종 후보끼리만 한다.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) boost_runout: BTreeMap<String, (i64, i64, bool)>,
     /// Raw measured intervals, never a plan multiplier or a scored answer.
     /// None is an unrecorded legacy readset, not known-empty measurements.
     #[serde(default, skip_serializing_if = "Option::is_none")]

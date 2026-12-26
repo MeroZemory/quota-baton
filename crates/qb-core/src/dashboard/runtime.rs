@@ -916,6 +916,15 @@ impl Runtime {
     }
 
     /// Observation-only read. Selection must never wait on dashboard activity.
+    pub(crate) fn try_count_change(&self, id: &str) -> Result<crate::bindings::CountChange, ()> {
+        self.bindings
+            .try_lock()
+            .map_err(|_| ())?
+            .upgrade()
+            .ok_or(())?
+            .try_count_change(id)
+    }
+
     pub(crate) fn try_placement_usage_forecast(
         &self,
         id: &str,

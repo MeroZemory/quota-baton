@@ -472,10 +472,10 @@ async fn current_account(
             bound.as_deref(),
             &|id| state.accounts.outside_protected(id),
             &|account| {
-                account.reserve_eligible_at(
-                    state.observability.quota_snapshot(&account.id).as_ref(),
-                    chrono::Utc::now(),
-                )
+                state
+                    .accounts
+                    .effective_reserve_block(account, chrono::Utc::now())
+                    .is_none()
             },
         )
     })
@@ -713,8 +713,10 @@ pub(super) async fn relay(state: Arc<RelayState>, request: Request) -> Response 
                 .filter_map(|a| {
                     let a = store.read_account_unlocked(&a.id).ok()?;
                     if !eligible(&a)
-                        || !a.reserve_eligible_at(
-                            obs.quota_snapshot(&a.id).as_ref(),
+                        || !crate::account_runtime::quota_policy::eligible(
+                            &store,
+                            &obs,
+                            &a,
                             chrono::Utc::now(),
                         )
                     {

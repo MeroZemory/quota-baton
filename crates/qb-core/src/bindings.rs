@@ -518,6 +518,8 @@ struct Data {
     accounts: BTreeMap<String, AccountIndex>,
     // Memory-only history, including accounts whose last binding was removed.
     count_changes: BTreeMap<String, DateTime<Utc>>,
+    // 한 건 배정 직후의 전송 재검사에만 직전 변경 시각을 함께 쓴다.
+    before_single_add: BTreeMap<String, Option<DateTime<Utc>>>,
     count_change_order: BTreeSet<(DateTime<Utc>, String)>,
     count_before: BTreeMap<String, usize>,
     // prune starts launch mutations; commit_binding also supplies its own clock.
@@ -525,6 +527,29 @@ struct Data {
     defer_count_changes: bool,
     dirty: bool,
     revision: u64,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct CountChange {
+    latest: Option<DateTime<Utc>>,
+    before_add: Option<Option<DateTime<Utc>>>,
+}
+impl CountChange {
+    pub(crate) fn for_observation(
+        self,
+        at: DateTime<Utc>,
+        already_assigned: bool,
+    ) -> Result<Option<DateTime<Utc>>, ()> {
+        if self.latest.is_some_and(|t| t > at) {
+            if already_assigned
+                && let Some(previous) = self.before_add
+                && previous.is_none_or(|t| t <= at)
+            {
+                return Ok(previous);
+            }
+            return Err(());
+        }
+        Ok(self.latest)
+    }
 }
 impl Data {
     fn count_before_change(&mut self, id: &str) {
@@ -541,6 +566,16 @@ impl Data {
             if before == self.accounts.get(&id).map_or(0, |a| a.count) {
                 continue;
             }
+            if self
+                .accounts
+                .get(&id)
+                .is_some_and(|a| a.count == before.saturating_add(1))
+            {
+                self.before_single_add
+                    .insert(id.clone(), self.count_changes.get(&id).copied());
+            } else {
+                self.before_single_add.remove(&id);
+            }
             if let Some(old) = self.count_changes.insert(id.clone(), now) {
                 self.count_change_order.remove(&(old, id.clone()));
             }
@@ -549,6 +584,7 @@ impl Data {
         while self.count_changes.len() > COUNT_CHANGE_CAPACITY {
             if let Some((_, id)) = self.count_change_order.pop_first() {
                 self.count_changes.remove(&id);
+                self.before_single_add.remove(&id);
             }
         }
     }
@@ -570,6 +606,8 @@ impl Data {
 }
 #[derive(Clone)]
 pub(crate) struct SpreadThresholds {
+    pub(crate) codex_reset_at: i64,
+    pub(crate) claude_reset_at: i64,
     pub(crate) weekly: (f64, f64),
     pub(crate) default: usize,
     overrides: BTreeMap<String, usize>,
@@ -583,6 +621,7 @@ impl SpreadThresholds {
 
 pub struct BindingTable {
     pub policies: crate::routing::PolicyStore,
+    pub(crate) boost_poller: std::sync::OnceLock<std::sync::Weak<crate::quota::UsagePoller>>,
     path: PathBuf,
     config: RoutingConfig,
     thresholds: Mutex<SpreadThresholds>,
@@ -1509,9 +1548,12 @@ impl BindingTable {
             placement_shadow::Summary::load(&path.with_file_name("placement-shadow.json"));
         let table = Arc::new(Self {
             policies,
+            boost_poller: Default::default(),
             path,
             thresholds: Mutex::new(SpreadThresholds {
                 default: config.spread_threshold,
+                codex_reset_at: config.codex_reset_at,
+                claude_reset_at: config.claude_reset_at,
                 weekly: (config.gate_weekly_pct, config.gate_weekly_near_reset_pct),
                 overrides: BTreeMap::new(),
             }),
@@ -1754,6 +1796,14 @@ impl BindingTable {
     /// Last committed change to account_stats(id).0, including changes back to
     /// an earlier count. Read-only: does not prune or acknowledge the change.
     /// History starts cold on restart and retains the latest bounded records.
+    pub(crate) fn try_count_change(&self, id: &str) -> Result<CountChange, ()> {
+        let d = self.data.try_lock().map_err(|_| ())?;
+        Ok(CountChange {
+            latest: d.count_changes.get(id).copied(),
+            before_add: d.before_single_add.get(id).copied(),
+        })
+    }
+
     pub fn account_count_changed_at(&self, id: &str) -> Option<DateTime<Utc>> {
         self.data
             .lock()
@@ -1806,13 +1856,15 @@ impl BindingTable {
         default: Option<usize>,
         overrides: impl IntoIterator<Item = (&'a str, Option<usize>)>,
     ) -> SpreadThresholds {
-        self.set_routing_thresholds(default, None, overrides)
+        self.set_routing_thresholds(default, None, None, None, overrides)
     }
 
     pub(crate) fn set_routing_thresholds<'a>(
         &self,
         default: Option<usize>,
         weekly: Option<(f64, f64)>,
+        codex_reset_at: Option<i64>,
+        claude_reset_at: Option<i64>,
         overrides: impl IntoIterator<Item = (&'a str, Option<usize>)>,
     ) -> SpreadThresholds {
         let _mutation = self.mutations.lock().unwrap_or_else(|e| e.into_inner());
@@ -1822,6 +1874,12 @@ impl BindingTable {
         }
         if let Some(pair) = weekly {
             thresholds.weekly = pair;
+        }
+        if let Some(at) = codex_reset_at {
+            thresholds.codex_reset_at = at;
+        }
+        if let Some(at) = claude_reset_at {
+            thresholds.claude_reset_at = at;
         }
         for (id, threshold) in overrides {
             if let Some(threshold) = threshold {
@@ -2221,6 +2279,27 @@ impl BindingTable {
     pub fn take_unknown_cost_skips(&self) -> usize {
         self.unknown_cost_skips.swap(0, Ordering::Relaxed)
     }
+    // 화면에도 배정 시점과 같은 진행 중 요청 및 미반영 배정량을 반영한다.
+    pub(crate) fn capacity_allowances(&self, id: &str, quota: &Value) -> BTreeMap<String, f64> {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = d.pending.get(id).copied().unwrap_or_default();
+        let mut state = d.placements.get(id).cloned().unwrap_or_default();
+        state.observe(quota);
+        quota["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                let name = w["name"].as_str()?;
+                Some((
+                    name.to_owned(),
+                    self.config.inflight_allowance_pct * pending as f64
+                        + self.config.placement_allowance_pct * state.charge_count(name) as f64,
+                ))
+            })
+            .collect()
+    }
+
     pub fn pending_count(&self, id: &str) -> usize {
         self.data
             .lock()
@@ -3354,6 +3433,7 @@ impl BindingTable {
         // the decoded default: a flush may already own an older snapshot.
         next.revision = d.revision;
         next.count_changes = std::mem::take(&mut d.count_changes);
+        next.before_single_add = std::mem::take(&mut d.before_single_add);
         next.count_change_order = std::mem::take(&mut d.count_change_order);
         next.count_before = d
             .accounts
@@ -6732,6 +6812,57 @@ mod tests {
         };
         assert_eq!(account, id);
         drop(lease);
+    }
+
+    #[test]
+    fn soft_reserve_recheck_allows_one_admitted_turn_but_not_a_second_placement() {
+        let (dir, t) = table();
+        let store = crate::accounts::AccountStore::acquire(dir.path()).unwrap();
+        let obs = crate::observability::Observability::new(dir.path(), None).unwrap();
+        let id = "cl-123abc";
+        let mut a = candidate(id, 85.0, 8, 1).account;
+        a.reserve_5h = 15;
+        a.reserve_7d = 15;
+        store.set_quota_policy(
+            id,
+            crate::config::QuotaPolicy {
+                soft_5h: true,
+                ..Default::default()
+            },
+        );
+        let at = Utc::now() - Delta::minutes(1);
+        let reset = at + Delta::minutes(10);
+        for i in 0..=4 {
+            obs.dashboard().observe_usage_forecast(
+                id,
+                "5h",
+                81.0 + i as f64,
+                Some(reset),
+                at - Delta::minutes(40 - i * 10),
+            );
+        }
+        let snapshot = serde_json::json!({"windows":[{"name":"5h","observed_at":at,"reset_at":reset,"used_pct":85.0}]});
+        let project = |admitted| {
+            let mut effective = a.clone();
+            crate::account_runtime::quota_policy::project_at(
+                &store,
+                &obs,
+                &mut effective,
+                Some(&snapshot),
+                Utc::now(),
+                admitted,
+                |id| t.try_count_change(id),
+            );
+            assert_eq!(effective.reserve_7d, 15);
+            effective.reserve_5h
+        };
+        assert_eq!(project(false), 0);
+        count_change_place(&t, "claude:one", id, at + Delta::seconds(10));
+        assert_eq!(project(true), 0);
+        assert_eq!(project(false), 15);
+        count_change_place(&t, "claude:two", id, at + Delta::seconds(20));
+        assert_eq!(project(true), 15);
+        assert_eq!(a.reserve_5h, 15);
     }
 
     #[test]

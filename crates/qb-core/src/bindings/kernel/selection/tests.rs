@@ -175,6 +175,149 @@ fn r21_measured_room_changes_only_measured_placement_and_replays_raw_facts() {
         record.actual
     );
     assert_eq!(serde_json::to_value(&inputs).unwrap(), before);
+    let mut fallback = inputs.clone();
+    fallback
+        .selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .config
+        .gate_weekly_pct = 1.0;
+    fallback
+        .selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .config
+        .gate_weekly_near_reset_pct = 1.0;
+    assert_eq!(chosen(&fallback).choice, weighted.choice);
+    let mut done = inputs.clone();
+    let metrics = &mut done.selection.as_mut().unwrap().metrics;
+    metrics
+        .boost_runout
+        .insert("capacity-b".into(), (100, 150, true));
+    assert_eq!(chosen(&done).choice, weighted.choice);
+    for (lower, expected) in [
+        (90, &weighted.choice),
+        (150, &weighted.choice),
+        (151, &legacy.choice),
+    ] {
+        done.selection
+            .as_mut()
+            .unwrap()
+            .metrics
+            .boost_runout
+            .insert("capacity-a".into(), (lower, 300, false));
+        let decision = chosen(&done);
+        assert_eq!(&decision.choice, expected);
+        let record = crate::bindings::permit_tape::selection::capture(&done, &decision, |_, id| {
+            format!("anon-{id}")
+        })
+        .unwrap();
+        assert_eq!(
+            crate::bindings::permit_tape::selection::replay(&record).unwrap(),
+            record.actual
+        );
+    }
+    done.selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .boost_runout
+        .get_mut("capacity-b")
+        .unwrap()
+        .2 = false;
+    assert_eq!(chosen(&done).choice, weighted.choice);
+    done.selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .boost_runout
+        .get_mut("capacity-b")
+        .unwrap()
+        .2 = true;
+    done.selection.as_mut().unwrap().candidates[0]
+        .account
+        .reserve_7d = 100;
+    assert_eq!(chosen(&done).choice, weighted.choice);
+    let mut priority = inputs.clone();
+    let earlier = now + chrono::Duration::minutes(5);
+    let later = now + chrono::Duration::minutes(20);
+    priority.selection.as_mut().unwrap().metrics.boost_deadlines =
+        BTreeMap::from([("capacity-a".into(), earlier), ("capacity-b".into(), later)]);
+    // 공통 시각이 같을 때에는 이전의 절대량 비교를 유지한다.
+    let mut shared = priority.clone();
+    shared
+        .selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .boost_deadlines
+        .insert("capacity-b".into(), earlier);
+    assert_eq!(chosen(&shared).choice, weighted.choice);
+    // 더 빨리 소진되는 쪽은 공통 마감 우선 후보에서 빠진다.
+    shared
+        .selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .boost_deadlines
+        .remove("capacity-b");
+    assert_eq!(chosen(&shared).choice, legacy.choice);
+    let decision = chosen(&priority);
+    assert_eq!(decision.choice, legacy.choice);
+    let tape = crate::bindings::permit_tape::selection::capture(&priority, &decision, |_, id| {
+        format!("anon-{id}")
+    })
+    .unwrap();
+    assert_eq!(
+        crate::bindings::permit_tape::selection::replay(&tape).unwrap(),
+        tape.actual
+    );
+    priority.selection.as_mut().unwrap().candidates[0]
+        .account
+        .reserve_5h = 100;
+    assert_eq!(chosen(&priority).choice, weighted.choice);
+    priority.selection.as_mut().unwrap().candidates[0]
+        .account
+        .reserve_5h = 0;
+    priority
+        .selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .boost_deadlines
+        .insert("capacity-a".into(), now);
+    assert_eq!(chosen(&priority).choice, weighted.choice);
+    // 비율은 같고 B의 1%p당 처리량은 2배다. B가 50%를 남기면
+    // A 80×100 > B 30×200이다. 어느 한도가 병목이든 A가 이긴다.
+    let mut reserved = inputs.clone();
+    reserved
+        .selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .capacity
+        .as_mut()
+        .unwrap()
+        .insert(rows[1].account.id.clone(), measured(&rows[1], 200, 3));
+    assert_eq!(chosen(&reserved).choice, weighted.choice);
+    for (five, week) in [(50, 0), (0, 50)] {
+        let b = &mut reserved.selection.as_mut().unwrap().candidates[1].account;
+        b.reserve_5h = five;
+        b.reserve_7d = week;
+        let decision = chosen(&reserved);
+        assert_eq!(decision.choice, legacy.choice);
+        let captured =
+            crate::bindings::permit_tape::selection::capture(&reserved, &decision, |_, id| {
+                id.to_owned()
+            })
+            .unwrap();
+        assert_eq!(
+            crate::bindings::permit_tape::selection::replay(&captured).unwrap(),
+            captured.actual
+        );
+    }
     let mut unrecorded = serde_json::to_value(&record).unwrap();
     unrecorded["inputs"]["selection"]["metrics"]
         .as_object_mut()
@@ -341,6 +484,147 @@ fn compare(table: &BindingTable, data: &Data, case: &Case<'_>) -> SelectionEvalu
         actual.decision.sole_target
     );
     actual
+}
+
+#[test]
+fn boost_existing_only_moves_a_small_unprotected_conversation_to_the_requested_target() {
+    let (_dir, table) = table();
+    let mut rows = rows();
+    let key = "claude:placement-boost";
+    place(&table, key, &rows[..1]);
+    table
+        .policies
+        .set_session(
+            &crate::routing::session_id(key),
+            Some(Settings {
+                mode: Mode::Rebalance,
+                reset_wait_secs: 60,
+                on_5h_limit: On5hLimit::Wait,
+            }),
+            None,
+            Some(&rows[0].account.id),
+        )
+        .unwrap();
+    let now = Utc::now();
+    rows.push(crate::bindings::tests::candidate(
+        "selection-c",
+        1.0,
+        168,
+        5,
+    ));
+    let mut inputs = kernel_shell::selection_snapshot(
+        &table,
+        &table.data.lock().unwrap(),
+        SelectionEntry::Ordered,
+        Provider::Claude,
+        Some(key),
+        None,
+        None,
+        &rows,
+        &rows,
+        None,
+        MoveObservations::untracked(),
+        None,
+        now,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let src = &rows[0].account.id;
+    let dst = &rows[1].account.id;
+    let choose = |i: &DecisionInputs| select(i).unwrap().decision.choice;
+    let selected = |id: &String| SelectionChoice::Selected {
+        account: id.clone(),
+    };
+    let s = inputs.selection.as_mut().unwrap();
+    s.last_request_bytes.insert(key.into(), 1234);
+    s.unknown_cost.remove(key);
+    s.metrics
+        .boost_deadlines
+        .insert(dst.clone(), now + chrono::Duration::minutes(5));
+    assert_eq!(choose(&inputs), selected(src));
+    inputs
+        .selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .boost_moves
+        .insert(dst.clone(), true);
+    assert_eq!(choose(&inputs), selected(dst));
+    let mut shared = inputs.clone();
+    let common = now.timestamp() + 3600;
+    let s = shared.selection.as_mut().unwrap();
+    s.metrics.config.codex_reset_at = common;
+    s.metrics
+        .boost_deadlines
+        .insert(src.clone(), DateTime::from_timestamp(common, 0).unwrap());
+    assert_eq!(choose(&shared), selected(src));
+    shared
+        .selection
+        .as_mut()
+        .unwrap()
+        .metrics
+        .config
+        .claude_reset_at = common;
+    assert_eq!(choose(&shared), selected(dst));
+    shared.selection.as_mut().unwrap().provider = Provider::Codex;
+    for row in &mut shared.selection.as_mut().unwrap().candidates {
+        row.account.provider = Provider::Codex;
+    }
+    assert_eq!(choose(&shared), selected(dst));
+    let decision = select(&inputs).unwrap().decision;
+    let tape = crate::bindings::permit_tape::selection::capture(&inputs, &decision, |_, id| {
+        id.replace(':', "_")
+    })
+    .unwrap();
+    assert_eq!(
+        crate::bindings::permit_tape::selection::replay(&tape).unwrap(),
+        tape.actual
+    );
+    for too_large in [false, true] {
+        let mut cold = inputs.clone();
+        let s = cold.selection.as_mut().unwrap();
+        s.metrics.config.rebalance_idle_secs = 0;
+        s.metrics.thresholds.insert(src.clone(), 1);
+        s.metrics.thresholds.insert(dst.clone(), 32);
+        s.candidates.truncate(2);
+        if too_large {
+            s.last_request_bytes.insert(key.into(), 1_048_576);
+        } else {
+            s.metrics.boost_moves.insert(dst.clone(), false);
+        }
+        assert_eq!(
+            choose(&cold),
+            selected(src),
+            "ordinary cold movement bypassed boost limits"
+        );
+    }
+    for variant in 0..6 {
+        let mut frozen = inputs.clone();
+        let s = frozen.selection.as_mut().unwrap();
+        match variant {
+            0 => {
+                s.last_request_bytes.insert(key.into(), 524_289);
+            }
+            1 => {
+                s.affinity.pins.insert(key.into());
+            }
+            2 => {
+                s.affinity.active.insert(key.into());
+            }
+            3 => {
+                s.metrics.boost_deadlines.insert(dst.clone(), now);
+            }
+            4 => {
+                s.candidates[1].account.reserve_5h = 100;
+            }
+            _ => {
+                s.metrics.pacing.insert(dst.clone(), true);
+            }
+        }
+        assert_eq!(choose(&frozen), selected(src), "variant {variant}");
+    }
 }
 
 #[test]

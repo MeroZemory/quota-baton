@@ -92,6 +92,8 @@ impl LimitText {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_policy: Option<crate::config::QuotaPolicy>,
     #[serde(deserialize_with = "deserialize_spread")]
     pub spread_threshold: Option<usize>,
 }
@@ -117,6 +119,10 @@ pub struct SettingsSnapshot {
     pub private_names: bool,
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
+    #[serde(default)]
+    pub codex_reset_at: i64,
+    #[serde(default)]
+    pub claude_reset_at: i64,
     pub gate_weekly_pct: f64,
     pub gate_weekly_near_reset_pct: f64,
     pub gate_weekly_pct_max: f64,
@@ -131,6 +137,10 @@ pub struct SettingsSnapshot {
 pub struct RuntimeSettings {
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_reset_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_reset_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_weekly_pct: Option<f64>,
     pub account_spread_thresholds: BTreeMap<String, usize>,
@@ -150,6 +160,8 @@ pub struct SettingsPatch {
     pub private_names: Option<bool>,
     pub burst_new_sessions: Option<u32>,
     pub spread_threshold: Option<usize>,
+    pub codex_reset_at: Option<i64>,
+    pub claude_reset_at: Option<i64>,
     pub gate_weekly_pct: Option<f64>,
     #[serde(default)]
     pub accounts: BTreeMap<String, AccountSettings>,
@@ -227,6 +239,8 @@ pub(crate) fn read_snapshot(
         private_names: config.tray.private_names,
         burst_new_sessions: config.tray.burst_new_sessions,
         spread_threshold: config.routing.spread_threshold,
+        codex_reset_at: config.routing.codex_reset_at,
+        claude_reset_at: config.routing.claude_reset_at,
         gate_weekly_pct: config.routing.gate_weekly_pct,
         gate_weekly_near_reset_pct: config.routing.gate_weekly_near_reset_pct,
         gate_weekly_pct_max,
@@ -237,7 +251,13 @@ pub(crate) fn read_snapshot(
                     .accounts
                     .get(id)
                     .and_then(|account| account.spread_threshold);
-                (id.clone(), AccountSettings { spread_threshold })
+                (
+                    id.clone(),
+                    AccountSettings {
+                        spread_threshold,
+                        quota_policy: config.accounts.get(id).and_then(|a| a.quota_policy),
+                    },
+                )
             })
             .collect(),
         runtime: None,
@@ -285,7 +305,8 @@ pub(crate) fn prepare_edit(
         return Err(SettingsError::Invalid);
     }
     for (id, account) in &patch.accounts {
-        if !snapshot.accounts.contains_key(id)
+        if account.quota_policy.is_some()
+            || !snapshot.accounts.contains_key(id)
             || account
                 .spread_threshold
                 .is_some_and(|v| v == 0 || i64::try_from(v).is_err())
@@ -353,6 +374,26 @@ pub(crate) fn prepare_edit(
         );
         snapshot.spread_threshold = threshold;
     }
+    for (key, at, saved) in [
+        (
+            "codex_reset_at",
+            patch.codex_reset_at,
+            &mut snapshot.codex_reset_at,
+        ),
+        (
+            "claude_reset_at",
+            patch.claude_reset_at,
+            &mut snapshot.claude_reset_at,
+        ),
+    ] {
+        let Some(at) = at else { continue };
+        let now = chrono::Utc::now().timestamp();
+        if at != 0 && (at <= now || at > now + 366 * 86400) {
+            return Err(SettingsError::Invalid);
+        }
+        put(table(doc.as_table_mut(), "routing")?, key, Value::from(at));
+        *saved = at;
+    }
     if let Some(pct) = patch.gate_weekly_pct {
         put(
             table(doc.as_table_mut(), "routing")?,
@@ -404,7 +445,11 @@ pub(crate) fn prepare_edit(
                 }
             }
         }
-        snapshot.accounts.insert(id.clone(), account.clone());
+        snapshot
+            .accounts
+            .get_mut(id)
+            .ok_or(SettingsError::Invalid)?
+            .spread_threshold = account.spread_threshold;
     }
     let updated = doc.to_string();
     // Validate the candidate with the same parser startup uses. An inline or
@@ -438,6 +483,12 @@ pub(crate) fn prepare_edit(
         || patch
             .spread_threshold
             .is_some_and(|threshold| threshold != candidate.routing.spread_threshold)
+        || patch
+            .codex_reset_at
+            .is_some_and(|at| at != candidate.routing.codex_reset_at)
+        || patch
+            .claude_reset_at
+            .is_some_and(|at| at != candidate.routing.claude_reset_at)
         || patch.gate_weekly_pct.is_some_and(|pct| {
             pct != candidate.routing.gate_weekly_pct
                 || candidate.routing.gate_weekly_near_reset_pct != snapshot.gate_weekly_pct_max
@@ -473,12 +524,15 @@ mod tests {
             private_names: false,
             burst_new_sessions: 30,
             spread_threshold: config.routing.spread_threshold,
+            codex_reset_at: config.routing.codex_reset_at,
+            claude_reset_at: config.routing.claude_reset_at,
             gate_weekly_pct: config.routing.gate_weekly_pct,
             gate_weekly_near_reset_pct: config.routing.gate_weekly_near_reset_pct,
             gate_weekly_pct_max,
             accounts: BTreeMap::from([(
                 "synthetic".into(),
                 AccountSettings {
+                    quota_policy: None,
                     spread_threshold: Some(4),
                 },
             )]),
@@ -562,6 +616,58 @@ mod tests {
             assert_eq!(std::fs::read_to_string(outside).unwrap(), external);
         }
         drop(store);
+    }
+
+    #[test]
+    fn codex_reset_validates_only_explicit_changes() {
+        let original = "[routing]\ncodex_reset_at = 1\n";
+        let state = snapshot(original);
+        let mut patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": state.revision, "spread_threshold": 8
+        }))
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for at in [
+            None,
+            Some(0),
+            Some(now + 3600),
+            Some(now),
+            Some(now + 367 * 86400),
+        ] {
+            patch.codex_reset_at = at;
+            let result = prepare_edit(Some(original), state.clone(), &patch, &BTreeMap::new());
+            if matches!(at, Some(t) if t == now || t > now+366*86400) {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().1.codex_reset_at, at.unwrap_or(1));
+            }
+        }
+    }
+
+    #[test]
+    fn claude_reset_validates_only_explicit_changes() {
+        let original = "[routing]\nclaude_reset_at = 1\n";
+        let state = snapshot(original);
+        let mut patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision": state.revision, "spread_threshold": 8
+        }))
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for at in [
+            None,
+            Some(0),
+            Some(now + 3600),
+            Some(now),
+            Some(now + 367 * 86400),
+        ] {
+            patch.claude_reset_at = at;
+            let result = prepare_edit(Some(original), state.clone(), &patch, &BTreeMap::new());
+            if matches!(at, Some(t) if t == now || t > now+366*86400) {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().1.claude_reset_at, at.unwrap_or(1));
+            }
+        }
     }
 
     #[test]

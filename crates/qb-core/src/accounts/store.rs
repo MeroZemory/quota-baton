@@ -81,6 +81,7 @@ pub struct AccountStore {
     pre_mutation: Mutex<Option<PreMutationHook>>,
     selection: Arc<selection::SelectionOwner>,
     lease: Mutex<Option<Lease>>,
+    policies: Mutex<std::collections::BTreeMap<String, crate::config::QuotaPolicy>>,
     writes_stopped: AtomicBool,
 }
 
@@ -143,6 +144,35 @@ impl AccountStore {
         self.dir.parent().expect("account store has a home")
     }
 
+    pub(crate) fn set_quota_policy(&self, id: &str, policy: crate::config::QuotaPolicy) {
+        self.policies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.into(), policy);
+    }
+
+    pub(crate) fn flexible_accounts(&self) -> Vec<String> {
+        self.policies
+            .lock()
+            .map(|policies| {
+                policies
+                    .iter()
+                    .filter(|(_, p)| p.soft_5h || p.soft_7d)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn quota_policy(&self, id: &str) -> crate::config::QuotaPolicy {
+        self.policies
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id).copied())
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn write_settings_unlocked(
         &self,
         account: &Account,
@@ -150,6 +180,7 @@ impl AccountStore {
         allow_credits: Option<bool>,
         reserve_5h: Option<u8>,
         reserve_7d: Option<u8>,
+        policy: Option<crate::config::QuotaPolicy>,
         previous: Option<&str>,
     ) -> Result<String, StoreError> {
         let id = &account.id;
@@ -170,6 +201,15 @@ impl AccountStore {
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
             .as_table_like_mut()
             .ok_or(StoreError::InvalidData)?;
+        if let Some(p) = policy {
+            let mut v = toml_edit::InlineTable::new();
+            v.insert("soft_5h", p.soft_5h.into());
+            v.insert("soft_7d", p.soft_7d.into());
+            v.insert("boost_expiry", p.boost_expiry.into());
+            v.insert("boost_existing", p.boost_existing.into());
+            v.insert("boost_until", p.boost_until.into());
+            settings.insert("quota_policy", toml_edit::value(v));
+        }
         // A new TOML section activates defaults for all other account settings
         // on startup. Persist pre-existing metadata for the unspecified fields.
         let drain = drain.or_else(|| (new_section && account.drain).then_some(true));
@@ -290,6 +330,7 @@ impl AccountStore {
             pre_mutation: Mutex::new(None),
             selection: Arc::new(selection::SelectionOwner::default()),
             lease: Mutex::new(Some(lease)),
+            policies: Mutex::new(Default::default()),
             writes_stopped: AtomicBool::new(false),
         };
         // Validate durable fences before any runtime job can read credentials.
@@ -531,6 +572,7 @@ impl AccountStore {
             reserve_5h,
             reserve_7d,
             None,
+            None,
             update,
         )
     }
@@ -543,6 +585,7 @@ impl AccountStore {
         allow_credits: Option<bool>,
         reserve_5h: Option<u8>,
         reserve_7d: Option<u8>,
+        policy: Option<crate::config::QuotaPolicy>,
         expected_revision: Option<&str>,
         update: impl FnOnce(&mut Account),
     ) -> Result<Account, StoreError> {
@@ -550,6 +593,16 @@ impl AccountStore {
             return Err(StoreError::InvalidData);
         }
         let _guard = self.transaction()?;
+        if policy.is_some_and(|p| {
+            expected_revision.is_none()
+                || reserve_5h.is_none()
+                || reserve_7d.is_none()
+                || p.boost_until < 0
+                || (p.boost_expiry && p.boost_until != 0)
+                || p.boost_until > chrono::Utc::now().timestamp() + 366 * 86400
+        }) {
+            return Err(StoreError::InvalidData);
+        }
         let checked = if let Some(expected) = expected_revision {
             let previous =
                 crate::settings_live::checked_read(self.home()).map_err(|_| StoreError::Io)?;
@@ -584,10 +637,16 @@ impl AccountStore {
                 allow_credits,
                 reserve_5h,
                 reserve_7d,
+                policy,
                 previous.as_deref(),
             )?;
             return match self.update_metadata_unlocked(id, update) {
-                Ok(account) => Ok(account),
+                Ok(account) => {
+                    if let Some(p) = policy {
+                        self.set_quota_policy(id, p);
+                    }
+                    Ok(account)
+                }
                 Err(error) => {
                     let path = self.home().join("config.toml");
                     if crate::settings_live::checked_read(self.home())
@@ -988,12 +1047,14 @@ impl AccountStore {
             previous_receipt.cloned()
         };
         let mut updated = account.clone();
+        let mut restored_policy = None;
         if old.is_none() {
             let config =
                 crate::config::Config::load(self.home()).map_err(|_| StoreError::InvalidData)?;
             if let Some(settings) = config.accounts.get(&account.id) {
                 updated.reserve_5h = settings.reserve_5h;
                 updated.reserve_7d = settings.reserve_7d;
+                restored_policy = settings.quota_policy;
             }
         }
         let adopting = old.as_ref().is_some_and(|old| {
@@ -1062,6 +1123,9 @@ impl AccountStore {
         };
         let bytes = serde_json::to_vec_pretty(&record).map_err(|_| StoreError::InvalidData)?;
         self.atomic_write(&self.path(&account.id)?, &bytes)?;
+        if let Some(policy) = restored_policy {
+            self.set_quota_policy(&account.id, policy);
+        }
         self.notify(
             &updated,
             old.as_ref()
@@ -1300,7 +1364,13 @@ impl AccountStore {
             self.complete_takeover_journal_unlocked(id, receipt)?;
         }
         match fs::remove_file(path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.policies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                Ok(())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(DeleteError::NotFound)
             }
@@ -2182,6 +2252,7 @@ mod tests {
             pre_mutation: Mutex::new(None),
             selection: Arc::new(selection::SelectionOwner::default()),
             lease: Mutex::new(None),
+            policies: Mutex::new(Default::default()),
             writes_stopped: AtomicBool::new(false),
         };
         // Keep the no-config settings fixtures after native protector setup.
@@ -2498,7 +2569,7 @@ mod tests {
         let account = super::super::health::tests::fixture();
         qb_testkit::fixture::write_private(
             store.home().join("config.toml"),
-            format!("[accounts.{}]\nreserve_5h=25\nreserve_7d=75\n", account.id).as_bytes(),
+            format!("[accounts.{}]\nreserve_5h=25\nreserve_7d=75\nquota_policy={{soft_5h=true,soft_7d=false,boost_expiry=true,boost_until=0}}\n", account.id).as_bytes(),
         )
         .unwrap();
         let tokens = Tokens {
@@ -2508,6 +2579,9 @@ mod tests {
         };
         let saved = store.save(&account, &tokens, None).unwrap();
         assert_eq!((saved.reserve_5h, saved.reserve_7d), (25, 75));
+        assert!(
+            store.quota_policy(&account.id).soft_5h && store.quota_policy(&account.id).boost_expiry
+        );
         let replaced = store.save(&saved, &tokens, Some(saved.generation)).unwrap();
         assert_eq!((replaced.reserve_5h, replaced.reserve_7d), (25, 75));
     }
@@ -2580,6 +2654,7 @@ mod tests {
                 None,
                 Some(15),
                 None,
+                None,
                 Some(&revision),
                 |a| a.reserve_5h = 15,
             )
@@ -2595,6 +2670,7 @@ mod tests {
                 None,
                 None,
                 Some(99),
+                None,
                 None,
                 Some(&revision),
                 |_| panic!("stale mutation")
