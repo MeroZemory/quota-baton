@@ -666,6 +666,75 @@ impl WriteBehind {
         append_rows >= EVENT_CAP * 2 || append_bytes >= INPUT_BYTES
     }
 }
+impl WindowSeries {
+    // 초기화 전후 서로 다른 관측이 교대로 들어올 수 있다. 한 조회 주기 안에
+    // 0에서 직전 사용량으로 돌아온 경우 어느 쪽이 새 회차인지 단정하지 않는다.
+    // 원본과 한도 판정은 보존하고, 이력 조회에만 충돌한 구간을 미확인으로 보낸다.
+    fn readings(
+        &self,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Vec<(DateTime<Utc>, Option<f64>)> {
+        let mut points: Vec<_> = self
+            .points
+            .iter()
+            .take_while(|p| p.at <= now)
+            .map(|p| (p.at, p.used_pct))
+            .collect();
+        let mut i = 1;
+        let mut conflicts = Vec::new();
+        while i + 1 < points.len() {
+            let (at, value) = points[i];
+            let Some(previous) = points[i - 1].1 else {
+                i += 1;
+                continue;
+            };
+            if value != Some(0.)
+                || previous <= 0.
+                || points[i + 1].1 != Some(previous)
+                || points[i + 1].0 - at > Duration::minutes(5)
+            {
+                i += 1;
+                continue;
+            }
+            // 명시적인 회차 경계는 신뢰한다. 이후 같은 값이 계속 확인되면
+            // 그 관측도 보존한다. 다시 0으로 확인되면 그 직전까지만 비운다.
+            let boundary = self.resets.partition_point(|r| *r <= points[i - 1].0);
+            let end = self
+                .resets
+                .get(boundary)
+                .copied()
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            if points[i + 1].0 >= end {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < points.len()
+                && points[j].0 < end
+                && points[j].0 - at <= Duration::minutes(12)
+                && points[j].1.is_some_and(|v| v >= previous)
+            {
+                j += 1;
+            }
+            let returns_to_zero = j < points.len()
+                && points[j].0 < end
+                && points[j].1 == Some(0.)
+                && points[j].0 - at <= Duration::minutes(12);
+            let stop = if returns_to_zero { j } else { i + 1 };
+            conflicts.push(i..stop);
+            i = stop;
+        }
+        for range in conflicts {
+            for point in &mut points[range] {
+                point.1 = None;
+            }
+        }
+        points.retain(|(at, _)| *at >= since);
+        points
+    }
+}
+
 impl UsageHistory {
     pub(super) fn last_window_observation(
         &self,
@@ -734,7 +803,9 @@ impl UsageHistory {
                 if let Some(pct) = w.used_pct {
                     let preceding = series.points.iter().rev().find(|p| p.at <= o.observed_at);
                     if series.last_pct != Some(pct)
-                        || preceding.is_none_or(|p| p.used_pct.is_none())
+                        || preceding.is_none_or(|p| {
+                            p.used_pct.is_none() || o.observed_at - p.at >= Duration::minutes(4)
+                        })
                     {
                         let index = series.points.partition_point(|p| p.at < o.observed_at);
                         let point = Point {
@@ -927,12 +998,7 @@ impl UsageHistory {
                     .iter()
                     .map(|(name, w)| UsageWindowView {
                         name: name.clone(),
-                        points: w
-                            .points
-                            .iter()
-                            .filter(|p| p.at >= since && p.at <= now)
-                            .map(|p| (p.at, p.used_pct))
-                            .collect(),
+                        points: w.readings(since, now),
                         resets: w
                             .resets
                             .iter()
@@ -1307,6 +1373,72 @@ mod tests {
         assert_eq!(h.accounts[&account()].windows.len(), 2);
         assert!(WindowName::try_from(String::from("private-folder")).is_err());
     }
+    #[test]
+    fn usage_same_value_records_real_checks_and_never_fills_silence() {
+        let mut h = UsageHistory::default();
+        for minute in [0, 1, 4, 5, 19] {
+            let at = now() + Duration::minutes(minute);
+            h.observe(observation(at, 70.), at).unwrap();
+        }
+        let view = h.query(24, now() + Duration::minutes(20)).unwrap();
+        assert_eq!(
+            view.accounts[0].windows[0].points,
+            [0, 4, 19].map(|m| (now() + Duration::minutes(m), Some(70.)))
+        );
+    }
+
+    #[test]
+    fn usage_conflicting_rollover_readings_do_not_form_false_dips() {
+        for samples in [
+            vec![(0, 70.), (17967, 0.), (17968, 70.), (18581, 0.)],
+            vec![
+                (0, 94.),
+                (296, 0.),
+                (298, 94.),
+                (299, 0.),
+                (300, 94.),
+                (394, 0.),
+                (395, 94.),
+                (399, 95.),
+                (1013, 0.),
+            ],
+        ] {
+            let mut h = UsageHistory::default();
+            let end = now() + Duration::seconds(samples.last().unwrap().0);
+            for &(offset, used) in &samples {
+                let at = now() + Duration::seconds(offset);
+                h.observe(observation(at, used), at).unwrap();
+            }
+            let original = h.snapshot_json().unwrap();
+            let restored = UsageHistory::restore_json(&original, end).unwrap();
+            let view = restored.query(24, end).unwrap();
+            let points = &view.accounts[0].windows[0].points;
+            assert_eq!(points[0].1, Some(samples[0].1));
+            assert_eq!(points.last().unwrap().1, Some(0.));
+            assert!(points[1..points.len() - 1].iter().all(|p| p.1.is_none()));
+            assert_eq!(restored.snapshot_json().unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn usage_preserves_real_reset_and_distinct_readings() {
+        for (reset, delay, after) in [(true, 1, 70.), (false, 301, 70.), (false, 1, 1.)] {
+            let mut h = UsageHistory::default();
+            let mut first = observation(now(), 70.);
+            let at = now() + Duration::seconds(5);
+            first.window.as_mut().unwrap().reset_at = reset.then_some(at);
+            h.observe(first, now()).unwrap();
+            h.observe(observation(at, 0.), at).unwrap();
+            let end = at + Duration::seconds(delay);
+            h.observe(observation(end, after), end).unwrap();
+            let view = h.query(24, end).unwrap();
+            assert_eq!(
+                view.accounts[0].windows[0].points,
+                [(now(), Some(70.)), (at, Some(0.)), (end, Some(after))]
+            );
+        }
+    }
+
     #[test]
     fn reset_boundary_is_once_and_unknown_instead_of_fabricated_zero() {
         let mut h = UsageHistory::default();
