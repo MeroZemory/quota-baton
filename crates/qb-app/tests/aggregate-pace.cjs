@@ -16,6 +16,52 @@ const pool = (accounts, h = 0, props = {}) => QB.poolPace({
     accounts, settings:{codex_reset_at:h ? (now + h*hour)/1000 : 0}, ...props
 }, "codex", now);
 
+test("계정별 속도는 한도마다 따로 측정하고 관측 구간을 붙인다", () => {
+    const short = win(25, 3, 60, 0, "5h"), long = win(4, 7);
+    const a = acct(short, long);
+    long.observed_at = iso(-1/24);
+    const last = QB.windowPace(a, long, null, now);
+    assert.ok(Math.abs(last.rate - 48/11) < 1e-9);
+    assert.equal(last.span, 27.5 * 60000);
+    assert.equal(QB.windowPace(a, short, null, now).rate, 25);
+    short.pace.recent_rate = 0;
+    assert.equal(QB.windowPace(a, short, null, now).rate, 0);
+    short.pace.recent_rate = null;
+    assert.equal(QB.windowPace(a, short, null, now), null, "회차 평균으로 최근 속도를 대체하지 않는다");
+});
+
+test("장기 한도 소모량만 공급자별 계정분으로 합치고 측정 범위를 보인다", () => {
+    const week = {...acct(win(5, 4), win(45, 1, 50, 0, "5h")), plan:"Pro"};
+    const free = {...acct(win(10, 120, 75, 0, "43200m")), plan:"Free"};
+    const stale = acct({...win(11, 4), stale:true});
+    const claude = {...acct(win(8, 4)), provider:"claude"};
+    const model = acct({...win(9, 4), scope:"model"});
+    const paused = {...acct(win(50, 4)), user_state:"paused"};
+    const shortOnly = acct(win(50, 4, 65, 0, "5h"));
+    const duplicate = acct(win(1, 4), win(2, 4, 10, 0, "10080m"));
+    const accounts = [week, free, stale, claude, model, paused, shortOnly, duplicate];
+    const codex = QB.providerPace(accounts, "codex", null, now);
+    assert.ok(Math.abs(codex.rate - .15) < 1e-9);
+    assert.deepEqual([codex.measured, codex.total], [2, 6]);
+    const other = QB.providerPace(accounts, "claude", null, now);
+    assert.deepEqual([other.rate, other.measured, other.total], [.08, 1, 1]);
+});
+
+test("지난 회차, 오래된 관측, 재로그인, 유료 크레딧은 최근 구독 소모량에 포함하지 않는다", () => {
+    const fresh = win(4, 6);
+    const waiting = {...fresh, observed_at:iso(-5.75/60)};
+    assert.equal(QB.windowPace(acct(waiting), waiting, null, now).expires, now + 15000);
+    assert.equal(pool([acct(waiting)], 3).results[0].kind, "unknown");
+    for (const window of [{...fresh, observed_at:iso(-.1)}, {...fresh, reset_at:iso(0)},
+        {...fresh, pace:{...fresh.pace, truncated:true}}, {...fresh, remaining_pct:null}]) {
+        assert.equal(QB.windowPace(acct(window), window, null, now), null);
+    }
+    for (const a of [{login:{ok:false}}, {credits:{in_use:true}}, {user_state:"disabled"}]) {
+        assert.equal(QB.windowPace({...acct(fresh), ...a}, fresh, null, now), null);
+    }
+    assert.equal(QB.providerPace([acct({...fresh, stale:true})], "codex", null, now).rate, null);
+});
+
 test("요금제와 무관하게 같은 배정 비율에서 두 창을 모두 지키는 배율", () => {
     const a = acct(win(5,2,70,15,"5h"),win(2,12)), b = acct(win(4,4));
     const p = pool([{...a,plan:"pro"},{...b,plan:"plus"}]);
@@ -285,4 +331,37 @@ test("Claude 이력은 사용률을 먼저 반올림한 현재 잔량과 대조�
     assert.equal(plan().rate,1.625);
     a.windows[0].remaining_pct=88;
     assert.equal(plan().rate,.1);
+});
+
+test("조회가 이어졌을 때만 적은 변화와 변화 없음을 표시한다", () => {
+    const w = {...win(null, 4), remaining_pct:65};
+    const a = {...acct(w), id:"a"};
+    const line = {name:"7d", points:[]};
+    const history = {accounts:[{account:"a", windows:[line]}]};
+    const sample = points => {
+        line.points = points.map(([m,left]) => [iso(m/60),left]);
+        return QB.windowPace(a, w, history, now);
+    };
+    assert.equal(sample([[-15,65],[-10,65],[-5,65],[0,65]]).rate, 0);
+    assert.equal(sample([[-17,66],[-12,66],[-7,65],[-2,65]]).rate, 4);
+    assert.equal(sample([[-24,66],[-9,65],[-5,65],[0,65]]), null);
+    assert.equal(sample([[-20,66],[-10,null],[-5,65],[0,65]]), null);
+    line.resets = [iso(-.15)];
+    assert.equal(sample([[-15,66],[-10,66],[-5,65],[0,65]]), null);
+    assert.equal(QB.providerPace([acct(win(20,4,60,20,"secondary"))], "codex", null, now).measured, 0);
+});
+
+test("최근 예측값도 공백과 충돌을 건너 쓰지 않고 그 이후의 연속 관측으로 좁힌다", () => {
+    const w = win(12, 4, 60);
+    const a = {...acct(w), id:"a"};
+    const line = {name:"7d", points:[]};
+    const history = {accounts:[{account:"a", windows:[line]}]};
+    const sample = points => {
+        line.points = points.map(([m,left]) => [iso(m/60),left]);
+        return QB.windowPace(a, w, history, now);
+    };
+    assert.equal(sample([[-30,66],[-25,65],[-5,62],[0,60]]), null);
+    assert.equal(sample([[-30,66],[-20,65],[-10,null],[-5,62],[0,60]]), null);
+    assert.equal(sample([[-30,66],[-10,61],[-5,60],[0,60]]).rate, 6);
+    assert.equal(sample([[-30,66],[-20,65],[-10,61],[-5,60],[0,60]]).rate, 12);
 });

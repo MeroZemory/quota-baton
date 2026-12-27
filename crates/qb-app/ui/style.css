@@ -280,6 +280,17 @@ details.event{display:block;padding:0}.event summary{display:grid;grid-template-
 .mode-tip.above{top:auto;bottom:calc(100% + 6px)}
 .choices button:not(.dismissed):hover>.mode-tip,.choices:not(:has(button:hover)) button:not(.dismissed):focus-visible>.mode-tip{display:block}
 
+.usage-pace{display:flex;flex-wrap:wrap;align-items:baseline;gap:.125rem .5rem;font-size:.875rem}
+.usage-pace b,.acct-pace{font-variant-numeric:tabular-nums}
+.usage-pace small,.acct-pace{color:var(--soft)}
+.pace-reading{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:.125rem .375rem}
+.account-pace{row-gap:.375rem;column-gap:.875rem;margin-block:.125rem .5rem}
+.acct-pace{display:block;margin-top:.1875rem;line-height:1.25;overflow-wrap:anywhere}
+.lost .usage-pace,.lost .acct-pace{display:none}
+@media (min-width:1200px){
+    .acct .cell:has(.acct-pace) .nums{line-height:1.0625rem;margin-bottom:.125rem}
+    .acct .acct-pace{line-height:.875rem;margin-top:.125rem;font-size:.8125rem}
+}
 .pool-pace{gap:.375rem}
 .pace-head,.pace-head>span,.reset-rates,.reset-peak,.reset-factor,.reset-eta{display:flex;align-items:center;flex-wrap:wrap;gap:.125rem .5rem}
 .pace-head,.reset-rates{justify-content:space-between}
@@ -287,11 +298,6 @@ details.event{display:block;padding:0}.event summary{display:grid;grid-template-
 .pace-head .room{color:var(--use)}
 .pace-head :is(.slow,.watch,.balance,.conditional,.fast){color:var(--warn-t)}
 .pace-kind{font-weight:600}
-.pace-strip{display:flex;gap:min(2px,.45%);border-radius:3px;overflow:hidden;height:.5rem}
-.pace-strip i{flex:1;background:var(--edge)}
-.pace-strip .room{background:var(--ok)}.pace-strip .fast{background:var(--warn)}
-.pace-strip .conditional{background:repeating-linear-gradient(120deg,var(--warn) 0 2px,var(--warn-bg) 2px 4px)}
-.pace-strip .near{background:var(--cx)}
 .pace-item{display:grid;grid-template-columns:minmax(0,1fr);gap:.1875rem;padding-block:.5rem;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .pace-item .pace-head{color:var(--text)}
 .pool-pace.scheduled{gap:.125rem}
@@ -373,8 +379,8 @@ main:has(>.split .provs){container:account-summary / inline-size}
 .reset-bars .limited:before{background:repeating-linear-gradient(120deg,var(--warn) 0 2px,var(--warn-bg) 2px 4px)}
 @media (forced-colors:active){
     .target-dial path{stroke:CanvasText}.target-dial .track{stroke:GrayText}
-    .pace-strip i,.reset-bars i{outline:1px solid CanvasText;outline-offset:-1px}
-    .pace-strip .fast,.reset-bars i:before{background:Highlight;forced-color-adjust:none}
+    .reset-bars i{outline:1px solid CanvasText;outline-offset:-1px}
+    .reset-bars i:before{background:Highlight;forced-color-adjust:none}
 }
 .lost .reset-plan,.lost .reset-count,.lost .reset-edit{display:none}
 .reset-preview{display:grid;gap:.15rem}.reset-preview:empty{display:none}

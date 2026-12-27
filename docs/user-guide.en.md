@@ -267,7 +267,11 @@ The top of the tray shows how many accounts are available for each provider. A p
 
 Choose **Open app → Accounts → Summary**. Expand the weekly balance to see which accounts count toward it. Open **Pace by account** to compare each account’s current and required rates and estimated finish time. If recent samples are sparse, the app checks the last one or two hours in the same window, then falls back to the average since reset. A missing estimate or a five-hour limit that could interrupt the work prevents an overall multiplier. Reassigning work can change the estimates.
 
-A planned reset is an estimate. The provider might issue a credit instead. **Overall pace** estimates how much faster you could work at the current split without hitting the tightest limit. It excludes paid credits and the flexible part of reserves. If the rate is too uncertain, the app omits the multiplier.
+A planned reset is an estimate. The provider might issue a credit instead.
+
+**Accounts** and **Usage** show the recent drop in each limit in percentage points per hour (pp/h). Rates cover at least 10 minutes within the past 30 minutes and disappear six minutes after the last reading. The summary adds up weekly limits and Free 30-day limits separately for Codex and Claude. For example, 6 pp/h on one account and 4 pp/h on another count as 0.1 account limits per hour. The total excludes five-hour limits to avoid double counting. Check the number of active accounts measured alongside the rate.
+
+By default, the core checks eligible active accounts about every five minutes, with longer waits after errors. Under **Usage → Observation gap**, choose a slope or a step at the next reading for dashed lines spanning more than 12 minutes between readings. Hovering inside a gap shows **No reading**. Lines break at resets or conflicting readings.
 
 
 ## Optional Claude API fallback on Windows

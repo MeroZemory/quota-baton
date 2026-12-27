@@ -175,9 +175,10 @@
     };
 
     /* ---------- left: the list ---------- */
-    const cell = (a, w) => h("span.cell", null,
+    const cell = (a, w, history) => h("span.cell", null,
         h("span.nums", null, h("b", {class:w.limited === "quota" ? "zero" : ""}, say(w)), w.reset_at && h("small", {title:t(`${fmt.whenLong(w.reset_at)} 초기화`, `Resets ${fmt.whenLong(w.reset_at)}`)}, icon("refresh"), h("span.sr", null, t("초기화 ","resets ")), fmt.soon(w.reset_at))),
-        QB.bar(a, w, "", false));
+        QB.bar(a, w, "", false),
+        w.scope === "account" && QB.windowPaceLabel(QB.windowPace(a, w, history)));
     // The icon and the bars already say in use, ready, paused and used up. Words are left for the rest.
     const loud = a => ["in_use", "ready", "paused", "disabled", "quota"].includes(a.state) ? (idle(a) && !a.login.ok ? t("다시 로그인 필요","Sign in again") : "")
         : a.state === "reserve" ? t("남겨 둘 양 도달","Kept amount reached") : W.state(a.state, a.state_text)[0];
@@ -187,7 +188,7 @@
         return [a.active_conversations > 0 && h("span.count", {class:crowded ? "crowded" : "", title:crowded ? t(`대화 ${a.active_conversations}개로 몰림`, `${a.active_conversations} active, crowded`) : t(`대화 ${a.active_conversations}개`, `${a.active_conversations} active`)}, icon("chat"), String(a.active_conversations)),
             waiting > 0 && h("span.count", {title:t(`대화 ${waiting}개가 초기화를 기다림`, `${waiting} waiting for the reset`)}, icon("hourglass"), String(waiting))];
     };
-    const listRow = (a, selected) => {
+    const listRow = (a, selected, history) => {
         const view = QB.reserveView(a);
         const [, kind, glyph] = accountState(a, view);
         const [five, week] = QB.mainWindows(a);
@@ -196,7 +197,7 @@
         return h("button.acct", {type:"button", "data-key":`acct:${a.id}`, "aria-current":a.id === selected ? "true" : undefined, class:idle(a) ? "idle" : "", onclick:() => QB.go({page:"accounts", account:a.id})},
             h("span.dot", {class:kind, title:hint}, icon(glyph), h("span.sr", null, `${hint} `)),
             h("span.who", null, h("span.whoname", null, QB.name(a.name), counts(a)), text && h("small", {class:`say ${kind}`, title:hint, "aria-hidden":"true"}, text)),
-            five ? cell(a, five) : h("span.cell"), week ? cell(a, week) : h("span.cell"));
+            five ? cell(a, five, history) : h("span.cell"), week ? cell(a, week, history) : h("span.cell"));
     };
     const keyRow = (k, selected) => {
         const [text, kind] = QB.keyState(k);
@@ -206,11 +207,11 @@
             h("span.spend", null, k.effective_daily ? [h("b", null, QB.money(k.daily_spent || 0)), h("small", {title:t("오늘 쓴 돈 / 하루 한도","Spent today / daily limit")}, ` / ${QB.money(k.effective_daily)}`)]
                 : h("small", null, "—")));
     };
-    const list = (state, route) => {
+    const list = (state, route, history) => {
         const group = p => {
             const items = state.accounts.filter(a => a.provider === p.provider);
             return [h("div.ghead", null, h("h2", null, QB.providerMark(p.provider), h("span", {"aria-hidden":"true"}, W.provider(p.provider))), h("span", {title:p.usable === null ? t("사용 가능한 수 확인 전","Not known yet") : t(`${p.total}개 중 ${p.usable}개 사용 가능`, `${p.usable} of ${p.total} available`)}, h("b", null, p.usable === null ? "?" : String(p.usable)), `/${p.total}`, h("small", null, t(" 사용 가능", " available"))),
-                h("span.col", null, t("5시간 남음", "5-hour left")), h("span.col", null, t("주간 남음", "Weekly left"))), items.map(a => listRow(a, route.account))];
+                h("span.col", null, t("5시간 남음", "5-hour left")), h("span.col", null, t("주간 남음", "Weekly left"))), items.map(a => listRow(a, route.account, history))];
         };
         return h("nav.list", {"aria-label":t("계정 목록","Accounts"), onkeydown:e => {
                 if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
@@ -250,7 +251,7 @@
         return h("span.legend", null, !rare && has.kept && one("kept", W.keep()), !rare && has.pace && one("pace", t("고르게 썼다면 지금", "even use would leave")),
             has.credit && one("credit", t("리셋권 만료까지 고르게", "even use to a reset credit’s expiry")), has.goal && one("goal", t("직접 정한 목표", "your own goal")));
     };
-    const usage = a => {
+    const usage = (a, history) => {
         const key = `keep:${a.id}`;
         // Before the first reading there are no rows, but the amount to keep can already be set.
         const rows = [...a.windows, ...["5h", "7d"].filter(f => !a.windows.some(w => w.reserve_field === f) && (!a.windows.some(w => w.reserve_field) || a[`reserve_${f}`]))
@@ -395,7 +396,7 @@
                     w.reserve_field && (notes[w.name] = h("small.effect", {id:`eff-${w.name}`, "aria-live":"polite"}))))));
         refresh();
         for (const m of a.model_windows || []) table.append(h("div.lrow.model", {role:"row"}, h("span.lname", {role:"rowheader"}, m.label), h("div.left", {role:"cell"}, h("div.nums", null, h("b", null, say(m)), h("span.when", null, [icon("refresh"), h("span.sr", null, t("초기화 ","resets ")), fmt.whenLong(m.reset_at)]))), h("span", {role:"cell"})));
-        return h("section.sec.first", null, moreText, table, a.windows.some(w => w.expiry_marks.length || w.goal_pct !== null) && h("p.marks", null, legend(a, true)), boost, foot, speedControl(a));
+        return h("section.sec.first", null, QB.accountPace(a, history), moreText, table, a.windows.some(w => w.expiry_marks.length || w.goal_pct !== null) && h("p.marks", null, legend(a, true)), boost, foot, speedControl(a));
     };
     const speedControl = a => {
         if (a.provider !== "codex" || !a.speed_supported) return null;
@@ -622,7 +623,7 @@
         }
     };
     const day = iso => new Date(iso).toLocaleDateString(QB.locale(), {year:"2-digit", month:"numeric", day:"numeric"});
-    const detail = a => {
+    const detail = (a, history) => {
         const view = QB.reserveView(a);
         const [head, steps] = brief(a, view);
         if (view?.count) steps.unshift(["activity", view.count]);
@@ -643,19 +644,14 @@
                     a.pacing_until && new Date(a.pacing_until) > QB.now() && h("p", null, t("요청이 몰려 잠시 간격을 두고 보내고 있습니다.", "Requests are being spaced out for a moment.")),
                     a.state === "quota" && a.credits?.balance > 0 && !a.credits.allowed && QB.state.providers.find(p => p.provider === a.provider)?.usable === 0 && button(t("유료 크레딧으로 이어 가기…","Continue on paid credits…"), () => creditFlip(a)(true), {key:"credits:go"})), primary),
                 a.model_limits.map(m => h("p.note", null, t(`${m.model}만 ${fmt.whenLong(m.until)}까지 사용 불가`, `${m.model} unavailable until ${fmt.whenLong(m.until)}`)))),
-            usage(a), newWork(a), credits(a), resets(a), talks(a), training(a), signin(a)];
+            usage(a, history), newWork(a), credits(a), resets(a), talks(a), training(a), signin(a)];
     };
 
     /* ---------- right: summary of everything ---------- */
     const task = a => h("li", null, icon("alert"), h("div", null, h("span.who", null, QB.providerMark(a.provider), QB.name(a.name)), h("small", null, W.state(a.state, a.state_text)[0])), button(fix(a).text, fix(a).go, {key:`task:${a.id}`, kind:"primary"}));
-    const summary = state => {
+    const summary = (state, history) => {
         const tasks = state.accounts.filter(QB.needsYou).map(task);
         const recent = h("div.recent", {"aria-live":"off"});
-        let history;
-        if (state.providers.some(p => QB.sharedReset(state, p.provider) > QB.now())) {
-            QB.load({slot:"history", fresh:30000, node:recent, read:() => QB.api.history(),
-                draw:data => { history = data; }, failed:() => {}});
-        }
         const line = p => {
             const first = state.accounts.filter(a => a.provider === p.provider && a.user_state === "active")
                 .flatMap(a => a.windows.map(stopAt).filter(Boolean).map(x => ({...x, account:a.id})))
@@ -683,14 +679,19 @@
         button(t("계정 추가","Add account"), () => QB.go({page:"accounts", add:"subscription"}), {icon:"plus", kind:"primary", key:"add2"}));
 
     pages.accounts = (state, route) => {
+        const picked = !!(route.account || route.key || route.add || route.summary);
+        const split = h("div.split", {class:picked ? "picked" : ""});
+        let history;
+        if (state.accounts.length) QB.load({slot:"history", fresh:30000, node:split, read:() => QB.api.history(),
+            draw:data => { history = data; }, failed:() => {}});
         const a = route.account && account(route.account);
         const k = route.key && state.keys.find(x => x.id === route.key);
         const missing = (route.account && !a) || (route.key && !k);
-        const right = route.add ? QB.connectPanel(route, a) : a ? detail(a) : k ? QB.keyPanel(k) : missing
+        const right = route.add ? QB.connectPanel(route, a) : a ? detail(a, history) : k ? QB.keyPanel(k) : missing
             ? h("div.empty", null, h("h1", null, t("계정을 찾지 못했습니다", "That account was not found")), h("p", null, t("삭제되었거나 다른 PC의 계정일 수 있습니다. 목록에서 고르세요.", "It may have been removed. Choose one from the list.")))
-            : state.accounts.length ? summary(state) : !state.data_at ? h("div.empty", null, h("h1", null, t("코어에 연결할 수 없습니다", "The core cannot be reached")), h("p", null, t("다시 연결되면 계정이 여기에 나타납니다.", "Your accounts appear here when it reconnects."))) : welcome();
-        const picked = !!(route.account || route.key || route.add || route.summary);
-        return h("div.split", {class:picked ? "picked" : ""}, list(state, route),
+            : state.accounts.length ? summary(state, history) : !state.data_at ? h("div.empty", null, h("h1", null, t("코어에 연결할 수 없습니다", "The core cannot be reached")), h("p", null, t("다시 연결되면 계정이 여기에 나타납니다.", "Your accounts appear here when it reconnects."))) : welcome();
+        split.append(list(state, route, history),
             h("div.detail", {"data-scroll":"detail"}, picked && QB.backButton(t("계정 목록","Accounts"), {page:"accounts"}), right));
+        return split;
     };
 })();
