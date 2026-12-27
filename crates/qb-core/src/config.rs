@@ -22,6 +22,23 @@ pub struct Config {
     pub ui: UiConfig,
     pub routing_replay: RoutingReplayConfig,
     pub accounts: BTreeMap<String, AccountConfig>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub codex_speed: BTreeMap<String, CodexSpeed>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodexSpeedMode {
+    Fast,
+    Standard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexSpeed {
+    pub mode: CodexSpeedMode,
+    /// 이 Unix 시각(초)부터 CLI 선택을 그대로 따른다.
+    pub until: i64,
 }
 
 /// Endpoint declarations never create or contain credentials.
@@ -748,6 +765,18 @@ impl Config {
         config.routing_replay.validate()?;
         config.validate_account_aliases()?;
         config.validate_boxes()?;
+        for (id, speed) in &config.codex_speed {
+            anyhow::ensure!(
+                id.starts_with("cx-")
+                    && id.len() == 9
+                    && id[3..]
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    && speed.until > 0
+                    && chrono::DateTime::from_timestamp(speed.until, 0).is_some(),
+                "invalid codex_speed account or expiration"
+            );
+        }
         anyhow::ensure!(
             config.websocket.idle_close_secs < config.routing.rebalance_idle_secs,
             "websocket.idle_close_secs must be less than routing.rebalance_idle_secs"
@@ -1060,7 +1089,7 @@ fn clamp_numeric_bounds(value: &mut toml::Value) -> Vec<String> {
 fn warn_unknown(value: &toml::Value, known: &toml::Value, prefix: &str) {
     if let (Some(value), Some(known)) = (value.as_table(), known.as_table()) {
         for (key, value) in value {
-            if prefix.is_empty() && key == "accounts" {
+            if prefix.is_empty() && matches!(key.as_str(), "accounts" | "codex_speed") {
                 continue;
             }
             let path = format!("{prefix}{key}");

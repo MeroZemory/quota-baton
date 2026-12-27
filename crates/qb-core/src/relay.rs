@@ -31,10 +31,12 @@ mod quota_wait;
 mod reply_tools;
 mod response;
 mod selection_guard;
+mod speed;
 mod sse_shape;
 #[cfg(windows)]
 #[path = "relay/takeover_windows.rs"]
 mod takeover_windows;
+mod tier_http;
 mod upload;
 mod websocket;
 pub(crate) use outcome::{RequestFailureEvidence, poll_requires_update};
@@ -320,6 +322,9 @@ impl RelayState {
                 self.observability.update_burst_threshold_warning(excess);
             }
             snapshot.runtime = Some(RuntimeSettings {
+                codex_speed: self
+                    .store
+                    .active_codex_speed(chrono::Utc::now().timestamp()),
                 burst_new_sessions: burst.threshold(),
                 spread_threshold: spread.default,
                 codex_reset_at: Some(spread.codex_reset_at),
@@ -924,6 +929,7 @@ impl RelayState {
         config.routing.validate()?;
         config.quota.validate()?;
         config.routing_replay.validate()?;
+        store.initialize_codex_speed(&config.codex_speed);
         let client = upstream_client()?;
         let accounts = crate::account_runtime::AccountRuntime::new(
             store.clone(),
@@ -3124,6 +3130,7 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
             );
         url = catalog_url.to_string();
     }
+    let speed_encoding = tier_http::encoding(provider, &parts.method, path, &parts.headers);
     let mut body_to_send = upload.body;
     let mut network_retry = false;
     let mut token_retry = false;
@@ -3219,6 +3226,19 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
         completion.rate_wait(admission_started.elapsed().as_millis() as u64);
         let mut forced_send = admission.as_ref().is_none_or(|a| a.forced())
             || rate_hold_deadline.is_some_and(|at| Instant::now() >= at);
+        // 본문을 읽는 동안에도 실행 권한과 시한이 바뀔 수 있어 최종 검사 전에 준비한다.
+        let prepared = if let Some(encoding) = speed_encoding
+            && let Some(tier) = state
+                .store
+                .codex_tier(&account.id, chrono::Utc::now().timestamp())
+        {
+            let (original, prepared) =
+                tier_http::prepare(body_to_send, encoding, tier, state.budget.clone()).await;
+            body_to_send = original;
+            prepared
+        } else {
+            None
+        };
         if let Some(managed) = &managed_http
             && let Err(error) = state
                 .guard_http_launch(managed, &account.id, data_deadline)
@@ -3258,7 +3278,7 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
             crate::account_runtime::ClaudeRefusal::log(&mut response);
             return response;
         }
-        let upstream_headers =
+        let mut upstream_headers =
             match headers::upstream(&parts.headers, &account, &tokens.access_token) {
                 Ok(headers) => headers,
                 Err(()) => {
@@ -3283,6 +3303,29 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                 "전송 전 전체 시간 한도를 초과했습니다.",
             );
         }
+        let tier = speed_encoding.and_then(|_| {
+            state
+                .store
+                .codex_tier(&account.id, chrono::Utc::now().timestamp())
+        });
+        body_to_send = match tier_http::dispatch(
+            body_to_send,
+            prepared,
+            tier,
+            &mut upstream_headers,
+        ) {
+            Ok(body) => body,
+            Err(()) => {
+                tracing::warn!(account = %account.id, tier, "codex speed override http blocked");
+                return failure(
+                    &mut completion,
+                    StatusCode::BAD_REQUEST,
+                    provider,
+                    "codex_speed_override_failed",
+                    "quota-baton: 계정에 지정된 Codex 속도를 적용할 수 없어 이번 요청을 전송하지 않았습니다. 속도 설정과 요청 크기·압축 형식을 확인해 주세요.",
+                );
+            }
+        };
         forced_send |= rate_hold_deadline.is_some_and(|at| Instant::now() >= at);
         if forced_send {
             state.accounts.record_forced_send(&account.id);
@@ -3294,6 +3337,9 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
             binding.dispatched();
         }
         completion.attempt(&account.id);
+        if let Some(tier) = tier {
+            tracing::info!(account = %account.id, tier, "codex speed override http attempt");
+        }
         let observation_asof = state.bindings.begin_usage_observation_for(&account.id);
         state.accounts.note_own_usage_send(&account.id);
         let sent_at = Instant::now();

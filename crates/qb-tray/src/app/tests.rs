@@ -748,3 +748,31 @@ async fn consumption_passes_through_and_an_older_core_has_none() {
     assert_eq!(error(&core.ask(ask("90d")).await), "invalid");
     assert!(core.sent().is_empty());
 }
+
+#[tokio::test]
+async fn account_speed_patches_one_codex_id_and_preserves_the_revision() {
+    let core = Core::start().await;
+    core.on("PATCH /admin/v1/settings", 200, json!({}));
+    for speed in [
+        json!({"mode":"fast","until":4_000_000_000_i64}),
+        json!({"mode":"standard","until":4_000_000_000_i64}),
+        Value::Null,
+    ] {
+        let result = core.ask(json!({"op":"account_speed","revision":"r1","args":{"id":"cx-00000b","speed":speed}})).await;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            core.sent(),
+            [(
+                "PATCH /admin/v1/settings".into(),
+                json!({"revision":"r1","codex_speed":{"cx-00000b":speed}})
+            )]
+        );
+    }
+    for id in ["cl-00000a", "cx-ffffff"] {
+        let rejected = core
+            .ask(json!({"op":"account_speed","revision":"r1","args":{"id":id,"speed":null}}))
+            .await;
+        assert_ne!(rejected["ok"], true);
+        assert!(core.sent().is_empty());
+    }
+}

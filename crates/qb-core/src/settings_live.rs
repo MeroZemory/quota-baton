@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
-use crate::{accounts::StoreError, config::Config};
+use crate::{
+    accounts::StoreError,
+    config::{CodexSpeed, CodexSpeedMode, Config},
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -126,6 +129,8 @@ pub struct SettingsSnapshot {
     pub gate_weekly_pct: f64,
     pub gate_weekly_near_reset_pct: f64,
     pub gate_weekly_pct_max: f64,
+    #[serde(default)]
+    pub codex_speed: BTreeMap<String, CodexSpeed>,
     pub accounts: BTreeMap<String, AccountSettings>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub runtime: Option<RuntimeSettings>,
@@ -143,6 +148,8 @@ pub struct RuntimeSettings {
     pub claude_reset_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_weekly_pct: Option<f64>,
+    #[serde(default)]
+    pub codex_speed: BTreeMap<String, CodexSpeed>,
     pub account_spread_thresholds: BTreeMap<String, usize>,
 }
 
@@ -165,6 +172,9 @@ pub struct SettingsPatch {
     pub gate_weekly_pct: Option<f64>,
     #[serde(default)]
     pub accounts: BTreeMap<String, AccountSettings>,
+    /// 생략한 계정은 유지하고 null을 보낸 계정만 해제한다.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub codex_speed: BTreeMap<String, Option<CodexSpeed>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -244,6 +254,7 @@ pub(crate) fn read_snapshot(
         gate_weekly_pct: config.routing.gate_weekly_pct,
         gate_weekly_near_reset_pct: config.routing.gate_weekly_near_reset_pct,
         gate_weekly_pct_max,
+        codex_speed: config.codex_speed,
         accounts: account_ids
             .iter()
             .map(|id| {
@@ -318,6 +329,27 @@ pub(crate) fn prepare_edit(
         .unwrap_or_default()
         .parse()
         .map_err(|_| SettingsError::Invalid)?;
+    for (id, speed) in &patch.codex_speed {
+        if !id.starts_with("cx-") || !snapshot.accounts.contains_key(id) {
+            return Err(SettingsError::Invalid);
+        }
+        if let Some(speed) = speed {
+            if speed.until <= chrono::Utc::now().timestamp() {
+                return Err(SettingsError::Invalid);
+            }
+            let mut entry = toml_edit::InlineTable::new();
+            let mode = match speed.mode {
+                CodexSpeedMode::Fast => "fast",
+                CodexSpeedMode::Standard => "standard",
+            };
+            entry.insert("mode", mode.into());
+            entry.insert("until", speed.until.into());
+            put(table(doc.as_table_mut(), "codex_speed")?, id, entry.into());
+            snapshot.codex_speed.insert(id.clone(), *speed);
+        } else if snapshot.codex_speed.remove(id).is_some() {
+            table(doc.as_table_mut(), "codex_speed")?.remove(id);
+        }
+    }
     if let Some(theme) = patch.theme {
         put(
             table(doc.as_table_mut(), "tray")?,
@@ -493,6 +525,7 @@ pub(crate) fn prepare_edit(
             pct != candidate.routing.gate_weekly_pct
                 || candidate.routing.gate_weekly_near_reset_pct != snapshot.gate_weekly_pct_max
         })
+        || candidate.codex_speed != snapshot.codex_speed
         || patch.accounts.iter().any(|(id, account)| {
             candidate
                 .accounts
@@ -529,6 +562,7 @@ mod tests {
             gate_weekly_pct: config.routing.gate_weekly_pct,
             gate_weekly_near_reset_pct: config.routing.gate_weekly_near_reset_pct,
             gate_weekly_pct_max,
+            codex_speed: config.codex_speed,
             accounts: BTreeMap::from([(
                 "synthetic".into(),
                 AccountSettings {
@@ -537,6 +571,22 @@ mod tests {
                 },
             )]),
             runtime: None,
+        }
+    }
+
+    #[test]
+    fn codex_speed_patch_requires_a_known_mode_and_expiration() {
+        for invalid in [
+            serde_json::json!({"mode":"fast"}),
+            serde_json::json!({"mode":"auto","until":42}),
+            serde_json::json!({"mode":"standard","until":42,"extra":true}),
+        ] {
+            assert!(
+                serde_json::from_value::<SettingsPatch>(serde_json::json!({
+                    "revision":"unused", "codex_speed":{"cx-123abc":invalid}
+                }))
+                .is_err()
+            );
         }
     }
 

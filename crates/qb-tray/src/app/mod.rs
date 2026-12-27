@@ -373,6 +373,7 @@ impl Host {
             | Op::Privacy(_)
             | Op::Notifications(_)
             | Op::Placement(_)
+            | Op::AccountSpeed(_)
             | Op::AccountSpread(_)) => {
                 let _one = self.writing.lock().await;
                 let result = ops::settings(&self.connected()?, &op, revision).await;
@@ -915,6 +916,7 @@ impl Host {
                 claude_reset_at: None,
                 gate_weekly_pct: None,
                 gate_weekly_pct_max: None,
+                codex_speed: None,
                 accounts: Default::default(),
                 runtime: None,
             }),

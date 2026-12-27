@@ -241,6 +241,14 @@ At the threshold, the account list shows whether the reserve allows new chats, a
 
 If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (**Keep unused** under Accounts in the quota-baton app).
 
+## Temporarily change the speed of one Codex account
+
+Under **Accounts**, select a Codex account and find **Response speed**. Choose **Fast** or **Standard**, check the end time on this PC, then select **Apply speed**. If a future Codex reset is scheduled, its time is filled in for you. Changing the reset later won’t change an end time you’ve saved.
+
+The next request routed to that account uses the selected speed, including requests in existing conversations. The CLI keeps its own setting and display. Each conversation returns to its CLI setting at the end time. To stop sooner, select **Follow CLI → Apply speed**.
+
+Fast requires a supported model and can use more quota. This setting leaves account assignment, reserves and paid credit permissions unchanged. If the relay cannot apply the selected speed and blocks a request, switch back to **Follow CLI** and retry.
+
 ## Plan for a reset
 
 Open **Accounts → Summary → Set planned reset** to enter a local time for Codex or Claude. If an account has an earlier deadline under **Assignment priority**, it takes precedence. For example, a 4 pm shared deadline leaves a 2 pm account deadline in place and brings a 6 pm deadline forward to 4 pm. You can also clear the shared time in Settings.

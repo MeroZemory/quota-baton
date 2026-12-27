@@ -132,7 +132,7 @@ async fn pair_with_pump_timer_probe(
         .unwrap()
         .parent()
         .unwrap()
-        .join(".sandbox/pump-tests");
+        .join(".work/pump-tests");
     std::fs::create_dir_all(&root).unwrap();
     let home = qb_testkit::fixture::tempdir_in(root).unwrap();
     let obs = Arc::new(Observability::new(home.path(), None).unwrap());
@@ -1289,6 +1289,194 @@ async fn takeover_drain_delivers_current_response_before_1001() {
     }
 }
 
+#[tokio::test]
+async fn speed_ws_refuses_without_copy_budget_and_does_not_send_original() {
+    let original = Message::text(r#"{"type":"response.create","service_tier":"priority"}"#);
+    let mut pair = pair_with_tracking(
+        Duration::from_secs(60),
+        false,
+        2 * original.len() + 63,
+        UPSTREAM_READ_TIMEOUT,
+        true,
+    )
+    .await;
+    pair.relay.as_ref().unwrap().store.set_codex_speed_for_test(
+        "fake-account",
+        "standard",
+        chrono::Utc::now().timestamp() + 600,
+    );
+    pair.client.send(original).await.unwrap();
+    let error = next(&mut pair.client).await;
+    let event: Value = serde_json::from_slice(&error.into_data()).unwrap();
+    assert_eq!(event["error"]["code"], "codex_speed_override_failed");
+    assert!(matches!(next(&mut pair.peer).await, Message::Close(_)));
+    let rows = requests(&pair, 1).await;
+    assert_eq!(rows[0]["attempts"], 0);
+    assert_eq!(rows[0]["outcome"], "codex_speed_override_failed");
+}
+
+#[tokio::test]
+async fn speed_ws_rechecks_after_copy_and_backpressure_before_first_frame() {
+    let pair = pair_with_tracking(
+        Duration::from_secs(60),
+        false,
+        PARSE_LIMIT,
+        UPSTREAM_READ_TIMEOUT,
+        true,
+    )
+    .await;
+    let store = &pair.relay.as_ref().unwrap().store;
+    let original = Message::text(r#"{"type":"response.create","service_tier":"flex"}"#);
+    let until = chrono::Utc::now().timestamp() + 600;
+    for (mode, expires, allowed) in [
+        ("clear", until, true),
+        ("fast", chrono::Utc::now().timestamp(), true),
+        ("standard", until, false),
+    ] {
+        store.set_codex_speed_for_test("fake-account", "fast", until);
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = Box::pin(futures_util::sink::unfold(
+            (Some(blocked), sent),
+            |(blocked, sent), message: Message| async move {
+                if let Some(wait) = blocked {
+                    wait.await.unwrap();
+                } else {
+                    sent.send(message).unwrap();
+                }
+                Ok::<_, std::io::Error>((None, sent))
+            },
+        ));
+        // 첫 항목이 끝날 때까지 다음 항목의 poll_ready를 보류한다.
+        sink.feed(Message::text("hold")).await.unwrap();
+        let budget = InflightBudget::new(2 * original.len() + 64);
+        let mut writer = write_physical(
+            sink,
+            original.clone(),
+            budget.reserve_message(original.len()),
+            Delivered {
+                bytes: original.len(),
+                request: Some(0),
+                terminal: None,
+                completed: false,
+            },
+            Arc::new(PhysicalLeg {
+                witness: Leg::new("fake-account"),
+                sent: std::sync::Mutex::new(None),
+                speed: Some(SpeedSource {
+                    store: store.clone(),
+                    budget: budget.clone(),
+                }),
+            }),
+            Some(DispatchSnapshot {
+                account: "fake-account".into(),
+                key: None,
+                model: None,
+                pin: None,
+                owner: None,
+                deadline: None,
+            }),
+        );
+        assert!(futures_util::poll!(writer.as_mut()).is_pending());
+        assert_eq!(budget.used(), 2 * original.len() + 64);
+        store.set_codex_speed_for_test("fake-account", mode, expires);
+        release.send(()).unwrap();
+        let (_, success, delivered) = writer.await;
+        assert_eq!(success, allowed);
+        assert_eq!(budget.used(), 0);
+        if allowed {
+            assert_eq!(received.try_recv().unwrap(), original);
+        } else {
+            assert_eq!(delivered.terminal, Some(SPEED_FAILED));
+            assert!(received.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn speed_ws_rechecks_live_override_on_each_retry_from_cli_bytes() {
+    let mut pair = pair_with_rate_options(
+        Duration::from_secs(60),
+        false,
+        PARSE_LIMIT,
+        UPSTREAM_READ_TIMEOUT,
+        true,
+        Some((60, 3)),
+    )
+    .await;
+    let relay = pair.relay.as_ref().unwrap();
+    let until = chrono::Utc::now().timestamp() + 600;
+    let original =
+        r#"{ "type":"response.create","input":[{"service_tier":"nested"}],"service_tier":"flex" }"#;
+    let rate =
+        Message::text(r#"{"type":"error","status":429,"error":{"code":"rate_limit_exceeded"}}"#);
+    relay
+        .store
+        .set_codex_speed_for_test("fake-account", "fast", until);
+    pair.client.send(Message::text(original)).await.unwrap();
+    assert_eq!(
+        next(&mut pair.peer).await,
+        Message::text(original.replace("flex", "priority"))
+    );
+
+    relay
+        .store
+        .set_codex_speed_for_test("fake-account", "standard", until);
+    pair.peer.send(rate.clone()).await.unwrap();
+    assert_eq!(
+        next(&mut pair.peer).await,
+        Message::text(original.replace(r#","service_tier":"flex""#, ""))
+    );
+
+    relay
+        .store
+        .set_codex_speed_for_test("fake-account", "fast", chrono::Utc::now().timestamp());
+    pair.peer.send(rate).await.unwrap();
+    assert_eq!(next(&mut pair.peer).await, Message::text(original));
+}
+
+#[tokio::test]
+async fn speed_ws_only_changes_assigned_account_creates_and_preserves_binary_frames() {
+    let mut pair = pair_with_tracking(
+        Duration::from_secs(60),
+        false,
+        PARSE_LIMIT,
+        UPSTREAM_READ_TIMEOUT,
+        true,
+    )
+    .await;
+    let relay = pair.relay.as_ref().unwrap();
+    let until = chrono::Utc::now().timestamp() + 600;
+    let create = Message::binary(br#"{"type":"response.create"}"#.to_vec());
+    relay
+        .store
+        .set_codex_speed_for_test("other-account", "fast", until);
+    pair.client.send(create.clone()).await.unwrap();
+    assert_eq!(next(&mut pair.peer).await, create);
+    relay
+        .store
+        .set_codex_speed_for_test("fake-account", "fast", until);
+    let opaque = Message::text(r#"{"type":"response.cancel","service_tier":"untouched"}"#);
+    pair.client.send(opaque.clone()).await.unwrap();
+    assert_eq!(next(&mut pair.peer).await, opaque);
+    pair.client.send(create).await.unwrap();
+    assert_eq!(
+        next(&mut pair.peer).await,
+        Message::binary(br#"{"type":"response.create","service_tier":"priority"}"#.to_vec())
+    );
+
+    let mut headers = HeaderMap::new();
+    let hint = "x-codex-routing-hint";
+    headers.insert(hint, "model=m;tier=flex".parse().unwrap());
+    let mut forwarded = headers.clone();
+    super::super::adjust_speed_hint(relay, "fake-account", &headers, &mut forwarded);
+    assert_eq!(forwarded[hint], "model=m;tier=priority");
+    headers.insert("x-codex-guardian", "reviewer".parse().unwrap());
+    let mut forwarded = headers.clone();
+    super::super::adjust_speed_hint(relay, "fake-account", &headers, &mut forwarded);
+    assert_eq!(forwarded[hint], "model=m;tier=flex");
+}
+
 // No runtime is attached to these protocol pairs: they exercise pump policy,
 // not exponential backoff, and catch the removed fixed one-second sleep.
 #[tokio::test]
@@ -1746,7 +1934,11 @@ async fn n5b_initial_write_keeps_caller_through_backpressure_then_drop() {
             completed: false,
         },
         create,
-        PhysicalLeg::new("sample-source"),
+        Arc::new(PhysicalLeg {
+            witness: Leg::new("sample-source"),
+            sent: std::sync::Mutex::new(None),
+            speed: None,
+        }),
         DispatchSnapshot {
             account: "sample-source".into(),
             key: None,

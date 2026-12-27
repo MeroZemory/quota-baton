@@ -7,9 +7,11 @@ mod takeover_source;
 #[cfg(any(windows, feature = "testkit", test))]
 #[path = "store/takeover_publication.rs"]
 mod takeover_publication;
+use crate::config::{CodexSpeed, CodexSpeedMode};
 pub(crate) use selection::StoreUnavailableEvidence;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -82,6 +84,7 @@ pub struct AccountStore {
     selection: Arc<selection::SelectionOwner>,
     lease: Mutex<Option<Lease>>,
     policies: Mutex<std::collections::BTreeMap<String, crate::config::QuotaPolicy>>,
+    codex_speed: Mutex<BTreeMap<String, CodexSpeed>>,
     writes_stopped: AtomicBool,
 }
 
@@ -142,6 +145,48 @@ pub(crate) type PreMutationHook = Arc<dyn for<'a> Fn(BeforeAccountMutation<'a>) 
 impl AccountStore {
     pub fn home(&self) -> &Path {
         self.dir.parent().expect("account store has a home")
+    }
+
+    pub(crate) fn initialize_codex_speed(&self, speeds: &BTreeMap<String, CodexSpeed>) {
+        self.codex_speed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone_from(speeds);
+    }
+
+    /// 연결이 유지되는 동안에도 매 요청의 전송 시각으로 만료를 판정한다.
+    pub(crate) fn codex_tier(&self, id: &str, now: i64) -> Option<&'static str> {
+        let speeds = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
+        let speed = speeds.get(id)?;
+        (now < speed.until).then_some(match speed.mode {
+            CodexSpeedMode::Fast => "priority",
+            CodexSpeedMode::Standard => "default",
+        })
+    }
+
+    pub(crate) fn active_codex_speed(&self, now: i64) -> BTreeMap<String, CodexSpeed> {
+        self.codex_speed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, speed)| now < speed.until)
+            .map(|(id, speed)| (id.clone(), *speed))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_codex_speed_for_test(&self, id: &str, mode: &str, until: i64) {
+        let mut speeds = self.codex_speed.lock().unwrap();
+        let mode = match mode {
+            "fast" => CodexSpeedMode::Fast,
+            "standard" => CodexSpeedMode::Standard,
+            "clear" => {
+                speeds.remove(id);
+                return;
+            }
+            _ => panic!("invalid speed mode"),
+        };
+        speeds.insert(id.into(), CodexSpeed { mode, until });
     }
 
     pub(crate) fn set_quota_policy(&self, id: &str, policy: crate::config::QuotaPolicy) {
@@ -305,6 +350,17 @@ impl AccountStore {
             } else {
                 snapshot.revision = settings_live::revision(original.as_deref());
             }
+            // 저장에 성공한 계정만 반영한다. 외부에서 바꾼 다른 설정은 재시작 전까지 유지한다.
+            if !patch.codex_speed.is_empty() {
+                let mut speeds = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
+                for (id, change) in &patch.codex_speed {
+                    if let Some(speed) = change {
+                        speeds.insert(id.clone(), *speed);
+                    } else {
+                        speeds.remove(id);
+                    }
+                }
+            }
         }
         apply(&mut snapshot);
         Ok(snapshot)
@@ -331,6 +387,7 @@ impl AccountStore {
             selection: Arc::new(selection::SelectionOwner::default()),
             lease: Mutex::new(Some(lease)),
             policies: Mutex::new(Default::default()),
+            codex_speed: Mutex::new(Default::default()),
             writes_stopped: AtomicBool::new(false),
         };
         // Validate durable fences before any runtime job can read credentials.
@@ -2253,6 +2310,7 @@ mod tests {
             selection: Arc::new(selection::SelectionOwner::default()),
             lease: Mutex::new(None),
             policies: Mutex::new(Default::default()),
+            codex_speed: Mutex::new(Default::default()),
             writes_stopped: AtomicBool::new(false),
         };
         // Keep the no-config settings fixtures after native protector setup.
@@ -2440,6 +2498,106 @@ mod tests {
             &serde_json::to_vec(&record).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn codex_speed_live_is_scoped_expires_and_survives_restart() {
+        use crate::settings_live::{SettingsError, SettingsPatch};
+        use serde_json::json;
+
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/codex-speed-tests");
+        fs::create_dir_all(&base).unwrap();
+        let home = qb_testkit::fixture::home_in(base).unwrap();
+        let store = AccountStore::acquire(home.path()).unwrap();
+        let first = r18_codex_account();
+        let second = super::super::health::tests::fixture();
+        let mut claude = second.clone();
+        claude.identity = super::super::Identity::Claude {
+            account_uuid: "synthetic-speed".into(),
+            organization_uuid: None,
+            email: claude.email.clone(),
+        };
+        claude.id = claude.identity.id();
+        claude.provider = claude.identity.provider();
+        for account in [&first, &second, &claude] {
+            n5a_seed_metadata(&store, account);
+        }
+        let id = first.id.as_str();
+        let now = Utc::now().timestamp();
+        let until = now + 600;
+        let initial = store.live_settings(None, |_| {}).unwrap();
+        assert!(initial.codex_speed.is_empty());
+        assert_eq!(store.codex_tier(id, now), None);
+        let patch = |revision: &str, speeds| -> SettingsPatch {
+            serde_json::from_value(json!({"revision":revision, "codex_speed":speeds})).unwrap()
+        };
+        let fast = json!({"mode":"fast", "until":until});
+        for bad in [
+            json!({(id):fast, (claude.id.as_str()):fast}),
+            json!({"cx-000000":fast}),
+            json!({(id):{"mode":"fast", "until":now}}),
+        ] {
+            assert!(matches!(
+                store.live_settings(Some(&patch(&initial.revision, bad)), |_| panic!()),
+                Err(SettingsError::Invalid)
+            ));
+            assert_eq!(store.codex_tier(id, now), None);
+        }
+        let enable = patch(&initial.revision, json!({(id):fast}));
+        let saved = store
+            .live_settings(Some(&enable), |_| {
+                assert_eq!(store.codex_tier(id, until - 1), Some("priority"));
+            })
+            .unwrap();
+        assert_eq!(store.codex_tier(id, until), None);
+        assert!(store.active_codex_speed(until).is_empty());
+        assert_eq!(store.codex_tier(&second.id, now), None);
+        assert_eq!(store.codex_tier(&claude.id, now), None);
+        assert!(matches!(
+            store.live_settings(
+                Some(&patch(&initial.revision, json!({(id):null}))),
+                |_| panic!()
+            ),
+            Err(SettingsError::Conflict)
+        ));
+        let unrelated = serde_json::from_value(json!({
+            "revision":saved.revision, "theme":"dark",
+            "accounts":{(id):{"spread_threshold":3}}
+        }))
+        .unwrap();
+        let changed = store.live_settings(Some(&unrelated), |_| {}).unwrap();
+        assert_eq!(changed.codex_speed, saved.codex_speed);
+        assert_eq!(store.codex_tier(id, now), Some("priority"));
+        drop(store);
+
+        let config = crate::config::Config::load(home.path()).unwrap();
+        let store = AccountStore::acquire(home.path()).unwrap();
+        store.initialize_codex_speed(&config.codex_speed);
+        assert_eq!(store.codex_tier(id, now), Some("priority"));
+        assert_eq!(store.codex_tier(id, until), None);
+        let current = store.live_settings(None, |_| {}).unwrap();
+        assert_eq!(current.codex_speed, saved.codex_speed);
+        let standard = patch(
+            &current.revision,
+            json!({
+                (id):{"mode":"standard", "until":until},
+                (second.id.as_str()):fast
+            }),
+        );
+        let forced = store.live_settings(Some(&standard), |_| {}).unwrap();
+        assert_eq!(store.codex_tier(id, now), Some("default"));
+        assert_eq!(store.codex_tier(id, until), None);
+        let clear = patch(&forced.revision, json!({(id):null}));
+        let result = store.live_settings(Some(&clear), |_| {}).unwrap();
+        assert!(!result.codex_speed.contains_key(id));
+        assert_eq!(store.codex_tier(id, now), None);
+        assert_eq!(store.codex_tier(&second.id, now), Some("priority"));
+        assert_eq!(
+            result.codex_speed,
+            crate::config::Config::load(home.path())
+                .unwrap()
+                .codex_speed
+        );
     }
 
     #[test]

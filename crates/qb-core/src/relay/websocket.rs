@@ -192,6 +192,21 @@ impl RelayState {
 pub(super) type UpstreamSocket = WebSocketStream<reqwest::Upgraded>;
 pub(super) type ClientSocket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
 
+fn adjust_speed_hint(
+    relay: &RelayState,
+    account: &str,
+    original: &HeaderMap,
+    forwarded: &mut HeaderMap,
+) {
+    if !speed::is_reviewer(original)
+        && let Some(tier) = relay
+            .store
+            .codex_tier(account, chrono::Utc::now().timestamp())
+    {
+        speed::adjust_hint(forwarded, tier);
+    }
+}
+
 async fn redial_same_account(
     context: &pump::Context,
     model: Option<&str>,
@@ -223,6 +238,7 @@ async fn redial_same_account(
     if relay.is_draining() {
         return Err(failure);
     }
+    adjust_speed_hint(relay, &account.id, &context.headers, &mut forwarded);
     let response = tokio::time::timeout_at(
         deadline,
         relay
@@ -900,6 +916,7 @@ async fn upgrade_inner(
             let observation_asof = state.bindings.begin_usage_observation_for(&account.id);
             let sent_at = std::time::Instant::now();
             completion.record.timeout_phase = Some("upstream_upgrade".into());
+            adjust_speed_hint(&state, &account.id, &parts.headers, &mut forwarded);
             let result = tokio::time::timeout(
                 Duration::from_secs(300),
                 state.client.get(&url).headers(forwarded).send(),

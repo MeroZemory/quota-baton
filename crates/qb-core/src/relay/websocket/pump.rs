@@ -1644,8 +1644,66 @@ fn admit_create(
 struct PhysicalLeg {
     witness: Leg,
     sent: Mutex<Option<PhysicalSent>>,
+    speed: Option<SpeedSource>,
+}
+
+// 연결에서는 설정을 읽을 곳만 보관한다. 재시도도 CLI 원문과 전송 시점의 설정을 쓴다.
+struct SpeedSource {
+    store: Arc<crate::accounts::AccountStore>,
+    budget: Arc<InflightBudget>,
+}
+
+const SPEED_FAILED: &str = "codex_speed_override_failed";
+
+fn speed_blocked(account: &str, tier: &str, delivered: Delivered) -> Delivered {
+    tracing::warn!(account, tier, "codex speed override ws blocked");
+    Delivered {
+        bytes: 0,
+        terminal: Some(SPEED_FAILED),
+        ..delivered
+    }
+}
+
+fn speed_error() -> Message {
+    Message::text(
+        serde_json::json!({
+            "type": "error",
+            "status": 400,
+            "error": {
+                "type": SPEED_FAILED,
+                "code": SPEED_FAILED,
+                "message": "quota-baton: 계정에 지정된 Codex 속도를 적용할 수 없어 이번 요청을 전송하지 않았습니다. 속도 설정과 요청 크기를 확인해 주세요."
+            }
+        })
+        .to_string(),
+    )
+}
+
+impl SpeedSource {
+    fn tier(&self, account: &str) -> Option<&'static str> {
+        self.store
+            .codex_tier(account, chrono::Utc::now().timestamp())
+    }
+
+    fn rewrite_create(
+        &self,
+        tier: &'static str,
+        message: &Message,
+    ) -> Option<(Message, Reservation, &'static str)> {
+        // 원문은 재시도용으로 남는다. 새 본문과 service_tier 추가분을 먼저 확보한다.
+        let reservation = self.budget.try_reserve(message.len().checked_add(64)?)?;
+        let rewritten = match message {
+            Message::Text(text) => Message::text(
+                String::from_utf8(crate::relay::speed::rewrite(text.as_bytes(), tier)?).ok()?,
+            ),
+            Message::Binary(bytes) => Message::binary(crate::relay::speed::rewrite(bytes, tier)?),
+            _ => return None,
+        };
+        Some((rewritten, reservation, tier))
+    }
 }
 struct PhysicalSent {
+    requested_tier: Option<&'static str>,
     request: Option<u64>,
     sent: Sent,
     response_id: Option<String>,
@@ -1695,10 +1753,18 @@ impl DispatchSnapshot {
     }
 }
 impl PhysicalLeg {
-    fn new(account: &str) -> Arc<Self> {
+    fn new(context: &Context) -> Arc<Self> {
         Arc::new(Self {
-            witness: Leg::new(account),
+            witness: Leg::new(&context.account),
             sent: Mutex::new(None),
+            speed: context
+                .relay
+                .as_ref()
+                .filter(|_| !crate::relay::speed::is_reviewer(&context.headers))
+                .map(|relay| SpeedSource {
+                    store: relay.store.clone(),
+                    budget: context.budget.clone(),
+                }),
         })
     }
     // created may BIND an ID to an already physically sent write, never retire
@@ -1749,8 +1815,22 @@ impl PhysicalLeg {
                         .is_some_and(|active| active.response_id.as_deref() == Some(id))
                 })
         }) {
-            self.witness
-                .retire(&slot.take().expect("matched physical send").sent);
+            let physical = slot.take().expect("matched physical send");
+            self.witness.retire(&physical.sent);
+            drop(slot);
+            if let Some(requested) = physical.requested_tier
+                && event["type"] == "response.completed"
+            {
+                // 요청과 일치하는 완료 응답에서 확인한 등급만 기록한다.
+                let reported = match event["response"]["service_tier"].as_str() {
+                    Some("priority") => "priority",
+                    Some("default") => "default",
+                    Some("auto") => "auto",
+                    Some(_) => "other",
+                    None => "unknown",
+                };
+                tracing::info!(account = %physical.snapshot.account, requested, reported, "codex speed completed ws");
+            }
         }
     }
     fn quota_candidate(
@@ -1855,7 +1935,7 @@ impl<S: Sink<Message> + Unpin> Sink<Message> for OpaqueSink<S> {
 }
 
 fn write_physical<S>(
-    sink: S,
+    mut sink: S,
     message: Message,
     reservation: Reservation,
     delivered: Delivered,
@@ -1869,7 +1949,42 @@ where
     Box::pin(async move {
         if let Some(snapshot) = dispatch {
             let request = delivered.request;
-            // Must match write()'s ORIGINAL message predicate and chunk size.
+            let prepared = if let Some(speed) = &physical.speed
+                && let Some(tier) = speed.tier(&snapshot.account)
+            {
+                let Some(copy) = speed.rewrite_create(tier, &message) else {
+                    return (
+                        sink,
+                        false,
+                        speed_blocked(&snapshot.account, tier, delivered),
+                    );
+                };
+                Some(copy)
+            } else {
+                None
+            };
+            if futures_util::future::poll_fn(|cx| std::pin::Pin::new(&mut sink).poll_ready(cx))
+                .await
+                .is_err()
+            {
+                return (sink, false, delivered);
+            }
+            // 복사와 쓰기 대기 중 설정이 바뀔 수 있다. 최초 프레임 전송 직전에 다시 판정한다.
+            let requested_tier = physical
+                .speed
+                .as_ref()
+                .and_then(|speed| speed.tier(&snapshot.account));
+            let (message, reservation) = match (requested_tier, prepared) {
+                (None, _) => (message, reservation),
+                (Some(tier), Some((body, reserved, ready))) if ready == tier => (body, reserved),
+                (Some(tier), _) => {
+                    return (
+                        sink,
+                        false,
+                        speed_blocked(&snapshot.account, tier, delivered),
+                    );
+                }
+            };
             let count = if message.len() > PARSE_LIMIT
                 && matches!(&message, Message::Text(_) | Message::Binary(_))
             {
@@ -1883,11 +1998,16 @@ where
                 snapshot.key.clone(),
                 snapshot.model.clone(),
                 std::num::NonZeroUsize::new(count).expect("at least one fragment"),
-            );
+            )
+            .with_first_ready();
             let (sink, success, delivered) = write(sink, message, reservation, delivered).await;
             let (sink, sent) = sink.finish(success);
             if let Some(sent) = sent {
+                if success && let Some(tier) = requested_tier {
+                    tracing::info!(account = %snapshot.account, tier, "codex speed override ws");
+                }
                 *physical.sent.lock().unwrap_or_else(|e| e.into_inner()) = Some(PhysicalSent {
+                    requested_tier,
                     request,
                     sent,
                     response_id: None,
@@ -2282,7 +2402,7 @@ fn redial_rate(
         // duration connect deadline.
         let socket = super::redial_same_account(&context, pending.model.as_deref()).await?;
         let (sink, read) = socket.split();
-        let physical = PhysicalLeg::new(&context.account);
+        let physical = PhysicalLeg::new(&context);
         let write_physical_leg = physical.clone();
         let bytes = pending.message.len();
         let reservation = pending.reservation;
@@ -2385,7 +2505,7 @@ async fn run_with_read_timeout(
 ) {
     let (client_sink, mut client_read) = client.split();
     let (upstream_sink, mut upstream_read) = upstream.split();
-    let mut physical = PhysicalLeg::new(&context.account);
+    let mut physical = PhysicalLeg::new(&context);
     let mut client_sink = Some(client_sink);
     let mut upstream_sink = Some(upstream_sink);
     let mut to_client: Option<Write<SplitSink<ClientSocket, Message>>> = None;
@@ -2975,6 +3095,14 @@ async fn run_with_read_timeout(
                 if success {
                     pending_rate_redial = None;
                 } else if ending.is_none() && let Some(reason) = delivered.terminal {
+                    if reason == SPEED_FAILED {
+                        pending_launch_error = Some(speed_error());
+                        if let Some(active) = delivered.request.and_then(|id| current.get_mut(&id)) {
+                            // 이 시도는 첫 프레임도 보내지 않았다. 앞서 실제 전송한 시도만 남긴다.
+                            let mut rate = active.rate.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if rate.retries == 0 { rate.initial_sent = false; } else { rate.retries -= 1; }
+                        }
+                    }
                     if managed_socket && let Some(error) = launch_failure(reason) { pending_launch_error = Some(launch_error(error)); }
                     if let Some(active) = delivered.request.and_then(|id| current.get_mut(&id)) { active.completion.record.outcome = reason.into(); }
                     ending = Some((Some(CloseFrame {code: (if reason == "rate_wait_timeout" {1012} else {1000}).into(), reason:"".into()}), reason));

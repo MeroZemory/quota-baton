@@ -19,6 +19,7 @@ pub(super) struct ForwardWrite<S> {
     leg: Leg,
     key: Option<String>,
     model: Option<String>,
+    first_ready: bool,
     started: bool,
     sent: Option<Sent>,
     ticket: Option<WriteTicket>,
@@ -43,6 +44,7 @@ impl<S> ForwardWrite<S> {
             leg,
             key,
             model,
+            first_ready: false,
             started: false,
             sent: None,
             ticket: None,
@@ -51,6 +53,11 @@ impl<S> ForwardWrite<S> {
             flushed_fragments: 0,
             failed: false,
         }
+    }
+    // 호출자가 이미 poll_ready를 통과했다. 속도 재확인과 start_send 사이에 다시 기다리지 않는다.
+    pub(super) fn with_first_ready(mut self) -> Self {
+        self.first_ready = true;
+        self
     }
     // Called only after write() has flushed ALL fragments successfully. Flush
     // of an intermediate 64 KiB fragment is not completion of the create.
@@ -99,6 +106,9 @@ impl<S> ForwardWrite<S> {
 impl<S: Sink<Message> + Unpin> Sink<Message> for ForwardWrite<S> {
     type Error = S::Error;
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if std::mem::take(&mut self.first_ready) {
+            return Poll::Ready(Ok(()));
+        }
         let result = Pin::new(&mut self.inner).poll_ready(cx);
         if matches!(&result, Poll::Ready(Err(_))) {
             self.fail();

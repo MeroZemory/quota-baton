@@ -246,7 +246,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
         }
         _ => Value::Null,
     };
-    json!({
+    let mut detail = json!({
         "id": a.id,
         "provider": a.provider,
         "name": {
@@ -333,7 +333,15 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
                     && a.reset_credits.as_ref().is_some_and(|i| i.available_count == Some(0))),
             "delete": true,
         },
-    })
+    });
+    if a.provider == "codex"
+        && input.settings.codex_speed.is_some()
+        && let Some(runtime) = runtime
+    {
+        detail["speed_supported"] = json!(true);
+        detail["speed"] = json!(runtime.codex_speed.get(&a.id));
+    }
+    detail
 }
 
 fn marks(row: &v2::AccountRow, w: &v2::WindowMetric, now: DateTime<Utc>) -> Vec<Value> {

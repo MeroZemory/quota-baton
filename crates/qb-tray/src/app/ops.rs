@@ -120,6 +120,7 @@ pub struct LiveSettings {
     pub claude_reset_at: Option<i64>,
     pub gate_weekly_pct: Option<f64>,
     pub gate_weekly_pct_max: Option<f64>,
+    pub codex_speed: Option<BTreeMap<String, qb_core::config::CodexSpeed>>,
     pub accounts: BTreeMap<String, AccountSettings>,
     pub runtime: Option<qb_core::settings_live::RuntimeSettings>,
 }
@@ -178,6 +179,7 @@ args! {
     Notifications { burst_new_sessions: u32 }
     Placement { #[serde(default)] codex_reset_at: Option<i64>, #[serde(default)] claude_reset_at: Option<i64>, #[serde(default)] spread_threshold: Option<usize>, #[serde(default)] gate_weekly_pct: Option<f64> }
     AccountSpread { id: String, spread_threshold: Option<usize> }
+    AccountSpeed { id: String, speed: Option<qb_core::config::CodexSpeed> }
     Reserve { id: String, reserve_5h: u8, reserve_7d: u8, quota_policy: Option<qb_core::config::QuotaPolicy> }
     Account { id: String, operation: Operation, #[serde(default)] accept_paid: bool }
     Delete { id: String, confirm: bool }
@@ -296,6 +298,7 @@ pub enum Op {
     Notifications(Notifications),
     Placement(Placement),
     AccountSpread(AccountSpread),
+    AccountSpeed(AccountSpeed),
     Reserve(Reserve),
     Account(Account),
     AccountDelete(Delete),
@@ -352,6 +355,7 @@ pub fn decode(body: &[u8]) -> Outcome<Request> {
         "notifications" => Op::Notifications(args(body)?),
         "placement" => Op::Placement(args(body)?),
         "account_spread" => Op::AccountSpread(args(body)?),
+        "account_speed" => Op::AccountSpeed(args(body)?),
         "reserve" => Op::Reserve(args(body)?),
         "account" => Op::Account(args(body)?),
         "account_delete" => Op::AccountDelete(args(body)?),
@@ -453,6 +457,13 @@ pub(super) async fn settings(client: &AdminClient, op: &Op, revision: Option<&st
             ("claude_reset_at", json!(a.claude_reset_at)),
             ("gate_weekly_pct", json!(a.gate_weekly_pct)),
         ],
+        Op::AccountSpeed(a) => {
+            if !a.id.starts_with("cx-") {
+                return Err(Failure::new("invalid"));
+            }
+            account_exists(client, &a.id).await?;
+            vec![("codex_speed", json!({(a.id.as_str()): a.speed}))]
+        }
         Op::AccountSpread(a) => {
             account_exists(client, &a.id).await?;
             vec![(

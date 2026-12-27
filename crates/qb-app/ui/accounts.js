@@ -395,7 +395,57 @@
                     w.reserve_field && (notes[w.name] = h("small.effect", {id:`eff-${w.name}`, "aria-live":"polite"}))))));
         refresh();
         for (const m of a.model_windows || []) table.append(h("div.lrow.model", {role:"row"}, h("span.lname", {role:"rowheader"}, m.label), h("div.left", {role:"cell"}, h("div.nums", null, h("b", null, say(m)), h("span.when", null, [icon("refresh"), h("span.sr", null, t("초기화 ","resets ")), fmt.whenLong(m.reset_at)]))), h("span", {role:"cell"})));
-        return h("section.sec.first", null, moreText, table, a.windows.some(w => w.expiry_marks.length || w.goal_pct !== null) && h("p.marks", null, legend(a, true)), boost, foot);
+        return h("section.sec.first", null, moreText, table, a.windows.some(w => w.expiry_marks.length || w.goal_pct !== null) && h("p.marks", null, legend(a, true)), boost, foot, speedControl(a));
+    };
+    const speedControl = a => {
+        if (a.provider !== "codex" || !a.speed_supported) return null;
+        const key = `speed:${a.id}`;
+        const active = a.speed?.until * 1000 > Date.now() ? a.speed : null;
+        const mode = active?.mode ?? "cli";
+        const until = active ? active.until * 1000 : QB.sharedReset(QB.state, "codex");
+        const local = new Date(until);
+        const date = until > Date.now() && Number.isFinite(local.getTime())
+            ? new Date(until - local.getTimezoneOffset() * 60000).toISOString().slice(0,16) : "";
+        const saved = {mode, date};
+        const draft = () => QB.drafts.get(key) ?? saved;
+        const set = values => {
+            const next = {...draft(), ...values};
+            if (next.mode === mode && (mode === "cli" || date === next.date)) QB.drafts.delete(key);
+            else QB.drafts.set(key, next);
+            QB.redraw();
+        };
+        const label = t("응답 속도", "Response speed");
+        const items = [["cli",t("CLI 설정","Follow CLI")],["standard",t("표준","Standard")],["fast","Fast"]];
+        const editing = QB.drafts.has(key);
+        const valid = () => draft().mode === "cli" || Date.parse(draft().date) > Date.now();
+        const save = async () => {
+            if (!valid()) return QB.redraw();
+            const d = draft();
+            const speed = d.mode === "cli" ? null : {mode:d.mode, until:Math.floor(Date.parse(d.date) / 1000)};
+            const reply = await QB.run("account_speed", {id:a.id, speed}, null, {draft:key});
+            if (!reply) return;
+            const changed = reply.state?.accounts.find(row => row.id === a.id);
+            if (!changed?.speed_supported || (changed.speed?.mode ?? "cli") !== d.mode || changed.speed?.until !== speed?.until) {
+                QB.notice(t("적용된 속도를 확인하지 못했습니다.", "Could not verify the active speed."), "bad");
+                return;
+            }
+            if (QB.drafts.get(key) === d) QB.drafts.delete(key);
+            else if (QB.drafts.has(key)) QB.drafts.mark(key);
+            QB.redraw();
+            QB.notice(t("이 계정의 다음 요청부터 적용됩니다.", "Applies to the next request on this account."));
+        };
+        return h("div.boost", null,
+            h("div.boostrow", null, h("strong", null, label),
+                QB.choices(label, items, draft().mode, next => set({mode:next}), {key:"speed", wrap:true})),
+            editing && h("small", null, t("현재 적용 중 · ", "Active now · "), items.find(([id]) => id === mode)[1],
+                active && " · " + fmt.whenLong(new Date(active.until * 1000).toISOString())),
+            draft().mode !== "cli" && h("label.boostrow", null, t("CLI 설정으로 돌아갈 시각 · 이 PC 기준", "Return to CLI settings · local time"),
+                h("input", {type:"datetime-local", "data-key":"speed:date", value:draft().date, oninput:e => set({date:e.target.value})})),
+            draft().mode === "fast" && h("small", null, t("지원 모델에서만 적용되며 사용량이 더 빨리 줄 수 있습니다.", "Requires a supported model and may use more quota.")),
+            !valid() && h("small.effect.bad", {role:"status"}, t("현재보다 늦은 시각을 지정하세요.", "Choose a future time.")),
+            editing && h("div.inline", null,
+                button(t("취소","Cancel"), () => { QB.drafts.delete(key); QB.redraw(); }, {key:"speed:cancel"}),
+                button(t("속도 적용","Apply speed"), save, {key:"speed:save", kind:"primary", disabled:!valid()})));
     };
     const newWork = a => {
         const key = `spread:${a.id}`;
