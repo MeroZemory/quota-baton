@@ -129,6 +129,8 @@ pub struct Projection {
     pub free_30_day: usize,
     pub history_truncated: bool,
     pub knots: Vec<Knot>,
+    /// 전체 잔량에 기여하는 계정 중 하나라도 장시간 측정하지 못한 구간.
+    pub observation_gaps: Vec<(DateTime<Utc>, DateTime<Utc>)>,
     pub gap_spans: Vec<GapSpan>,
     pub current: Values,
     pub verdict: Option<Verdict>,
@@ -264,6 +266,7 @@ fn unknown_projection(
                 right: current,
             })
             .collect(),
+        observation_gaps: vec![],
         gap_spans: vec![],
         current,
         verdict: None,
@@ -589,6 +592,59 @@ fn prepare(window: Option<&WindowInput>) -> Result<Option<Prepared<'_>>, Error> 
     }))
 }
 
+// 합계의 계단을 그리기 위한 보조점은 측정 시각이 아니다. 한 계정의 공백을
+// 다른 계정의 잦은 갱신으로 덮지 않고, 초기화와 명시적인 미확인 지점은 건너지 않는다.
+fn observation_gaps(
+    inputs: &[Option<Prepared<'_>>],
+    knots: &[Knot],
+    from: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut gaps = Vec::new();
+    let mut boundaries = BTreeSet::new();
+    for p in inputs.iter().flatten() {
+        boundaries.extend(p.resets.iter().copied());
+        for pair in p.observations.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a.at >= from
+                && b.at <= now
+                && b.at - a.at > Duration::minutes(12)
+                && a.used_pct.is_some()
+                && b.used_pct.is_some()
+            {
+                gaps.push((a.at, b.at));
+            }
+        }
+    }
+    gaps.sort_unstable();
+    let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    for (start, end) in gaps {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged.retain(|&(start, end)| {
+        let first = knots.partition_point(|k| k.at < start);
+        let last = knots.partition_point(|k| k.at <= end);
+        boundaries
+            .range((
+                std::ops::Bound::Excluded(start),
+                std::ops::Bound::Included(end),
+            ))
+            .next()
+            .is_none()
+            && knots[first..last].iter().all(|k| {
+                k.right.remaining.value.is_some()
+                    && (k.at == start || k.left.remaining.value.is_some())
+            })
+    });
+    merged
+}
+
 // Actual samples win at equal timestamps, including an explicit unknown sample.
 // A phase boundary alone cannot manufacture capacity; only supplied reset facts can.
 fn capacity_source(
@@ -845,6 +901,7 @@ fn project_in_minute(
             right: values(&inputs, at, now, Side::Right),
         })
         .collect();
+    let observation_gaps = observation_gaps(&inputs, &knots, from, now);
     let mut gap_spans = Vec::new();
     for pair in knots.windows(2) {
         let [a, b] = pair else { unreachable!() };
@@ -906,6 +963,7 @@ fn project_in_minute(
         free_30_day,
         history_truncated,
         knots,
+        observation_gaps,
         gap_spans,
         current,
         verdict,
@@ -958,6 +1016,41 @@ mod tests {
     }
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-10, "{a} != {b}");
+    }
+
+    #[test]
+    fn observation_gaps_ignore_other_accounts_traffic_and_respect_resets() {
+        let mut a = account("a", "Plus", WindowKind::Weekly, 20., 84);
+        let mut b = account("b", "Plus", WindowKind::Weekly, 30., 80);
+        let start = now() - Duration::hours(1);
+        let at = |minute| start + Duration::minutes(minute);
+        let reading = |m, v| observation(at(m), v, now() + Duration::hours(1));
+        a.window
+            .as_mut()
+            .unwrap()
+            .observations
+            .push(reading(30, Some(40.)));
+        for m in [5, 10, 15, 20, 25, 30] {
+            b.window
+                .as_mut()
+                .unwrap()
+                .observations
+                .push(reading(m, Some(35.)));
+        }
+        assert_eq!(
+            output(&[a.clone(), b.clone()]).observation_gaps,
+            [(start, at(30))]
+        );
+        b.window
+            .as_mut()
+            .unwrap()
+            .observations
+            .push(reading(21, None));
+        assert!(output(&[a.clone(), b]).observation_gaps.is_empty());
+        let w = a.window.as_mut().unwrap();
+        w.phases.clear();
+        w.resets.push(at(20));
+        assert!(output(&[a]).observation_gaps.is_empty());
     }
 
     #[test]

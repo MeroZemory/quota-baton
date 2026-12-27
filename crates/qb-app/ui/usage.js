@@ -495,10 +495,67 @@
 
     // 12,400 → 1.2만 / 12K. Exact numbers are in the table behind each chart.
     const short = n => new Intl.NumberFormat(QB.locale(), {notation:"compact", maximumFractionDigits:n < 1e8 && QB.lang === "ko" && n >= 1e5 ? 0 : 1}).format(n);
-    const view = QB.usageView = {metric:"tokens", range:"24h", by:"account", hidden:new Set()};
+    const gapPreference = "qb.usage.gap-style";
+    const readGapStyle = () => {
+        try { if (localStorage.getItem(gapPreference) === "step") return "step"; } catch { /* 저장소 없이도 그린다. */ }
+        return "linear";
+    };
+    const view = QB.usageView = {metric:"tokens", range:"24h", by:"account", hidden:new Set(), gapStyle:readGapStyle()};
+    const gapLabel = () => t("관측 공백","Observation gap");
+    const gapControl = () => h("label.select.gap-control", null, h("i.lg.gap-key", {"aria-hidden":"true"}), h("span", null, gapLabel()),
+        h("select", {"data-key":"usage-gap-style", "data-live":"", title:t("계정과 공급자 그래프에 적용","Applies to account and provider charts"), onchange:e => {
+            view.gapStyle = e.currentTarget.value;
+            try { localStorage.setItem(gapPreference, view.gapStyle); } catch { /* 이 화면의 선택은 유지한다. */ }
+            QB.redraw();
+        }}, h("option", {value:"linear", selected:view.gapStyle === "linear"}, t("완만하게 연결","Sloped")),
+        h("option", {value:"step", selected:view.gapStyle === "step"}, t("다음 관측에서 변경","Step at next reading"))));
 
     /* ---------- lines: what is left ---------- */
     const day = d => `${d.getMonth() + 1}/${d.getDate()}`;
+    // 활성 계정의 5분 확인 간격과 지연을 감안해 12분을 넘는 기간을 공백으로 표시한다.
+    const gapAfter = 12 * 60 * 1000;
+    const chartHistory = ({points, resets = [], observationGaps}) => {
+        const edges = resets.map(Date.parse).sort((a,b) => a-b);
+        const explicit = new Map((observationGaps || []).map(([from, to]) => [Date.parse(from), Date.parse(to)]));
+        const runs = [], bridges = [];
+        const readings = points.map(([at, value]) => [Date.parse(at), value]);
+        const values = new Map(readings);
+        let run = [], boundary = 0;
+        const split = () => { if (run.length) runs.push(run); run = []; };
+        for (let i = 0; i < readings.length; i++) {
+            const point = readings[i], [at, value] = point;
+            let reset = false;
+            while (edges[boundary] <= at) { boundary++; reset = true; }
+            if (reset || value === null) split();
+            if (value === null) continue;
+            if (observationGaps === undefined && run.length && at - run.at(-1)[0] > gapAfter) {
+                bridges.push([run.at(-1), point]);
+                split();
+            }
+            run.push(point);
+            const end = explicit.get(at);
+            if (!(end > at) || readings[i + 1]?.[0] === at || edges[boundary] <= end) continue;
+            // 공급자 그래프에는 현재 시각 등 관측값에서 유도한 중간 점도 들어간다.
+            let j = i + 1;
+            while (j < readings.length && readings[j][0] < end && readings[j][1] !== null) j++;
+            if (readings[j]?.[0] !== end || readings[j][1] === null) continue;
+            // 다음 관측 시각에 유도값과 새 관측값이 함께 있으면 새 관측값에 잇는다.
+            while (readings[j + 1]?.[0] === end && readings[j + 1][1] !== null) j++;
+            if (readings[j + 1]?.[0] === end) continue;
+            bridges.push([point, readings[j]]);
+            for (let k = i + 1; readings[k][0] < end; k++) values.delete(readings[k][0]);
+            split();
+            i = j - 1;
+        }
+        split();
+        return {runs, bridges, values};
+    };
+    const readingAt = ({runs, values}, at) => {
+        if (values.has(at)) return values.get(at);
+        const run = runs.findLast(r => at >= r[0][0] && at <= r.at(-1)[0]);
+        if (!run) return null;
+        return run.reduce((a,b) => Math.abs(b[0] - at) <= Math.abs(a[0] - at) ? b : a)[1];
+    };
     const lineChart = ({named = true, W:wide, H:height, from, to, top, unit, series, steady, spans = [], unseen, resets = [], label}) => {
         const width = innerWidth < 640 ? 400 : wide; // the drawing scales with the window; a phone gets fewer units so its text stays readable
         const M = {l:34, r:8, t:16, b:20};
@@ -507,13 +564,16 @@
         const floor = height - M.b;
         const now = QB.now();
         const path = points => { let pen = "M"; return points.map(([at, v]) => { if (v === null) { pen = "M"; return ""; } const part = `${pen}${x(at).toFixed(1)} ${y(v).toFixed(1)}`; pen = "L"; return part; }).join(""); };
-        const wash = points => { const runs = [[]]; for (const p of points) p[1] === null ? runs.push([]) : runs.at(-1).push(p);
-            return runs.filter(r => r.length > 1).map(r => `${path(r)}L${x(r.at(-1)[0]).toFixed(1)} ${floor}L${x(r[0][0]).toFixed(1)} ${floor}Z`).join(""); };
-        const known = l => l.points.filter(p => p[1] !== null);
+        const wash = runs => runs.filter(r => r.length > 1).map(r => `${path(r)}L${x(r.at(-1)[0]).toFixed(1)} ${floor}L${x(r[0][0]).toFixed(1)} ${floor}Z`).join("");
+        const lines = series.map(l => ({...l, ...chartHistory(l)}));
+        const bridge = ([a, b]) => path(view.gapStyle === "step" ? [a, [b[0], a[1]], b] : [a, b]);
         const hours = []; const tick = new Date(from); tick.setMinutes(0, 0, 0); tick.setHours(Math.ceil((tick.getHours() + 1) / 6) * 6);
         for (; +tick < to; tick.setHours(tick.getHours() + 6)) if (Math.abs(x(tick) - x(now)) > 34) hours.push(s("text", {x:x(tick), y:height - 4, class:tick.getHours() ? "axis mid" : "axis mid strong"}, tick.getHours() ? fmt.time(tick) : day(tick)));
         // The number stands at the end of its line; two close ones are pushed apart.
-        const ends = series.filter(l => known(l).length).map(l => ({l, v:known(l).at(-1)[1], at:known(l).at(-1)[0]})).sort((a, b) => b.v - a.v).map(e => ({...e, y:y(e.v) + 4}));
+        const ends = lines.filter(l => l.runs.length).map(l => {
+            const [at, v] = l.runs.at(-1).at(-1);
+            return {l, at, v, y:y(v) + 4};
+        }).sort((a, b) => b.v - a.v);
         for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 14) { const mid = (ends[i].y + ends[i - 1].y) / 2; ends[i - 1].y = mid - 7; ends[i].y = mid + 7; }
         const svg = s("svg", {viewBox:`0 0 ${width} ${height}`, class:"chart", role:"img", "aria-label":label},
             s("rect", {x:x(now), y:M.t, width:width - M.r - x(now), height:floor - M.t, class:"future"}),
@@ -522,23 +582,30 @@
                 s("rect", {x:Math.max(M.l, x(unseen)), y:M.t, width:x(now) - Math.max(M.l, x(unseen)), height:floor - M.t, fill:"url(#unseen)"})],
             [0, top / 2, top].map(v => [s("line", {x1:M.l, x2:width - M.r, y1:y(v), y2:y(v), class:v ? "grid" : "grid base"}), s("text", {x:M.l - 6, y:y(v) + 4, class:"axis end"}, unit(v))]), hours,
             s("text", {x:x(now), y:height - 4, class:"axis mid strong"}, t("지금","Now")),
-            series.filter(l => l.wash).map(l => s("path", {d:wash(l.points), class:`wash ${l.cls}`})),
+            lines.filter(l => l.wash).map(l => s("path", {d:wash(l.runs), class:`wash ${l.cls}`})),
             resets.filter(r => new Date(r.at) > from && new Date(r.at) <= to).map(r => s("path", {d:`M${x(r.at)} ${M.t - 9}l5 0l-5 8l-5 -8z`, class:`resetmark ${r.cls}`}, s("title", null, t(`${r.name} 초기화 ${fmt.whenLong(r.at)}`, `${r.name} reset ${fmt.whenLong(r.at)}`)))),
             steady && s("path", {d:path(steady), class:"line steady"}),
             series.map(l => l.forecast && s("path", {d:path(l.forecast), class:`line guess ${l.cls}`})),
-            series.map(l => s("path", {d:path(l.points), class:`line ${l.cls}`})),
+            lines.map(l => [
+                l.bridges.length > 0 && s("path", {d:l.bridges.map(bridge).join(""), class:`line gap ${l.cls}`}),
+                s("path", {d:l.runs.map(path).join(""), class:`line ${l.cls}`}),
+                l.runs.slice(0, -1).filter(r => r.length === 1).map(([[at,v]]) =>
+                    s("circle", {cx:x(at), cy:y(v), r:2.5, class:`dotend ${l.cls}`}))
+            ]),
             ends.map(e => [s("circle", {cx:x(e.at), cy:y(e.v), r:4, class:`dotend ${e.l.cls}`}), named && s("text", {x:x(e.at) + 9, y:e.y - 5, class:"axis strong halo"}, unit(e.v))]));
         const cross = h("i.cross", {"aria-hidden":"true"});
         const tip = h("div.tipbox", {"aria-hidden":"true", hidden:true});
         const plot = h("div.plot", {onpointerleave:() => { tip.hidden = true; cross.hidden = true; }, onpointermove:e => {
             const box = plot.getBoundingClientRect();
             const at = +from + ((e.clientX - box.left) / box.width * width - M.l) / (width - M.l - M.r) * (to - from);
-            const off = at < from || at > now || !series.some(l => known(l).length);
+            const off = at < from || at > now || !ends.length;
             tip.hidden = cross.hidden = off;
             if (off) return;
-            const near = l => known(l).reduce((a, b) => Math.abs(new Date(b[0]) - at) < Math.abs(new Date(a[0]) - at) ? b : a);
             place(plot, tip, e.clientX - box.left); cross.style.setProperty("--x", `${e.clientX - box.left}px`);
-            tip.replaceChildren(h("b", null, fmt.when(at)), ...series.filter(l => known(l).length).map(l => h("span", null, h("i.sw", {class:l.cls}), l.name, h("b", null, unit(near(l)[1])))));
+            tip.replaceChildren(h("b", null, fmt.when(at)), ...lines.filter(l => l.runs.length).map(l => {
+                const v = readingAt(l, at);
+                return h("span", null, h("i.sw", {class:l.cls}), l.name, h("b", null, v === null ? t("관측 없음","No reading") : unit(v)));
+            }));
         }}, svg, cross, tip);
         cross.hidden = true;
         return plot;
@@ -556,19 +623,17 @@
         return out;
     };
     const numbers = (caption, lines, unit, id) => table(caption, [t("시각","Time"), ...lines.map(l => l.name)], () => {
-        // Every reading of every line, newest first; a line without a reading at that time keeps its last one.
-        const next = lines.map(() => 0), last = lines.map(() => null);
-        return [...new Set(lines.flatMap(l => l.points.map(p => +new Date(p[0]))))].sort((a, b) => a - b).map(at => [fmt.when(at), ...lines.map((l, i) => {
-            while (next[i] < l.points.length && +new Date(l.points[next[i]][0]) <= at) last[i] = l.points[next[i]++][1];
-            return last[i] === null ? "—" : unit(last[i]);
-        })]).reverse();
+        // 각 열에 그 시각의 값만 표시한다. 공급자 공백 안에 들어간 유도값도 뺀다.
+        const values = lines.map(l => chartHistory(l).values);
+        return [...new Set(values.flatMap(v => [...v.keys()]))].sort((a, b) => b - a)
+            .map(at => [fmt.when(at), ...values.map(v => v.get(at) == null ? "—" : unit(v.get(at)))]);
     }, id);
     const providerChart = (p, span, history) => {
         const u = p.usage;
         const name = W.provider(p.provider);
         const options = {usage:true};
         if (u && span && u.total > 0) {
-            const lines = [{name:t("남은 양","left"), points:u.points, cls:p.provider, wash:true}];
+            const lines = [{name:t("남은 양","left"), points:u.points, cls:p.provider, wash:true, observationGaps:u.observation_gaps || []}];
             options.table = numbers(name, lines, some, "provider:"+p.provider);
             options.plot = lineChart({W:560, H:174, ...span, top:u.total, unit:some, series:lines, steady:u.pace,
                 label:`${name}: ${QB.totalLeft(u)}. ${QB.totalPace(u)}`});
@@ -670,13 +735,13 @@
             const span = {from:new Date(data.from), to:new Date(data.to)};
             const of = id => data.accounts.find(x => x.account === id) || {windows:[], credits_spans:[]};
             totals.replaceChildren(providers(span, data));
-            left.replaceChildren(h("div.lefthead", null, h("h2", null, t("계정마다 남은 양","Left per account")), h("p.legend", null, h("span", null, h("i.sw.five"), t("5시간","5-hour")), h("span", null, h("i.sw.week"), t("주간","Weekly")), h("span", null, h("i.lg.dots"), t("예측","Forecast")), h("span", null, h("i.lg.resettip"), t("초기화","Reset")), data.accounts.some(a => a.credits_spans.length) && h("span", null, h("i.lg.creditbox"), t("유료 크레딧","Paid credits"))), data.truncated && h("p.muted", null, t("관측한 값이 없는 구간은 비워 둡니다","Gaps are periods with no readings"))),
-                h("div.charts", null, ["claude", "codex"].flatMap(p => state.accounts.filter(a => a.provider === p && a.user_state !== "disabled")).map(a => accountChart(a, of(a.id), span))));
+            left.replaceChildren(h("div.lefthead", null, h("h2", null, t("계정마다 남은 양","Left per account")), h("p.legend", null, h("span", null, h("i.sw.five"), t("5시간","5-hour")), h("span", null, h("i.sw.week"), t("주간","Weekly")), h("span", null, h("i.lg.gap-key"), gapLabel()), h("span", null, h("i.lg.dots"), t("예측","Forecast")), h("span", null, h("i.lg.resettip"), t("초기화","Reset")), data.accounts.some(a => a.credits_spans.length) && h("span", null, h("i.lg.creditbox"), t("유료 크레딧","Paid credits"))), data.truncated && h("p.muted", null, t("이 기간의 일부만 기록됨","Only part of this period was recorded"))),
+                h("div.charts", null, ["claude", "codex"].flatMap(p => state.accounts.filter(a => a.provider === p && a.user_state !== "disabled")).map(a => accountChart(a, of(a.id), span, data))));
         }, failed:again => totals.replaceChildren(providers(null), QB.loadFailed(again))});
         return h("div.page.usagepage", null, h("h1.sr", null, t("사용량","Usage")),
             h("div.lefthead", null, h("h2", null, t("공급자별 잔량","Remaining by provider")),
                 state.providers.some(p => p.usage?.pace?.length) && h("p.legend", null,
-                    h("span", null, h("i.lg.dash"), t("고르게 쓸 때","Even use")))),
+                    h("span", null, h("i.lg.dash"), t("고르게 쓸 때","Even use"))), gapControl()),
             totals, used, left);
     };
 })();

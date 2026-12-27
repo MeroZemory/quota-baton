@@ -676,8 +676,13 @@ pub(crate) fn pace_history(mut history: model::UsageHistory, clock: &Clock) -> m
 fn projection(p: &provider_usage::Projection) -> Value {
     let (mut left, mut pace) = (Line::default(), Line::default());
     let last = p.knots.len().saturating_sub(1);
+    let gap_edges: std::collections::BTreeSet<_> = p
+        .observation_gaps
+        .iter()
+        .flat_map(|&(start, end)| [start, end])
+        .collect();
     for (i, k) in p.knots.iter().enumerate() {
-        let edge = i == 0 || i == last;
+        let edge = i == 0 || i == last || gap_edges.contains(&k.at);
         let step = |a: Option<f64>, b: Option<f64>| match (a, b) {
             (Some(a), Some(b)) => (a - b).abs() > 1e-6,
             (a, b) => a.is_none() != b.is_none(),
@@ -708,6 +713,7 @@ fn projection(p: &provider_usage::Projection) -> Value {
     json!({
         "from": at(p.from), "to": at(p.to),
         "points": left.points,
+        "observation_gaps": p.observation_gaps.iter().map(|&(start,end)| [at(start),at(end)]).collect::<Vec<_>>(),
         "pace": pace.points,
         "total": p.cohort,
         "left": p.current.remaining.value,
