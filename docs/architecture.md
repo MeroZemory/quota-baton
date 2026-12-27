@@ -343,6 +343,7 @@ Each account keeps a usage snapshot: one entry per window (`5h`, `7d`, and named
 
 **Active polling.** Codex uses `wham/usage`; Claude uses the OAuth usage endpoint, pending verification V5.
 - **When to poll.**
+  - Regularly for active, ready, eligible accounts even when traffic keeps the snapshot fresh. The default interval is 300–330 seconds plus scheduler delay. Stagger the first regular check for accounts with a recent snapshot. A recent placement check also counts as a reading for this periodic trigger.
   - When the snapshot is older than 10 minutes and the account is a selection candidate or the tray is open.
   - Every `cooling(quota)` account **at least hourly**, to catch early resets. One really happened on 10-10 (R3 Q2).
   - Immediately before answering C6 row 14 or row 15, for every candidate account.

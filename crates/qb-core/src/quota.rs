@@ -52,6 +52,7 @@ pub enum PollError {
 #[derive(Default)]
 struct Clock {
     next: Option<Instant>,
+    startup_due: Option<Instant>,
     manual_next: Option<Instant>,
     failure_until: Option<Instant>,
     last: Option<Instant>,
@@ -749,21 +750,32 @@ impl UsagePoller {
         {
             return false;
         }
+        let now = Instant::now();
+        let last = {
+            let clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+            let clock = clocks.get(&account.id);
+            if clock.is_some_and(|c| {
+                c.running
+                    || [c.next, c.failure_until, c.disabled_until]
+                        .into_iter()
+                        .flatten()
+                        .any(|deadline| deadline > now)
+            }) {
+                return false;
+            }
+            clock.and_then(|c| c.last)
+        };
         let hourly = matches!(
             account.health,
             Health::Cooling {
                 reason: HealthReason::Quota,
                 ..
             }
-        ) && self
-            .clocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&account.id)
-            .and_then(|c| c.last)
-            .is_none_or(|last| Instant::now().duration_since(last) >= Duration::from_secs(3600));
+        ) && last
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3600));
         let snapshot = self.obs.quota_snapshot(&account.id);
-        let stale = account.reserve_refresh_due(snapshot.as_ref(), Utc::now())
+        let utc_now = Utc::now();
+        let stale = account.reserve_refresh_due(snapshot.as_ref(), utc_now)
             || snapshot
                 .as_ref()
                 .and_then(|s| {
@@ -771,18 +783,36 @@ impl UsagePoller {
                         .as_str()
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 })
-                .is_none_or(|at| (Utc::now() - at.with_timezone(&Utc)).num_seconds() > 600);
+                .is_none_or(|at| (utc_now - at.with_timezone(&Utc)).num_seconds() > 600);
+        let eligible = account.eligible_at(None, utc_now);
         let candidate = account.user_state == UserState::Active
-            && (account.eligible(None) || matches!(account.health, Health::Cooling { .. }));
+            && (eligible || matches!(account.health, Health::Cooling { .. }));
         let subscription_end_due = account.provider == Provider::Codex
             && account.user_state == UserState::Active
             && matches!(
                 account.subscription.as_ref(),
                 Some(crate::accounts::SubscriptionMetadata::Codex {
                     active_until: Some(until), end_plan_checked_for, ..
-                }) if *until <= Utc::now() && end_plan_checked_for.as_ref() != Some(until)
+                }) if *until <= utc_now && end_plan_checked_for.as_ref() != Some(until)
             );
-        hourly || subscription_end_due || (stale && (candidate || self.tray_open()))
+        if hourly || subscription_end_due || (stale && (candidate || self.tray_open())) {
+            return true;
+        }
+        if !eligible || !matches!(account.health, Health::Ready) {
+            return false;
+        }
+        if let Some(last) = last {
+            // 배치 확인이 방금 사용량을 읽었다면 같은 읽기를 반복할 필요가 없다.
+            return now.duration_since(last)
+                >= Duration::from_secs_f64(interval(self.min_interval, 0, 0.0));
+        }
+        // 최근 관측값이 있는 계정은 첫 정기 조회를 한 주기 안에서 분산한다.
+        let mut clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+        let clock = clocks.entry(account.id.clone()).or_default();
+        now >= *clock.startup_due.get_or_insert_with(|| {
+            let spread = interval(self.min_interval, 0, 1.0);
+            now + Duration::from_secs_f64((rand::random::<f64>() * spread).max(1.0))
+        })
     }
     fn boost_due(&self, account: &Account) -> bool {
         if account.provider != Provider::Codex
@@ -1327,7 +1357,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduler_runs_at_most_two_polls_and_skips_fresh_accounts() {
+    async fn scheduler_runs_at_most_two_polls_and_respects_minimum() {
         let f = Fixture::new(5).await;
         for _ in 0..5 {
             let mut response = Fixture::usage();
@@ -1349,12 +1379,52 @@ mod tests {
         assert_eq!(f.relay.quota.semaphore.available_permits(), 0);
         task.await.unwrap();
         assert_eq!(f.fake.state.requests().len(), 5);
-        // Force the minimum clock open: freshness still suppresses a scheduler poll.
-        for clock in f.relay.quota.clocks.lock().unwrap().values_mut() {
-            clock.next = None;
-        }
         f.relay.quota.tick().await;
         assert_eq!(f.fake.state.requests().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn scheduler_polls_on_its_own_clock_despite_fresh_headers() {
+        let f = Fixture::new(1).await;
+        let poller = &f.relay.quota;
+        let id = &f.ids[0];
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", "10".parse().unwrap());
+        headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+        headers.insert(
+            "x-codex-primary-reset-after-seconds",
+            "3600".parse().unwrap(),
+        );
+        poller.obs.observe_headers(id, Provider::Codex, &headers);
+        assert!(poller.obs.quota_snapshot(id).is_some());
+
+        poller.tick().await;
+        assert!(f.fake.state.requests().is_empty());
+        {
+            let mut clocks = poller.clocks.lock().unwrap();
+            let clock = clocks.get_mut(id).unwrap();
+            let startup_due = clock.startup_due.unwrap();
+            assert!(startup_due <= Instant::now() + Duration::from_secs(330));
+            clock.startup_due = Some(Instant::now());
+        }
+        poller.obs.observe_headers(id, Provider::Codex, &headers);
+        f.fake.state.push(Fixture::usage());
+        poller.tick().await;
+        assert_eq!(f.fake.state.requests().len(), 1);
+
+        poller.tick().await;
+        assert_eq!(f.fake.state.requests().len(), 1);
+        {
+            let mut clocks = poller.clocks.lock().unwrap();
+            let clock = clocks.get_mut(id).unwrap();
+            let now = Instant::now();
+            clock.last = Some(now - Duration::from_secs(330));
+            clock.next = Some(now);
+        }
+        poller.obs.observe_headers(id, Provider::Codex, &headers);
+        f.fake.state.push(Fixture::usage());
+        poller.tick().await;
+        assert_eq!(f.fake.state.requests().len(), 2);
     }
     #[tokio::test]
     async fn d20_placement_reservation_bypasses_minimum_but_not_throttle_or_running() {
