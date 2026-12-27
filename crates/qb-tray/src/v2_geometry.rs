@@ -122,18 +122,45 @@ pub struct ResetCreditChoice {
 pub fn text_key(text: &str, size: u8, bold: bool) -> String {
     format!("{size}:{}:{text}", if bold { "b" } else { "r" })
 }
-/// Remaining-quota text painted after a limit's label; geometry sizes it too.
+/// 열 제목에서 잔여량과 초기화를 설명한다. 메뉴와 접근성용 원문은 그대로 둔다.
 pub fn remaining_text(window: &v2::WindowMetric) -> String {
     window.remaining.map_or_else(
         || crate::i18n::static_text("확인 전").into(),
-        |n| crate::i18n::format("{0}% 남음", &[n.to_string()]),
+        |n| format!("{}%", v2::remaining_number(window, n)),
     )
+}
+
+pub(crate) fn reset_time(row: &v2::AccountRow, window: &v2::WindowMetric) -> Option<String> {
+    match window.reset {
+        Some(at) if at > row.projected_at => Some(v2::calendar_time(
+            at.with_timezone(&chrono::Local),
+            row.projected_at.with_timezone(&chrono::Local),
+            false,
+        )),
+        _ => window.reset_text.clone(),
+    }
+}
+
+pub(crate) fn summary_status(s: &v2::Summary) -> String {
+    let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
+    match (s.verdict, s.eligible) {
+        (v2::Verdict::Available, Some(n)) if en => format!("{n} ready"),
+        (v2::Verdict::Available, Some(n)) => format!("{n}개 사용 가능"),
+        (v2::Verdict::Unknown, _) if en => "Unknown".into(),
+        (v2::Verdict::Credits, _) if !en => "유료 크레딧 사용".into(),
+        _ => s.verdict.text().into(),
+    }
+}
+
+pub(crate) fn summary_alert(s: &v2::Summary) -> Option<String> {
+    (s.todo > 0).then(|| crate::i18n::format("할 일 {0}", &[s.todo.to_string()]))
 }
 
 /// Gauge columns for one-line limits, shared by every line of a row so the
 /// gauges align. None keeps text above the gauge: the option is off, or the
 /// gauge would be narrower than 48 px (long labels, English, large reset text).
-fn inline_limits(usage: &v2::Usage, p: &Presentation) -> Option<(f32, f32)> {
+fn inline_limits(row: &v2::AccountRow, p: &Presentation) -> Option<(f32, f32)> {
+    let usage = row.usage.as_ref()?;
     if !p.limits_inline || usage.lines.is_empty() {
         return None;
     }
@@ -141,13 +168,13 @@ fn inline_limits(usage: &v2::Usage, p: &Presentation) -> Option<(f32, f32)> {
     let label = widest(&|l| advance(p, &l.window.label, 12, false));
     let rest = widest(&|l| advance(p, &remaining_text(&l.window), 12, true));
     let reset = widest(&|l| {
-        l.window
-            .reset_text
+        reset_time(row, &l.window)
             .as_deref()
             .map_or(0., |s| advance(p, s, 12, false))
     });
-    let left = 16. + label + 4. + rest + 8.;
-    let right = 344. - if reset > 0. { reset + 8. } else { 0. };
+    // 숫자 자릿수나 자정이 바뀌어도 같은 위치에서 막대를 비교한다.
+    let left = 16. + label.max(40.) + 4. + rest.max(34.) + 8.;
+    let right = 344. - reset.max(80.) - 8.;
     (right - left >= 48.).then_some((left, right))
 }
 
@@ -156,7 +183,7 @@ fn inline_limits(usage: &v2::Usage, p: &Presentation) -> Option<(f32, f32)> {
 fn usage_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
     row.usage.as_ref().map_or(0., |u| {
         let extra = u.lines.len().saturating_sub(1) as f32;
-        if inline_limits(u, p).is_some() {
+        if u.lines.is_empty() || inline_limits(row, p).is_some() {
             22. + extra * 22.
         } else {
             30. + extra * 26.
@@ -473,16 +500,27 @@ impl Scene {
                 continue;
             }
             let start = y;
-            let label = r(0., y, WIDTH, y + 32.);
-            y += 32.;
+            // 빈 제공자는 안내와 계정 추가만 한 줄에 두고 이름 띠를 되풀이하지 않는다.
+            let label_height = if main.is_empty() && disabled.is_empty() {
+                0.
+            } else {
+                32.
+            };
+            let label = r(0., y, WIDTH, y + label_height);
+            y += label_height;
             let mut dividers = Vec::new();
             let mut rows = Vec::new();
+            let columns = main
+                .iter()
+                .filter_map(|r| inline_limits(r, &p))
+                .reduce(|(left, right), (l, r)| (left.max(l), right.min(r)))
+                .filter(|(left, right)| right - left >= 48.);
             for (index, row) in main.iter().enumerate() {
                 if index > 0 {
                     dividers.push(r(16., y, 344., y + 1.));
                     y += 1.;
                 }
-                let box_ = row_box(row, false, y, &p);
+                let box_ = row_box_with_columns(row, false, y, &p, columns);
                 y = box_.rect.bottom;
                 rows.push(box_);
             }
@@ -905,6 +943,15 @@ fn paragraph_height(p: &Presentation, text: &str, width: f32) -> f32 {
         * 16.
 }
 
+pub(crate) const GOAL_TEXT_WIDTH: f32 = 270.;
+
+fn summary_width(p: &Presentation, summary: &v2::Summary) -> f32 {
+    14. + advance(p, &summary.provider_label, 13, true)
+        + 6.
+        + advance(p, &summary_status(summary), 12, true)
+        + summary_alert(summary).map_or(0., |s| 6. + advance(p, &s, 12, true))
+}
+
 fn header(view: &v2::View, p: &Presentation) -> HeaderBox {
     let mut y = 40.;
     let mut summaries = vec![];
@@ -918,19 +965,46 @@ fn header(view: &v2::View, p: &Presentation) -> HeaderBox {
         y += 20.;
         y += 8.;
     } else if !view.empty && p.conversations.is_none() {
-        for summary in &view.summaries {
-            summaries.push(r(16., y, 344., y + 28.));
+        // 두 공급자를 한눈에 비교한다. 조치 건수까지 한 줄에 안 들어갈 때만 나눈다.
+        let split = match view.summaries.as_slice() {
+            [first, second] => {
+                let min = summary_width(p, first);
+                let max = 312. - summary_width(p, second);
+                (min <= max).then(|| 156_f32.clamp(min, max))
+            }
+            _ => None,
+        };
+        if let Some(split) = split {
+            summaries.push(r(16., y, 16. + split, y + 28.));
+            summaries.push(r(32. + split, y, 344., y + 28.));
             y += 28.;
-            // Keep common one/two-line changes from shifting the first account
-            // when pausing the last available account for a provider.
-            let height = paragraph_height(p, &summary.flyout_forecast, 312.).max(32.);
-            forecasts.push(r(32., y, 344., y + height));
-            y += height + 6.;
+        } else {
+            for _ in &view.summaries {
+                summaries.push(r(16., y, 344., y + 28.));
+                y += 28.;
+            }
         }
-        // An alert replaces the bar key without displacing account controls.
-        note = Some(r(32., y, 344., y + 20.));
-        y += 20.;
-        y += 8.;
+        for summary in view
+            .summaries
+            .iter()
+            .filter(|s| !s.flyout_forecast.is_empty())
+        {
+            let height = paragraph_height(p, &summary.flyout_forecast, GOAL_TEXT_WIDTH);
+            forecasts.push(r(16., y + 3., 344., y + 3. + height));
+            y += height + 7.;
+        }
+        // 사용 불가 경고는 범례와 같은 곳에 둔다. 마지막 계정을 멈춰도 행이 밀리지 않는다.
+        if view.note.is_some()
+            || view
+                .sections
+                .iter()
+                .flat_map(|s| &s.rows)
+                .any(|row| row.usage.as_ref().is_some_and(|u| !u.lines.is_empty()))
+        {
+            note = Some(r(16., y + 2., 344., y + 20.));
+            y += 22.;
+        }
+        y += 6.;
     }
     HeaderBox {
         rect: r(0., 0., WIDTH, y + 1.),
@@ -1099,10 +1173,67 @@ pub fn row_height(row: &v2::AccountRow, disabled_slot: bool) -> f32 {
         }
 }
 fn subscription_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
-    row.subscription_lines
+    visible_notes(row)
         .iter()
         .map(|text| 6. + paragraph_height(p, text, 328.))
         .sum()
+}
+/// 구독 기간만 알려 주는 날짜는 계정 메뉴에 둔다. 주의 문구가 함께 있으면
+/// 원래 날짜도 표시한다. 남겨 둘 양은 구독 정보 뒤에 붙는 별개 항목이다.
+pub(crate) fn visible_notes(row: &v2::AccountRow) -> &[String] {
+    let a = &row.raw;
+    let reserve = usize::from(a.reserve_5h > 0 || a.reserve_7d > 0);
+    let ordinary_date = match &a.subscription {
+        Some(qb_proto::AdminSubscription::Claude { .. }) => true,
+        Some(qb_proto::AdminSubscription::Codex {
+            active_until: Some(until),
+            ..
+        }) => v2::timestamp(until).is_some_and(|at| at > row.projected_at),
+        _ => false,
+    };
+    let start = usize::from(ordinary_date && row.subscription_lines.len() == reserve + 1);
+    let end = row.subscription_lines.len() - usize::from(folded_reserve(row).is_some());
+    &row.subscription_lines[start..end]
+}
+
+/// 평소에는 주황 눈금으로 충분한 경우만 설명을 접는다. 도달·경고 상태이거나
+/// 설정한 한도 중 하나라도 눈금이 없으면 계정 행에서 직접 읽을 수 있어야 한다.
+pub fn folded_reserve(row: &v2::AccountRow) -> Option<&str> {
+    let a = &row.raw;
+    if (a.reserve_5h == 0 && a.reserve_7d == 0)
+        || a.reserve_blocked
+        || v2::reserve_status::relevant(a)
+        || a.health.kind != "ready"
+        || a.refresh_attention
+        || row
+            .chip
+            .as_ref()
+            .is_some_and(|c| matches!(c.tone, v2::Tone::Bad | v2::Tone::Warn | v2::Tone::Limit))
+        || !matches!(
+            row.state,
+            v2::DisplayState::InUse | v2::DisplayState::Ready | v2::DisplayState::Paused
+        )
+        || row.forecast_warning
+        || row
+            .credits
+            .as_ref()
+            .is_some_and(|c| matches!(c.tone, v2::Tone::Warn | v2::Tone::Bad))
+    {
+        return None;
+    }
+    let lines = &row.usage.as_ref()?.lines;
+    for (slot, floor) in [("5h", a.reserve_5h), ("7d", a.reserve_7d)] {
+        if floor > 0
+            && !lines.iter().any(|line| {
+                v2::reserve_field(&line.window) == Some(slot)
+                    && line.reserve_floor == Some(floor)
+                    && line.window.remaining.is_some_and(|n| n > floor)
+            })
+        {
+            return None;
+        }
+    }
+    row.subscription_lines.last().map(String::as_str)
 }
 fn outside_note_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
     row.outside_note
@@ -1137,15 +1268,28 @@ fn reset_credit_cta(row: &v2::AccountRow) -> bool {
             .any(|w| w.account_scoped && w.raw.used_pct.is_some_and(|u| u >= 100.))
 }
 fn reset_credit_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
-    row.reset_credits
-        .as_ref()
-        .map_or(0., |line| 6. + paragraph_height(p, &line.text, 328.))
+    visible_inventory(row).map_or(0., |text| 6. + paragraph_height(p, text, 328.))
         + if reset_credit_cta(row) { 38. } else { 0. }
 }
-fn forecast_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
+pub(crate) fn visible_inventory(row: &v2::AccountRow) -> Option<&str> {
+    let line = row.reset_credits.as_ref()?;
+    let known = row
+        .raw
+        .reset_credits
+        .as_ref()
+        .and_then(|i| i.available_count);
+    (!line.text.is_empty() && (row.raw.provider != "codex" || known.is_some_and(|n| n > 0)))
+        .then_some(line.text.as_str())
+}
+
+pub(crate) fn visible_forecast(row: &v2::AccountRow) -> Option<&str> {
     row.forecast_lines
         .first()
-        .map_or(0., |text| 6. + paragraph_height(p, text, 328.))
+        .filter(|_| row.forecast_warning)
+        .map(String::as_str)
+}
+fn forecast_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
+    visible_forecast(row).map_or(0., |text| 6. + paragraph_height(p, text, 328.))
 }
 /// Name width that still shows an account ID and a short label.
 const NAME_KEEP: f32 = 150.;
@@ -1155,6 +1299,16 @@ fn plan_beside_name(name: f32, plan: Option<f32>, room: f32) -> Option<f32> {
     plan.filter(|plan| room - plan - 6. >= name.min(NAME_KEEP) - 2.)
 }
 fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) -> RowBox {
+    row_box_with_columns(row, disabled_slot, y, p, None)
+}
+
+fn row_box_with_columns(
+    row: &v2::AccountRow,
+    disabled_slot: bool,
+    y: f32,
+    p: &Presentation,
+    columns: Option<(f32, f32)>,
+) -> RowBox {
     let disabled_slot = disabled_slot && row.paid.is_none();
     if let Some(reason) = row.excluded_reason
         && row.paid.is_none()
@@ -1297,8 +1451,7 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
         )
     });
     let mut next = line1.bottom;
-    let subscription = row
-        .subscription_lines
+    let subscription = visible_notes(row)
         .iter()
         .map(|text| {
             next += 6.;
@@ -1343,13 +1496,11 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
             }
         } else if let Some(u) = &row.usage {
             next += 6.;
-            let inline = inline_limits(u, p);
+            let inline = inline_limits(row, p).map(|own| columns.unwrap_or(own));
             let pitch = if inline.is_some() { 22. } else { 26. };
             for (index, item) in u.lines.iter().enumerate() {
                 let top = next + index as f32 * pitch;
-                let reset_width = item
-                    .window
-                    .reset_text
+                let reset_width = reset_time(row, &item.window)
                     .as_deref()
                     .map(|s| advance(p, s, 12, false))
                     .unwrap_or(0.);
@@ -1404,21 +1555,11 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
             if u.lines.is_empty() {
                 let top = next;
                 usage = Some(r(16., top, 344., top + 16.));
-                let track = r(16., top + 20., 344., top + 24.);
-                bar = Some(track);
-                usage_lines.push(UsageLineBox {
-                    goal: None,
-                    credit_markers: Vec::new(),
-                    line: usage.unwrap(),
-                    reset: None,
-                    bar: track,
-                    fill: None,
-                });
             }
             // Later lines follow the height these limits really use, 6 px of it above.
             next += usage_height(row, p) - 6.;
         }
-        if let Some(text) = row.forecast_lines.first() {
+        if let Some(text) = visible_forecast(row) {
             next += 6.;
             let height = paragraph_height(p, text, 328.);
             forecast = Some(r(16., next, 344., next + height));
@@ -1457,9 +1598,9 @@ fn row_box(row: &v2::AccountRow, disabled_slot: bool, y: f32, p: &Presentation) 
             ));
             next += height;
         }
-        if let Some(line) = &row.reset_credits {
+        if let Some(text) = visible_inventory(row) {
             next += 6.;
-            let height = paragraph_height(p, &line.text, 328.);
+            let height = paragraph_height(p, text, 328.);
             reset_credits = Some(r(16., next, 344., next + height));
             next += height;
         }
@@ -1621,6 +1762,14 @@ fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
     ];
     if let Some(s) = &row.menu.refresh_warning {
         parts.push(Part::Info(s.clone(), false, 16.));
+    }
+    let visible = visible_notes(row);
+    for line in row
+        .subscription_lines
+        .iter()
+        .filter(|line| !visible.contains(line))
+    {
+        parts.push(Part::HintInfo(line.clone(), Some(line.clone()), 16.));
     }
     parts.push(Part::Gap(6.));
     for s in &row.menu.window_lines {
@@ -3049,34 +3198,23 @@ mod tests {
             assert_eq!(scene.hit_test(x, y), Some(&b.target));
         }
         let scene = Scene::build(&ready_view(), Presentation::default(), 1000.);
-        assert_eq!(scene.header.forecasts.len(), 2);
-        assert_eq!(
-            h(scene.header.rect),
-            125. + scene
-                .header
-                .forecasts
-                .iter()
-                .map(|area| h(*area) + 6.)
-                .sum::<f32>()
-        );
-        assert!(
-            scene
-                .header
-                .forecasts
-                .iter()
-                .all(|area| inside(*area, scene.header.rect))
-        );
+        assert!(scene.header.forecasts.is_empty());
+        assert_eq!(h(scene.header.rect), 75.);
         assert_eq!(scene.header.summaries.len(), 2);
-        let scene = Scene::build(&view(vec![relogin()], 0), Presentation::default(), 1000.);
+        let [first, second] = [scene.header.summaries[0], scene.header.summaries[1]];
+        assert!(first.right < second.left && first.top == second.top);
+        let empty_provider = &scene.sections[0];
+        assert_eq!(h(empty_provider.label), 0.);
+        let add = empty_provider.add_button.as_ref().unwrap();
+        let (x, y) = center(add.visual);
         assert_eq!(
-            h(scene.header.rect),
-            125. + scene
-                .header
-                .forecasts
-                .iter()
-                .map(|area| h(*area) + 6.)
-                .sum::<f32>()
+            scene.hit_test(x, y),
+            Some(&Target::AddProvider("claude".into()))
         );
+        let scene = Scene::build(&view(vec![relogin()], 0), Presentation::default(), 1000.);
+        assert!(scene.header.forecasts.is_empty());
+        assert!(scene.header.note.is_some());
+        assert_eq!(h(scene.header.rect), 97.);
         let scene = Scene::build(
             &ready_view(),
             Presentation {
@@ -3088,6 +3226,41 @@ mod tests {
         assert_eq!(h(scene.header.rect), 97.);
         assert!(scene.header.banner.is_some());
         assert!(scene.header.summaries.is_empty());
+    }
+
+    #[test]
+    fn only_scheduled_providers_add_a_measured_goal_line() {
+        let mut v = ready_view();
+        let mut p = Presentation::default();
+        v.summaries[1].flyout_forecast = "09:00까지 · 1개 계정 속도 부족".into();
+        let single = Scene::build(&v, p.clone(), 1000.);
+        assert_eq!(single.header.forecasts.len(), 1);
+        assert_eq!(h(single.header.forecasts[0]), 16.);
+        assert_eq!(h(single.header.rect), 75. + 23.);
+        v.summaries[0].flyout_forecast = "By tomorrow 09:00 · Measuring pace".into();
+        p.subtitle_lines
+            .insert(v.summaries[0].flyout_forecast.clone(), 2);
+        let both = Scene::build(&v, p.clone(), 1000.);
+        assert_eq!(both.header.forecasts.len(), 2);
+        assert_eq!(h(both.header.forecasts[0]), 32.);
+        assert!(both.header.forecasts[0].bottom < both.header.forecasts[1].top);
+        assert!(
+            both.header
+                .forecasts
+                .iter()
+                .all(|r| inside(*r, both.header.rect))
+        );
+        assert_eq!(h(both.header.rect), 75. + 23. + 39.);
+        for s in &v.summaries {
+            p.text_widths
+                .insert(text_key(&summary_status(s), 12, true), 126.);
+        }
+        let wide = Scene::build(&v, p, 1000.);
+        assert_eq!(
+            wide.header.summaries[0].bottom,
+            wide.header.summaries[1].top
+        );
+        assert!(wide.header.summaries[1].bottom <= wide.header.forecasts[0].top);
     }
     #[test]
     fn r27_codex_reset_line_and_cta_fit_actual_row_list_and_footer() {
@@ -3181,9 +3354,9 @@ mod tests {
         let v = ready_view();
         let scene = Scene::build(&v, Presentation::default(), 1000.);
         let row = scene.row("a").unwrap();
-        assert_eq!(h(row.rect), 118.);
-        assert_eq!(h(row.forecast.unwrap()), 16.);
-        assert!(inside(row.forecast.unwrap(), row.rect));
+        assert_eq!(h(row.rect), 66.);
+        assert!(row.forecast.is_none() && row.reset_credits.is_none());
+        assert!(find_row(&v, "a").unwrap().reset_credits.is_some());
         assert_eq!(row.hover.left, 4.);
         assert_eq!(row.hover.right, 356.);
         assert_eq!(row.more.left, 324.);
@@ -3191,8 +3364,7 @@ mod tests {
         assert_eq!(h(row.line1), 24.);
         assert_eq!(row.line1.top - row.rect.top, 10.);
         assert_eq!(h(row.usage.unwrap()), 16.);
-        assert_eq!(h(row.bar.unwrap()), 4.);
-        assert_eq!(row.bar.unwrap().top - row.usage.unwrap().bottom, 4.);
+        assert!(row.usage_lines.is_empty() && row.bar.is_none());
         let v = view(vec![relogin()], 0);
         assert!(
             Scene::build(&v, Presentation::default(), 1000.)
@@ -3236,7 +3408,7 @@ mod tests {
         );
         let scene = Scene::build(&v, Presentation::default(), 1000.);
         let row = scene.row("a").unwrap();
-        assert_eq!(h(row.rect), 148.);
+        assert_eq!(h(row.rect), 96.);
         assert_eq!(h(row.button.as_ref().unwrap().visual), 24.);
         assert!(row.credits.is_some());
     }
@@ -3249,7 +3421,9 @@ mod tests {
         ]);
         let scene = Scene::build(&view(vec![a], 1), Presentation::default(), 1000.);
         let row = scene.row("a").unwrap();
-        assert_eq!(h(row.rect), 144.);
+        assert_eq!(h(row.rect), 100.);
+        assert_eq!(h(row.bar.unwrap()), 4.);
+        assert_eq!(row.bar.unwrap().top - row.usage.unwrap().bottom, 4.);
         assert_eq!(row.usage_lines.len(), 2);
         assert_eq!(row.usage_lines[0].line.top, row.usage.unwrap().top);
         assert_eq!(
@@ -3322,14 +3496,151 @@ mod tests {
         );
     }
     #[test]
+    fn aligned_rows_keep_pause_and_resume_beside_the_same_quota_when_the_last_account_stops() {
+        for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
+            crate::i18n::with_language(language, || {
+                let mut a = account("a");
+                a["reserve_5h"] = json!(15);
+                a["windows"] = json!([
+                    {"name":"5h","used_pct":0,"reset_at":"2099-01-01T00:00:00Z"},
+                    {"name":"7d","used_pct":99,"reset_at":"2099-01-07T00:00:00Z"}
+                ]);
+                let mut b = account("b");
+                b["windows"] = json!([{"name":"7d","used_pct":80}]);
+                b["user_state"] = json!("paused");
+                b["pool_eligible"] = json!(false);
+                let active = view(vec![a.clone(), b.clone()], 1);
+                let p = Presentation {
+                    limits_inline: true,
+                    frozen: capture_order(&active),
+                    ..Default::default()
+                };
+                let before = Scene::build(&active, p.clone(), 540.);
+                assert!(active.note.is_none());
+                let row = before.row("a").unwrap();
+                assert_eq!(h(row.rect), 88.);
+                assert!(row.subscription.is_empty());
+                assert!(
+                    folded_reserve(find_row(&active, "a").unwrap())
+                        .unwrap()
+                        .contains("15%")
+                );
+                let bar = row.usage_lines[0].bar;
+                for id in ["a", "b"] {
+                    for line in &before.row(id).unwrap().usage_lines {
+                        assert_eq!((line.bar.left, line.bar.right), (bar.left, bar.right));
+                    }
+                }
+                let pause = pause_bounds(row);
+                let (x, y) = center(pause);
+                assert_eq!(before.hit_test(x, y), Some(&Target::Pause("a".into())));
+                a["user_state"] = json!("paused");
+                a["pool_eligible"] = json!(false);
+                let mut paused = view(vec![a, b], 0);
+                paused.note = Some("사용 불가".into());
+                let after = Scene::build(&paused, p, 540.);
+                assert_eq!(before.list, after.list);
+                assert_eq!(pause, pause_bounds(after.row("a").unwrap()));
+                assert_eq!(after.hit_test(x, y), Some(&Target::Resume("a".into())));
+            });
+        }
+    }
+
+    #[test]
+    fn ordinary_dates_and_zero_inventory_stay_in_the_menu_with_reserve_visible() {
+        let mut a = account("quiet");
+        a["subscription"] = json!({"provider":"codex","active_until":"2099-01-01T00:00:00Z"});
+        a["reset_credits"] = json!({"state":"fresh","available_count":0,"grants":[]});
+        a["reserve_7d"] = json!(15);
+        let v = view(vec![a], 1);
+        let row = find_row(&v, "quiet").unwrap();
+        assert_eq!(row.subscription_lines.len(), 2);
+        let scene = Scene::build(
+            &v,
+            Presentation {
+                overlay: Overlay::RowMenu("quiet".into()),
+                ..Default::default()
+            },
+            900.,
+        );
+        let boxes = scene.row("quiet").unwrap();
+        assert_eq!(boxes.subscription.len(), 1);
+        assert!(visible_notes(row)[0].contains("15%"));
+        assert!(boxes.reset_credits.is_none() && boxes.reset_credit_action.is_none());
+        let menu = scene.popup.as_ref().unwrap();
+        assert!(
+            menu.info
+                .iter()
+                .any(|info| info.text == row.subscription_lines[0])
+        );
+        assert!(
+            menu.info
+                .iter()
+                .any(|info| info.text == row.reset_credits.as_ref().unwrap().text)
+        );
+    }
+
+    #[test]
+    fn reserve_is_folded_only_when_all_floors_have_matching_usable_gauges() {
+        for (blocked, weekly, used, fold) in [
+            (false, true, 20, true),
+            (false, false, 20, false),
+            (true, true, 20, false),
+            (false, true, 85, false),
+        ] {
+            let mut a = account("reserved");
+            a["reserve_5h"] = json!(15);
+            a["reserve_7d"] = json!(10);
+            a["reserve_blocked"] = json!(blocked);
+            a["windows"] = json!([{"name":"5h","used_pct":used}]);
+            if weekly {
+                a["windows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"7d","used_pct":50}));
+            }
+            let v = view(vec![a], 1);
+            let row = find_row(&v, "reserved").unwrap();
+            assert_eq!(folded_reserve(row).is_some(), fold);
+            let note = &row.subscription_lines[0];
+            assert!(note.contains("15%") && note.contains("10%"));
+            let scene = Scene::build(
+                &v,
+                Presentation {
+                    overlay: Overlay::RowMenu("reserved".into()),
+                    ..Default::default()
+                },
+                900.,
+            );
+            assert_eq!(scene.row("reserved").unwrap().subscription.is_empty(), fold);
+            if fold {
+                let menu = scene.popup.as_ref().unwrap();
+                assert!(menu.info.iter().any(|i| i.tooltip.as_ref() == Some(note)));
+                assert!(menu.items.iter().any(|i| matches!(
+                    i.target,
+                    Target::Menu {
+                        action: MenuAction::OpenAccount,
+                        ..
+                    }
+                )));
+            }
+        }
+    }
+
+    #[test]
     fn lines_below_one_line_limits_move_up_with_them() {
         let mut spent = account("a");
         spent["windows"] = json!([
             {"name":"7d","used_pct":100,"reset_at":"2099-01-01T00:00:00Z"},
             {"name":"5h","used_pct":100,"reset_at":"2099-01-01T00:00:00Z"}
         ]);
+        let mut alert = view(vec![spent], 0);
+        let row = &mut alert.sections[1].rows[0];
+        row.forecast_warning = true;
+        row.forecast_lines = vec!["5시간 한도 소진 임박".into()];
+        row.reason = Some("요청 속도 조절 중".into());
         let mut seen = [false; 4];
-        for v in [ready_view(), view(vec![credits()], 0), view(vec![spent], 0)] {
+        for v in [ready_view(), view(vec![credits()], 0), alert] {
             let one_line = Presentation {
                 limits_inline: true,
                 ..Presentation::default()
@@ -3359,10 +3670,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            seen.iter().filter(|s| **s).count() >= 3,
-            "covered: {seen:?}"
-        );
+        assert_eq!(seen, [true; 4]);
     }
     #[test]
     fn bar_fill_is_remaining_minimum_and_no_zero_fill() {

@@ -487,6 +487,33 @@ mod release_probe_tests {
     }
 
     #[tokio::test]
+    async fn reserve_status_uses_selection_after_release_and_keeps_original_meter() {
+        let f = PollFixture::new();
+        let reset = Utc::now() + Duration::hours(1);
+        let at = f
+            .release(json!({"rate_limit":{"primary_window":{
+                "limit_window_seconds":18000,"used_percent":100,"status":"rejected","reset_at":reset
+            }}}))
+            .await;
+        let mut a = f.runtime.store.load(&f.id).unwrap();
+        a.reserve_5h = 10;
+        let raw = f.runtime.obs.quota_snapshot(&f.id).unwrap();
+        assert!(a.reserve_block(Some(&raw), at).unwrap().crossed());
+        let (_, before) = f.runtime.admin_reserve_status(&a, &raw, at);
+        assert!(before.short.unwrap().new_allowed);
+        assert_eq!(raw["windows"][0]["used_pct"].as_f64(), Some(100.));
+        let now = at + Duration::seconds(1);
+        let (fresh, _) = f.merge(
+            json!({"rate_limit":{"primary_window":{
+                "limit_window_seconds":18000,"used_percent":94,"reset_at":reset
+            }}}),
+            now,
+        );
+        let (_, after) = f.runtime.admin_reserve_status(&a, &fresh, now);
+        assert!(!after.short.unwrap().assigned_allowed);
+    }
+
+    #[tokio::test]
     async fn outage_release_poll_status_only_keeps_fresh_status_without_old_numbers() {
         for (status, rejected) in [("rejected", true), ("allowed", false)] {
             let f = PollFixture::new();
@@ -2605,9 +2632,22 @@ impl AccountRuntime {
             .await
             .map_err(|_| ())??;
         let now = Utc::now();
+        // 계정 목록, 대체 가능 여부, 창별 설명에 같은 시점의 판정을 쓴다.
+        let projections: BTreeMap<_, _> = accounts
+            .iter()
+            .map(|a| {
+                let quota = self.obs.quota_snapshot(&a.id).unwrap_or_default();
+                let (effective, status) = self.admin_reserve_status(a, &quota, now);
+                (a.id.as_str(), (quota, effective, status))
+            })
+            .collect();
         let reserve_eligible = |a: &Account| {
-            (a.reserve_5h == 0 && a.reserve_7d == 0)
-                || self.effective_reserve_block(a, now).is_none()
+            let status = &projections[a.id.as_str()].2;
+            status
+                .short
+                .iter()
+                .chain(&status.weekly)
+                .all(|w| w.assigned_allowed)
         };
         let eligible: Vec<_> = accounts
             .iter()
@@ -2752,7 +2792,8 @@ impl AccountRuntime {
                     && quota_notice
                         .as_ref()
                         .is_some_and(|notice| notice["action"] == "credits");
-                let quota = self.obs.quota_snapshot(&a.id).unwrap_or_default();
+                let (quota, effective, reserve_status) = &projections[a.id.as_str()];
+                let reserve_blocked = !reserve_eligible(a);
                 let pacing = self.pacing_snapshot(&a.id);
                 let backoff_until = pacing.rate_backoff_until.and_then(|until| {
                     let remaining = until.saturating_duration_since(Instant::now());
@@ -2804,20 +2845,11 @@ impl AccountRuntime {
                     .credit
                     .as_ref()
                     .and_then(|c| c.recent_credits_per_hour);
-                let usage_forecast = visible_usage_forecast(forecast, &quota, credits_in_use);
+                let usage_forecast = visible_usage_forecast(forecast, quota, credits_in_use);
                 Ok(AdminAccount {
-                    placement_capacity_tokens: {
-                        let mut effective = a.clone();
-                        quota_policy::project(
-                            &self.store,
-                            &self.obs,
-                            &mut effective,
-                            Some(&quota),
-                            now,
-                        );
-                        self.obs
-                            .placement_capacity_tokens(&effective, &quota, now, bindings)
-                    },
+                    placement_capacity_tokens: self
+                        .obs
+                        .placement_capacity_tokens(effective, quota, now, bindings),
                     outside_used: self.outside_used(&a.id),
                     pool_eligible: a.user_state == UserState::Active
                         && reserve_eligible(a)
@@ -2831,7 +2863,7 @@ impl AccountRuntime {
                         started_at: admin_view::time(value.started_at),
                     }),
                     quota_credit_releasable,
-                    credit_protected: credit_protected(a, &quota),
+                    credit_protected: credit_protected(a, quota),
                     recent_credits_per_hour,
                     observed_at: serde_json::from_value(quota["observed_at"].clone())
                         .map_err(|_| ())?,
@@ -2888,7 +2920,8 @@ impl AccountRuntime {
                     allow_credits: a.allow_credits,
                     reserve_5h: a.reserve_5h,
                     reserve_7d: a.reserve_7d,
-                    reserve_blocked: !reserve_eligible(a),
+                    reserve_blocked,
+                    reserve_status: Some(reserve_status.clone()),
                     refresh_attention: takeover_fenced.contains(&a.id)
                         || self
                             .refresh_attention

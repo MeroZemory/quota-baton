@@ -6,6 +6,7 @@ pub mod geometry;
 #[cfg(windows)]
 pub mod link;
 mod ops;
+pub(crate) use ops::LiveSettings as TrayPlanSettings;
 pub mod view;
 
 use crate::{

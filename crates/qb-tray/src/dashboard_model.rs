@@ -2617,6 +2617,24 @@ fn usage_projections(
         .collect()
 }
 
+pub(crate) fn normalized_remaining(
+    w: &HistoryWindow,
+    from: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Vec<(DateTime<Utc>, Option<f64>)> {
+    let mut normalized = BTreeMap::new();
+    for (t, p) in &w.points {
+        if *t >= from && *t <= now {
+            normalized.insert(
+                *t,
+                p.filter(|n| n.is_finite() && *n >= 0.)
+                    .map(|used| (100. - used).clamp(0., 100.)),
+            );
+        }
+    }
+    normalized.into_iter().collect()
+}
+
 pub(crate) fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<UsageTile> {
     let (from, _) = usage_domain(clock);
     account_rows(&snapshot.accounts)
@@ -2641,17 +2659,7 @@ pub(crate) fn usage_tiles(snapshot: &DashboardSnapshot, clock: &Clock) -> Vec<Us
                     .iter()
                     .filter(|w| !w.name.starts_with("7d_") && !w.name.contains("model:"))
                 {
-                    let mut normalized = BTreeMap::new();
-                    for (t, p) in &w.points {
-                        if *t >= from && *t <= clock.utc() {
-                            normalized.insert(
-                                *t,
-                                p.filter(|n| n.is_finite() && *n >= 0.)
-                                    .map(|used| (100. - used).clamp(0., 100.)),
-                            );
-                        }
-                    }
-                    let points: Vec<_> = normalized.into_iter().collect();
+                    let points = normalized_remaining(w, from, clock.utc());
                     let remaining = a
                         .windows
                         .iter()

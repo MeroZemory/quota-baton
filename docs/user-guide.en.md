@@ -97,7 +97,7 @@ Close Codex first. Preview with `quota-baton accounts takeover codex <home>` or 
 
 For **new sessions**, the proxy checks model access, quota, reset times and current load. It also accounts for recently launched sessions while waiting for usage updates, reducing the chance that a burst of new sessions will all use the same account.
 
-For **active sessions**, a short wait for a five-hour reset can preserve the prompt cache. A usage forecast or an earlier reset on another account won’t trigger a switch. Switching requires an eligible account and may discard cached input or earlier reasoning state.
+For **active sessions**, a short wait for a five-hour reset can preserve the prompt cache. A forecast or shared reset alone won’t trigger a switch. **Include existing chats** lets eligible chats move on their next request only when the destination has its own earlier deadline or no shared deadline applies. Switching requires an eligible account and may discard cached input or earlier reasoning state.
 
 The proxy never switches accounts mid-stream. Once it starts sending a response to the CLI, it won’t retry the request on another account. If the CLI stops, you may need to retry in the same conversation.
 
@@ -235,6 +235,10 @@ Hover over **Fixed** or **Flexible**, or focus either option with Tab, to see ho
 - **Flexible** is the default for new reserves in the app. It can use part of the reserve only if doubling the faster of the recent and average rates would still leave more than one percentage point unused at reset. If the estimate is uncertain, the reserve stays in place.
 - In both modes, 100% blocks all new requests. In-flight requests, delayed reports and usage outside quota-baton can still reduce the balance. Paid credits have a separate switch.
 
+At the threshold, the account list shows whether the reserve allows new chats, allows only chats already assigned here, or blocks the next request. Open the account to see which limit applies. For example, a flexible five-hour reserve can allow a request while a fixed weekly reserve blocks it. If the reading is missing or stale, check the status again before relying on it.
+
+**Requests in progress** includes connection attempts and retries at the last check. A request already sent can finish after the next one is blocked. The number beside the account name counts recently active conversations.
+
 If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (**Keep unused** under Accounts in the quota-baton app).
 
 ## Plan for a reset
@@ -243,11 +247,17 @@ Open **Accounts → Summary → Set planned reset** to enter a local time for Co
 
 A shared deadline guides new conversations. It does not move existing conversations, enable Fast mode or spend a reset credit. On Codex, you can also prioritize an account until five minutes before its earliest eligible credit expires. Automatic use requires separate consent.
 
+In rebalance mode, to let an account take over existing conversations, turn on **Include existing chats** under **Assignment priority** for that account. Its deadline must be earlier than the shared deadline, or there must be no shared deadline. A tie goes to the shared deadline.
+
+If the account is likely to have quota left at the deadline, an eligible conversation can move on its next request. The previous request must have been at most 512 KiB. Resending context can use extra quota. After the assigned conversation count changes, the account waits at least a minute before taking another priority transfer.
+
 When measurements are reliable, quota-baton compares how many input tokens each account can still handle after reserves and current work. The tighter of its five-hour and weekly limits wins. An account already on track to run out early can yield to another one. Without enough observations, quota-baton skips that comparison.
 
 Check **Summary** or **Usage** to see whether all eligible accounts are on track. The multiplier belongs to the account that needs the largest increase. For example, with 60% left, a 20% reserve and four hours to go, you need ten percentage points per hour. If that account is using five points per hour, it needs twice its current pace. Other accounts may already be on track.
 
-Open **Pace by account** to compare each account’s current and required rates and estimated finish time. If recent samples are sparse, the app checks the last one or two hours in the same window, then falls back to the average since reset. A missing estimate or a five-hour limit that could interrupt the work prevents an overall multiplier. Reassigning work can change the estimates.
+The top of the tray shows how many accounts are available for each provider. A planned reset adds a deadline and a pace check for that provider. Hover over the provider for the next account likely to run out, or over a limit bar for the forecast and reserve. If increasing the pace could exhaust a five-hour limit, the tray flags that risk.
+
+Choose **Open app → Accounts → Summary**. Expand the weekly balance to see which accounts count toward it. Open **Pace by account** to compare each account’s current and required rates and estimated finish time. If recent samples are sparse, the app checks the last one or two hours in the same window, then falls back to the average since reset. A missing estimate or a five-hour limit that could interrupt the work prevents an overall multiplier. Reassigning work can change the estimates.
 
 A planned reset is an estimate. The provider might issue a credit instead. **Overall pace** estimates how much faster you could work at the current split without hitting the tightest limit. It excludes paid credits and the flexible part of reserves. If the rate is too uncertain, the app omits the multiplier.
 

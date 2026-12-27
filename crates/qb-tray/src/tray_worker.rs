@@ -206,6 +206,7 @@ impl Worker {
                 let mut tasks = JoinSet::new();
                 let health_task = tokio::spawn(health_loop(hwnd, supervision.clone(), health.clone(), refresh_tx.clone()));
                 let conversations_task=tokio::spawn(reader.clone().run(hwnd));
+                let plan_task = tokio::spawn(plan_loop(hwnd, visible_rx.clone()));
                 let events_task = tokio::spawn(events_loop(hwnd, visible_rx, refresh_tx, reader));
                 let mut refreshing: Option<tokio::task::JoinHandle<()>> = None;
                 let mut dirty = false;
@@ -234,6 +235,7 @@ impl Worker {
                 urgent_rx.close();
                 health_task.abort();
                 events_task.abort();
+                plan_task.abort();
                 conversations_task.abort();
                 if let Some(task) = refreshing { task.abort(); }
                 // Drain accepted actions for up to five seconds on this worker, never
@@ -795,6 +797,88 @@ fn post_burst(hwnd: isize, count: u32) {
         );
     }
 }
+type SharedPlan = Arc<qb_tray::v2::shared_pace::Plan>;
+#[derive(Default)]
+struct PublishedPlan {
+    revision: u64,
+    value: Option<SharedPlan>,
+}
+impl PublishedPlan {
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.value = None;
+    }
+    fn publish(&mut self, revision: u64, value: Option<SharedPlan>) -> bool {
+        if self.revision != revision || (value.is_none() && self.value.is_none()) {
+            return false;
+        }
+        self.value = value;
+        true
+    }
+}
+static PLAN: Mutex<PublishedPlan> = Mutex::new(PublishedPlan {
+    revision: 0,
+    value: None,
+});
+static PLAN_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(super) fn settings_changed() {
+    PLAN.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+    PLAN_CHANGED.notify_one();
+}
+
+pub(super) fn shared_plan() -> Option<SharedPlan> {
+    PLAN.lock().unwrap_or_else(|e| e.into_inner()).value.clone()
+}
+
+// 상태 스트림과 별도로 읽는다. 지연·실패가 계정 조작과 코어 상태 판정에 영향을 주지 않는다.
+async fn plan_loop(hwnd: isize, mut visible: watch::Receiver<bool>) {
+    loop {
+        if !*visible.borrow_and_update() {
+            PLAN.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+            if visible.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let revision = PLAN.lock().unwrap_or_else(|e| e.into_inner()).revision;
+        let read = async {
+            let client = AdminClient::from_home().ok()?;
+            client.tray_plan().await.ok().flatten().map(Arc::new)
+        };
+        tokio::select! {
+            biased;
+            _=PLAN_CHANGED.notified()=>continue,
+            _=visible.changed()=>continue,
+            result=tokio::time::timeout(Duration::from_secs(8),read)=>{
+                let next=result.ok().flatten();
+                let mut lock=PLAN.lock().unwrap_or_else(|e| e.into_inner());
+                if !visible.has_changed().unwrap_or(true) && lock.publish(revision,next) {
+                    super::invalidate_model();
+                    post(hwnd,super::STATE_CHANGED);
+                }
+            }
+        }
+        tokio::select! {
+            _=visible.changed()=>{},
+            _=PLAN_CHANGED.notified()=>{},
+            _=tokio::time::sleep(Duration::from_secs(30))=>{}
+        }
+    }
+}
+
+#[test]
+fn stale_plan_cannot_reappear_after_calendar_edit() {
+    let mut p = PublishedPlan::default();
+    let old = p.revision;
+    p.invalidate();
+    assert!(!p.publish(old, Some(Arc::default())));
+    assert!(p.value.is_none());
+    assert!(p.publish(p.revision, Some(Arc::default())));
+    assert!(!p.publish(old, None));
+    assert!(p.value.is_some());
+}
+
 async fn events_loop(
     hwnd: isize,
     mut visible: watch::Receiver<bool>,

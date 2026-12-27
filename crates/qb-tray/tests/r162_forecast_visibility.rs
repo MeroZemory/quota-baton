@@ -428,20 +428,27 @@ fn audit_flyout(view: &v2::View, height: u32) -> String {
     let engine = v2_text::Text::new().unwrap();
     let r = row(view, "visible");
     let text = &r.forecast_lines[0];
-    assert!(
-        p.subtitle_lines.contains_key(text),
-        "real flyout measurement omitted summary"
-    );
     let row_box = scene.row("visible").expect("real flyout account box");
-    let rect = row_box.forecast.expect("painted forecast rectangle");
-    assert!(contains(row_box.rect, rect));
-    assert!(
-        contains(scene.list, rect),
-        "fixture summary must actually be visible"
-    );
-    let mut evidence = measured_fits(&engine, text, rect, flyout_style(r.forecast_warning));
-    assert_eq!(scene.header.forecasts.len(), view.summaries.len());
-    for (summary, rect) in view.summaries.iter().zip(&scene.header.forecasts) {
+    let mut evidence = String::new();
+    if r.forecast_warning {
+        assert!(p.subtitle_lines.contains_key(text));
+        let rect = row_box.forecast.expect("warning must stay visible");
+        assert!(contains(row_box.rect, rect) && contains(scene.list, rect));
+        evidence.push_str(&measured_fits(&engine, text, rect, flyout_style(true)));
+    } else {
+        assert!(
+            row_box.forecast.is_none(),
+            "ordinary forecasts belong to the tooltip"
+        );
+        assert!(!r.forecast_tooltip.is_empty());
+    }
+    let goals: Vec<_> = view
+        .summaries
+        .iter()
+        .filter(|s| !s.flyout_forecast.is_empty())
+        .collect();
+    assert_eq!(scene.header.forecasts.len(), goals.len());
+    for (summary, rect) in goals.iter().zip(&scene.header.forecasts) {
         assert!(p.subtitle_lines.contains_key(&summary.flyout_forecast));
         assert!(contains(scene.header.rect, *rect));
         evidence.push_str(&measured_fits(

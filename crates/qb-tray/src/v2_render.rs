@@ -10,7 +10,7 @@ use windows::{
     Win32::Graphics::{
         Direct2D::{
             Common::{D2D_RECT_F, D2D1_COLOR_F},
-            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1RenderTarget,
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT, ID2D1RenderTarget,
         },
         DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD},
     },
@@ -208,11 +208,28 @@ impl Renderer {
             }
         }
         for summary in &view.summaries {
+            let status = g::summary_status(summary);
+            let alert = g::summary_alert(summary);
+            for (text, size) in [
+                (summary.provider_label.as_str(), 13),
+                (status.as_str(), 12),
+                (alert.as_deref().unwrap_or(""), 12),
+            ] {
+                p.text_widths
+                    .insert(g::text_key(text, size, true), self.width(text, size, true)?);
+            }
+            if summary.flyout_forecast.is_empty() {
+                continue;
+            }
             let mut s = style(12., false, 16.);
             s.wrap = Wrap::KeepAll;
             let lines = self
                 .text
-                .measure(&summary.flyout_forecast, bounds(r(0., 0., 312., 65536.)), s)?
+                .measure(
+                    &summary.flyout_forecast,
+                    bounds(r(0., 0., g::GOAL_TEXT_WIDTH, 65536.)),
+                    s,
+                )?
                 .total_lines;
             p.subtitle_lines
                 .insert(summary.flyout_forecast.clone(), lines.max(1));
@@ -248,24 +265,22 @@ impl Renderer {
                 }
                 continue;
             }
-            // One-line limits place the gauge after the widest label and
-            // remaining text, so geometry needs their real widths.
-            if p.limits_inline
-                && let Some(usage) = &row.usage
-            {
+            // 한 줄과 글자 위 배치에서 모두 같은 날짜와 퍼센트 글꼴을 잰다.
+            if let Some(usage) = &row.usage {
                 for line in &usage.lines {
                     let rest = g::remaining_text(&line.window);
+                    let reset = g::reset_time(row, &line.window);
                     for (text, bold) in [
                         (line.window.label.as_str(), false),
                         (rest.as_str(), true),
-                        (line.window.reset_text.as_deref().unwrap_or(""), false),
+                        (reset.as_deref().unwrap_or(""), false),
                     ] {
                         p.text_widths
                             .insert(g::text_key(text, 12, bold), self.width(text, 12, bold)?);
                     }
                 }
             }
-            for line in &row.subscription_lines {
+            for line in g::visible_notes(row) {
                 let mut s = style(12., false, 16.);
                 s.wrap = Wrap::KeepAll;
                 let lines = self
@@ -274,14 +289,14 @@ impl Renderer {
                     .total_lines;
                 p.subtitle_lines.insert(line.clone(), lines.max(1));
             }
-            if let Some(line) = &row.reset_credits {
+            if let Some(text) = g::visible_inventory(row) {
                 let mut s = style(12., false, 16.);
                 s.wrap = Wrap::KeepAll;
                 let lines = self
                     .text
-                    .measure(&line.text, bounds(r(0., 0., 328., 65536.)), s)?
+                    .measure(text, bounds(r(0., 0., 328., 65536.)), s)?
                     .total_lines;
-                p.subtitle_lines.insert(line.text.clone(), lines.max(1));
+                p.subtitle_lines.insert(text.to_owned(), lines.max(1));
             }
             if let Some(note) = &row.outside_note {
                 let mut s = style(12., false, 16.);
@@ -292,14 +307,14 @@ impl Renderer {
                     .total_lines;
                 p.subtitle_lines.insert(note.clone(), lines.max(1));
             }
-            if let Some(line) = row.forecast_lines.first() {
+            if let Some(line) = g::visible_forecast(row) {
                 let mut s = style(12., row.forecast_warning, 16.);
                 s.wrap = Wrap::KeepAll;
                 let lines = self
                     .text
                     .measure(line, bounds(r(0., 0., 328., 65536.)), s)?
                     .total_lines;
-                p.subtitle_lines.insert(line.clone(), lines.max(1));
+                p.subtitle_lines.insert(line.to_owned(), lines.max(1));
             }
             p.text_widths.insert(
                 g::text_key(&row.name, 15, true),
@@ -314,29 +329,6 @@ impl Renderer {
             }
             if let Some(action) = &row.action {
                 labels.push(action.label);
-            }
-            if let Some(usage) = &row.usage {
-                if usage.lines.is_empty() {
-                    labels.push(&usage.text);
-                } else {
-                    for line in &usage.lines {
-                        labels.push(&line.window.label);
-                        if let Some(reset) = line.window.reset_text.as_deref() {
-                            labels.push(reset);
-                        }
-                    }
-                }
-                for line in &usage.lines {
-                    if let Some(remaining) = line.window.remaining {
-                        let text = crate::i18n::format("{0}% 남음", &[remaining.to_string()]);
-                        for (size, bold) in [(12, true), (13, true)] {
-                            p.text_widths.insert(
-                                g::text_key(&text, size, bold),
-                                self.width(&text, size, bold)?,
-                            );
-                        }
-                    }
-                }
             }
             for text in labels {
                 for (size, bold) in [(12, false), (12, true), (13, false), (13, true)] {
@@ -842,116 +834,220 @@ impl Renderer {
                 1.,
             )?;
         } else {
-            for (summary, box_) in view.summaries.iter().zip(&scene.header.summaries) {
-                let y = box_.top + 5.;
+            for (summary, rect) in view.summaries.iter().zip(&scene.header.summaries) {
+                let y = rect.top + 5.;
                 let dot = p.dots[match summary.tone {
                     v2::Tone::Ok => 0,
                     v2::Tone::Warn => 1,
                     v2::Tone::Bad => 2,
                     _ => 3,
                 }];
-                let brush = self.text.solid_brush(target, rgb(dot, 1.))?;
-                unsafe {
-                    target.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: windows_numerics::Vector2 {
-                                X: 20.,
-                                Y: box_.top + 14.,
-                            },
-                            radiusX: 4.,
-                            radiusY: 4.,
-                        },
-                        &brush,
-                    )
-                };
+                self.fill(target, r(rect.left, y + 5., 8., 8.), dot, 1., 4.)?;
+                let x = rect.left + 14.;
                 let name_width = self.width(&summary.provider_label, 13, true)?;
                 self.text(
                     target,
-                    r(32., y, name_width, 18.),
+                    r(x, y, name_width, 18.),
                     &summary.provider_label,
                     style(13., true, 18.),
                     p.text,
                     1.,
                 )?;
-                let x = 32. + name_width + 6.;
-                let verdict = summary.verdict.text();
-                let verdict_width = self.width(verdict, 13, false)?;
+                let x = x + name_width + 6.;
+                let status = g::summary_status(summary);
+                let width = self.width(&status, 12, true)?;
                 self.text(
                     target,
-                    r(x, y, verdict_width, 18.),
-                    verdict,
-                    style(13., false, 18.),
+                    r(x, y, width, 18.),
+                    &status,
+                    style(12., true, 18.),
                     p.tone(summary.tone),
                     1.,
                 )?;
-                let detail_left = x + verdict_width + 12.;
-                let todo = if summary.todo > 0 {
-                    crate::i18n::format("할 일 {0}", &[(summary.todo).to_string()])
-                } else {
-                    String::new()
-                };
-                let todo_width = if todo.is_empty() {
-                    0.
-                } else {
-                    self.width(&todo, 12, true)?
-                };
-                let separator_width = if todo.is_empty() {
-                    0.
-                } else {
-                    self.width(" · ", 12, false)?
-                };
-                let detail_right = 344. - todo_width - separator_width;
-                let mut s = style(12., false, 18.);
-                s.align = Align::Trailing;
-                self.text(
-                    target,
-                    r(detail_left, y, (detail_right - detail_left).max(0.), 18.),
-                    &summary.detail,
-                    s,
-                    p.secondary,
-                    1.,
-                )?;
-                if !todo.is_empty() {
+                if let Some(alert) = g::summary_alert(summary) {
                     self.text(
                         target,
-                        r(detail_right, y, separator_width, 18.),
-                        " · ",
-                        style(12., false, 18.),
-                        p.secondary,
-                        1.,
-                    )?;
-                    self.text(
-                        target,
-                        r(344. - todo_width, y, todo_width, 18.),
-                        &todo,
+                        r(x + width + 6., y, rect.right - x - width - 6., 18.),
+                        &alert,
                         style(12., true, 18.),
                         p.bad,
                         1.,
                     )?;
                 }
             }
+            if let [first, second] = scene.header.summaries.as_slice()
+                && first.top == second.top
+            {
+                self.fill(
+                    target,
+                    r(first.right + 7., first.top + 6., 1., 16.),
+                    p.border,
+                    1.,
+                    0.,
+                )?;
+            }
         }
-        for (summary, area) in view.summaries.iter().zip(&scene.header.forecasts) {
-            let mut s = style(12., false, 16.);
-            s.wrap = Wrap::KeepAll;
-            self.text(target, *area, &summary.flyout_forecast, s, p.secondary, 1.)?;
-        }
-        if let Some(b) = scene.header.note {
+        for (summary, area) in view
+            .summaries
+            .iter()
+            .filter(|s| !s.flyout_forecast.is_empty())
+            .zip(&scene.header.forecasts)
+        {
+            // 짧은 목표 한 줄은 해당 공급자와 붙여 읽는다. 실제 초기화 시각은 각 막대 옆에 둔다.
+            let x = area.right - g::GOAL_TEXT_WIDTH;
+            let (cx, cy) = (area.left + 5., area.top + 8.);
+            self.stroke(
+                target,
+                r(cx - 5., cy - 5., 10., 10.),
+                p.accent,
+                1.25,
+                5.,
+                1.,
+            )?;
+            self.line(target, [cx, cy - 3.], [cx, cy], p.accent, 1.25, 1.)?;
+            self.line(target, [cx, cy], [cx + 2.5, cy + 1.], p.accent, 1.25, 1.)?;
             self.text(
                 target,
-                b,
-                if scene.core_ok {
-                    view.note.as_deref().unwrap_or_else(|| v2::bar_key(view))
-                } else {
-                    o.core_note
-                        .unwrap_or(crate::i18n::static_text("코어 상태를 읽지 못했습니다"))
-                },
-                style(12., false, 16.),
-                p.secondary,
+                r(area.left + 14., area.top, x - area.left - 14., 16.),
+                &summary.provider_label,
+                style(12., true, 16.),
+                p.accent,
+                1.,
+            )?;
+            let mut s = style(12., false, 16.);
+            s.wrap = Wrap::KeepAll;
+            self.text(
+                target,
+                Rect { left: x, ..*area },
+                &summary.flyout_forecast,
+                s,
+                p.text,
                 1.,
             )?;
         }
+        if let Some(b) = scene.header.note {
+            if !scene.core_ok {
+                self.text(
+                    target,
+                    b,
+                    o.core_note
+                        .unwrap_or(crate::i18n::static_text("코어 상태를 읽지 못했습니다")),
+                    style(12., false, 16.),
+                    p.secondary,
+                    1.,
+                )?;
+            } else if let Some(warning) = &view.note {
+                self.text(target, b, warning, style(12., true, 18.), p.bad, 1.)?;
+            } else {
+                self.gauge_key(target, scene, view, b)?;
+            }
+        }
         self.fill(target, scene.header.divider, p.divider, 1., 0.)
+    }
+
+    fn goal_symbol(&self, target: &ID2D1RenderTarget, x: f32, y: f32, alpha: f32) -> Result<()> {
+        let symbol = g::GoalMarker {
+            hit: r(x - 5., y, 10., 6.),
+            tooltip: String::new(),
+        };
+        for (rect, inner) in symbol.bands() {
+            let color = if inner {
+                crate::v2_colors::GOAL_TICK
+            } else {
+                crate::v2_colors::PACE_EDGE
+            };
+            self.fill(target, rect, color, alpha, 0.)?;
+        }
+        Ok(())
+    }
+
+    fn gauge_key(
+        &self,
+        target: &ID2D1RenderTarget,
+        scene: &g::Scene,
+        view: &v2::View,
+        area: Rect,
+    ) -> Result<()> {
+        let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
+        let p = self.palette;
+        let mut regular = false;
+        let mut reserve = false;
+        for row in view.sections.iter().flat_map(|s| &s.rows) {
+            if let Some(usage) = &row.usage {
+                regular |= usage
+                    .lines
+                    .iter()
+                    .any(|l| l.window.pace_remaining(row.projected_at).is_some());
+                reserve |= usage.lines.iter().any(|l| l.reserve_floor.is_some());
+            }
+        }
+        let mut lines = scene
+            .sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .flat_map(|r| &r.usage_lines);
+        let credit = lines.clone().any(|line| !line.credit_markers.is_empty());
+        let goal = lines.any(|line| line.goal.is_some());
+        let mut x = area.left;
+        let y = area.top;
+        self.fill(target, r(x, y + 7., 14., 4.), p.bars[0], 1., 2.)?;
+        x += 19.;
+        let left = if en { "Left" } else { "잔여량" };
+        self.text(
+            target,
+            r(x, y, area.right - x, 18.),
+            left,
+            style(12., false, 18.),
+            p.secondary,
+            1.,
+        )?;
+        x += self.width(left, 12, false)?;
+        for (show, color, ko, english) in [
+            (
+                regular,
+                Some(crate::v2_colors::PACE_TICK),
+                "남은 시간",
+                "Time left",
+            ),
+            (reserve, Some(p.warning), "남겨 둘 양", "Reserve"),
+            (
+                credit,
+                Some(crate::v2_colors::CREDIT_TICK),
+                "리셋권",
+                "Reset credit",
+            ),
+            (goal, None, "개인 목표", "My goal"),
+        ] {
+            if !show {
+                continue;
+            }
+            x += 13.;
+            if let Some(color) = color {
+                self.fill(
+                    target,
+                    r(x, y + 4., 4., 10.),
+                    crate::v2_colors::PACE_EDGE,
+                    1.,
+                    0.,
+                )?;
+                self.fill(target, r(x + 1., y + 5., 2., 8.), color, 1., 0.)?;
+                x += 9.;
+            } else {
+                self.goal_symbol(target, x + 5., y + 6., 1.)?;
+                x += 14.;
+            }
+            let text = if en { english } else { ko };
+            self.text(
+                target,
+                r(x, y, area.right - x, 18.),
+                text,
+                style(12., false, 18.),
+                p.secondary,
+                1.,
+            )?;
+            x += self.width(text, 12, false)?;
+        }
+        Ok(())
     }
     fn list(
         &self,
@@ -1118,7 +1214,7 @@ impl Renderer {
                 .sections
                 .iter()
                 .find(|s| s.provider == section.provider);
-            if section.provider != v2::EXCLUDED_GROUP_KEY {
+            if section.provider != v2::EXCLUDED_GROUP_KEY && section.empty_message.is_none() {
                 let band = section.label;
                 let (fill, edge) = p.group(&section.provider);
                 self.fill(target, band, edge, alpha, 0.)?;
@@ -1136,6 +1232,39 @@ impl Renderer {
                     p.text,
                     alpha,
                 )?;
+                if section.rows.iter().any(|row| !row.usage_lines.is_empty()) {
+                    let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
+                    let start = section
+                        .rows
+                        .iter()
+                        .flat_map(|row| &row.usage_lines)
+                        .find(|line| line.bar.left > line.line.right)
+                        .map_or(102., |line| line.bar.left);
+                    self.text(
+                        target,
+                        r(start.min(176.), band.top + 7., 80., 18.),
+                        if en { "Remaining" } else { "남은 한도" },
+                        style(12., false, 18.),
+                        p.secondary,
+                        alpha,
+                    )?;
+                    if section
+                        .rows
+                        .iter()
+                        .any(|row| row.usage_lines.iter().any(|l| l.reset.is_some()))
+                    {
+                        let mut time = style(12., false, 18.);
+                        time.align = Align::Trailing;
+                        self.text(
+                            target,
+                            r(258., band.top + 7., 86., 18.),
+                            if en { "Resets" } else { "초기화" },
+                            time,
+                            p.secondary,
+                            alpha,
+                        )?;
+                    }
+                }
             }
             for divider in &section.dividers {
                 self.fill(target, *divider, p.divider, alpha, 0.)?;
@@ -1366,7 +1495,7 @@ impl Renderer {
             s.wrap = Wrap::KeepAll;
             self.text(target, rect, note, s, p.secondary, alpha)?;
         }
-        for (line, rect) in row.subscription_lines.iter().zip(&b.subscription) {
+        for (line, rect) in g::visible_notes(row).iter().zip(&b.subscription) {
             let mut s = style(12., false, 16.);
             s.wrap = Wrap::KeepAll;
             self.text(target, *rect, line, s, p.secondary, alpha)?;
@@ -1403,20 +1532,22 @@ impl Renderer {
                     label_width = label_width.max(self.width(&line.window.label, 12, false)?);
                 }
                 for (line, boxes) in usage.lines.iter().zip(&b.usage_lines) {
+                    let rest = g::remaining_text(&line.window);
+                    let rest_width = self.width(&rest, 12, true)?;
+                    let label_width = label_width
+                        .min((boxes.line.right - boxes.line.left - rest_width - 4.).max(0.));
                     self.text(
                         target,
-                        r(
-                            boxes.line.left,
-                            boxes.line.top,
-                            label_width.min(boxes.line.right - boxes.line.left),
-                            16.,
-                        ),
+                        r(boxes.line.left, boxes.line.top, label_width, 16.),
                         &line.window.label,
                         style(12., false, 16.),
                         p.secondary,
                         alpha,
                     )?;
-                    let rest = g::remaining_text(&line.window);
+                    let mut number = style(12., true, 16.);
+                    if boxes.bar.left > boxes.line.right {
+                        number.align = Align::Trailing;
+                    }
                     self.text(
                         target,
                         r(
@@ -1426,16 +1557,16 @@ impl Renderer {
                             16.,
                         ),
                         &rest,
-                        style(12., true, 16.),
+                        number,
                         p.text,
                         alpha,
                     )?;
-                    if let Some(reset) = &line.window.reset_text
+                    if let Some(reset) = g::reset_time(row, &line.window)
                         && let Some(reset_rect) = boxes.reset
                     {
                         let mut s = style(12., false, 16.);
                         s.align = Align::Trailing;
-                        self.text(target, reset_rect, reset, s, p.secondary, alpha)?;
+                        self.text(target, reset_rect, &reset, s, p.secondary, alpha)?;
                     }
                     self.fill(target, boxes.bar, p.track, alpha, 2.)?;
                     if line.bar_tone == v2::BarTone::Limit {
@@ -1503,7 +1634,7 @@ impl Renderer {
                 }
             }
         }
-        if let (Some(line), Some(area)) = (row.forecast_lines.first(), b.forecast) {
+        if let (Some(line), Some(area)) = (g::visible_forecast(row), b.forecast) {
             let mut s = style(12., row.forecast_warning, 16.);
             s.wrap = Wrap::KeepAll;
             self.text(
@@ -1529,10 +1660,10 @@ impl Renderer {
                 alpha,
             )?;
         }
-        if let (Some(line), Some(area)) = (&row.reset_credits, b.reset_credits) {
+        if let (Some(text), Some(area)) = (g::visible_inventory(row), b.reset_credits) {
             let mut s = style(12., false, 16.);
             s.wrap = Wrap::KeepAll;
-            self.text(target, area, &line.text, s, p.secondary, alpha)?;
+            self.text(target, area, text, s, p.secondary, alpha)?;
         }
         if let (Some(reason), Some(rect)) = (&row.reason, b.reason) {
             self.text(
@@ -1673,7 +1804,9 @@ impl Renderer {
                     {
                         let value = window.remaining.map_or_else(
                             || crate::i18n::static_text("사용량 확인 전").into(),
-                            |n| crate::i18n::format("{0}% 남음", &[n.to_string()]),
+                            |n| {
+                                crate::i18n::format("{0}% 남음", &[v2::remaining_number(window, n)])
+                            },
                         );
                         let rest = window
                             .reset_text
@@ -2500,7 +2633,8 @@ mod r19_immutable_metrics_tests {
         cases.extend(
             view.summaries
                 .iter()
-                .map(|s| (s.flyout_forecast.clone(), 312., 65536., false, true)),
+                .filter(|s| !s.flyout_forecast.is_empty())
+                .map(|s| (s.flyout_forecast.clone(), 270., 65536., false, true)),
         );
         for row in view
             .sections
@@ -2508,21 +2642,21 @@ mod r19_immutable_metrics_tests {
             .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
         {
             cases.extend(
-                row.subscription_lines
+                g::visible_notes(row)
                     .iter()
                     .cloned()
                     .map(|s| (s, 328., 65536., false, true)),
             );
             if row.excluded_reason.is_none()
-                && let Some(line) = &row.reset_credits
+                && let Some(line) = g::visible_inventory(row)
             {
-                cases.push((line.text.clone(), 328., 65536., false, true));
+                cases.push((line.to_owned(), 328., 65536., false, true));
             }
             if let Some(s) = &row.outside_note {
                 cases.push((s.clone(), 328., 65536., false, true));
             }
-            if let Some(s) = row.forecast_lines.first() {
-                cases.push((s.clone(), 328., 65536., row.forecast_warning, true));
+            if let Some(s) = g::visible_forecast(row) {
+                cases.push((s.to_owned(), 328., 65536., true, true));
             }
         }
         for (text, width, height, bold, at_least_one) in cases {
@@ -2549,7 +2683,11 @@ mod r19_immutable_metrics_tests {
     fn r19_immutable_metrics_nine_account_raw_geometry_and_warm_zero_creations() -> Result<()> {
         for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
             crate::i18n::with_language(language, || -> Result<()> {
-                let view = nine_account_view();
+                let mut view = nine_account_view();
+                view.summaries[1].flyout_forecast = "09:00 · 2 behind pace".into();
+                let first = &mut view.sections[0].rows[0];
+                first.forecast_warning = true;
+                first.forecast_lines = vec!["5h · 02:10".into()];
                 let renderer = Renderer::new(false)?;
                 renderer.begin_flyout_phase_stats();
                 let mut cold = presentation(0.);

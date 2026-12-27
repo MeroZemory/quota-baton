@@ -44,11 +44,17 @@ fn input(rows: &[Row], now: SystemTime) -> Result<v2::View> {
     struct Fixture {
         #[serde(default)]
         paid_keys: Vec<qb_core::paid::PaidKeyView>,
+        #[serde(default)]
+        planned_reset: Option<v2::shared_pace::Plan>,
     }
     let fixture: Fixture =
         serde_json::from_str(json).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
-    v2::project_with_paid(json, now, &fixture.paid_keys)
-        .map_err(|_| Error::from_hresult(E_INVALIDARG))
+    let mut view = v2::project_with_paid(json, now, &fixture.paid_keys)
+        .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+    if let Some(plan) = fixture.planned_reset {
+        plan.apply(&mut view, now.into());
+    }
+    Ok(view)
 }
 fn presentation(
     view: &v2::View,
@@ -343,16 +349,11 @@ mod tests {
         let rows=crate::parse_state(r#"{"accounts":[{"id":"cl","provider":"claude","user_state":"disabled"},{"id":"cx","provider":"codex","user_state":"disabled"}]}"#).unwrap();
         let (_, _, list) = prepared(&rows, false, SystemTime::now(), false, true, None).unwrap();
         assert_eq!(state_height(&rows, false, None), list.rect.bottom);
-        assert_eq!(list.header.forecasts.len(), 2);
-        assert_eq!(
-            list.header
-                .forecasts
-                .iter()
-                .map(|r| r.bottom - r.top + 6.)
-                .sum::<f32>(),
-            // Each provider keeps two lines even when its coverage fits on one.
-            2. * (32. + 6.)
-        );
+        assert!(list.header.forecasts.is_empty());
+        assert_eq!(list.header.summaries.len(), 2);
+        assert_eq!(list.header.summaries[0].top, list.header.summaries[1].top);
+        assert!(list.header.summaries[0].right < list.header.summaries[1].left);
+        assert_eq!(g::h(list.header.rect), 75.);
         assert_eq!(list.sections.len(), 1);
         let group = &list.sections[0];
         assert_eq!(group.provider, v2::EXCLUDED_GROUP_KEY);

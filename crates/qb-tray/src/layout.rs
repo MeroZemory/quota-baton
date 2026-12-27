@@ -2150,10 +2150,8 @@ mod tests {
         assert_eq!(row_height(&rows[3]), 92.0);
         assert_eq!(row_height(&rows[4]), 116.0);
         assert_eq!(row_height(&rows[5]), 92.0);
-        // R19 keeps the four main accounts and hides one re-login plus two
-        // disabled accounts behind one 28-DIP disclosure. Legacy Row geometry
-        // above remains unchanged. Include three 22-DIP Codex reset lines,
-        // two stable forecast slots and one 20-DIP bar key or alert.
+        // 4개 기본 행과 재로그인·꺼짐 3개를 묶은 펼침 행. 요약은 한 줄이고
+        // 전역 목표가 없으면 속도 안내 자리를 비워 두지 않는다.
         let collapsed = native_render::content_height(&rows, false);
         let view = v2::project(FIXTURE, SystemTime::now()).unwrap();
         let group = view
@@ -2163,8 +2161,28 @@ mod tests {
             .unwrap();
         assert_eq!(group.disabled_rows.len(), 3);
         assert!(!group.auto_expand_recommended);
-        // One-line limits save 12 DIPs on each two-window row and 8 on the single-window row.
-        assert_eq!(collapsed, 879.0 - 3. * 12. - 8.);
+        let scene = v2_geometry::Scene::build(
+            &view,
+            v2_geometry::Presentation {
+                core_ok: true,
+                limits_inline: true,
+                ..Default::default()
+            },
+            8192.,
+        );
+        assert!(scene.header.forecasts.is_empty());
+        assert_eq!(
+            scene.sections.iter().map(|s| s.rows.len()).sum::<usize>(),
+            4
+        );
+        assert_eq!(scene.max_offset, 0.);
+        assert!(
+            scene
+                .sections
+                .iter()
+                .all(|s| s.rect.bottom <= scene.footer.rect.top)
+        );
+        assert_eq!(collapsed, 577.);
         assert_eq!(
             native_render::content_height(&rows, true) - collapsed,
             3. * 44.

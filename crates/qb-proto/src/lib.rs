@@ -20,7 +20,7 @@ pub mod admin_sessions;
 pub mod admin_sse;
 pub mod admin_state;
 pub mod admin_takeover;
-pub use admin_account::{AdminAccount, AdminSubscription};
+pub use admin_account::{AdminAccount, AdminReserveStatus, AdminReserveWindow, AdminSubscription};
 pub mod admin_warning;
 pub mod consumption;
 pub mod history_response;

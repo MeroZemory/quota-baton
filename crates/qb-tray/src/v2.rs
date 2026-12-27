@@ -7,6 +7,8 @@ use serde_json::{Map, Value};
 use std::{collections::BTreeMap, time::SystemTime};
 
 mod provider_forecast;
+pub mod reserve_status;
+pub mod shared_pace;
 
 /// Reserved display group; never a provider or an account identifier.
 pub const EXCLUDED_GROUP_KEY: &str = "__excluded";
@@ -114,6 +116,7 @@ pub struct Account {
     pub reserve_5h: u8,
     pub reserve_7d: u8,
     pub reserve_blocked: bool,
+    pub reserve_status: Option<qb_proto::AdminReserveStatus>,
     pub probe_pending: bool,
     pub refresh_attention: bool,
     pub token_expires_at: Option<String>,
@@ -334,7 +337,7 @@ pub struct Summary {
     /// D28 measured-account summary; never pooled runway or placement advice.
     pub forecast_line: String,
     pub flyout_forecast: String,
-    /// The estimate both lines above are written from.
+    /// The coverage and recovery detail behind the provider tooltip.
     pub outlook: Option<qb_core::provider_forecast::ProviderSummary>,
     pub todo: usize,
     pub eligible: Option<u64>,
@@ -490,7 +493,21 @@ pub fn project_with_paid(
     now: SystemTime,
     keys: &[qb_core::paid::PaidKeyView],
 ) -> serde_json::Result<View> {
-    let raw: State = serde_json::from_str(json)?;
+    project_with_connection(json, now, keys, true)
+}
+
+pub fn project_with_connection(
+    json: &str,
+    now: SystemTime,
+    keys: &[qb_core::paid::PaidKeyView],
+    online: bool,
+) -> serde_json::Result<View> {
+    let mut raw: State = serde_json::from_str(json)?;
+    if !online {
+        for a in &mut raw.accounts {
+            a.reserve_status = None;
+        }
+    }
     let now = DateTime::<Utc>::from(now);
     let mut sections = Vec::new();
     let mut summaries = Vec::new();
@@ -1220,6 +1237,18 @@ impl AccountRow {
     }
 }
 
+// 정수 게이지의 0과 실제 소진을 구별한다.
+pub fn below_one_percent(w: &WindowMetric) -> bool {
+    w.remaining == Some(0) && w.raw.used_pct.is_some_and(|used| used < 100.)
+}
+pub fn remaining_number(w: &WindowMetric, value: u8) -> String {
+    if below_one_percent(w) {
+        "<1".into()
+    } else {
+        value.to_string()
+    }
+}
+
 fn window_minutes(name: &str) -> Option<u64> {
     match name {
         "5h" | "primary" => Some(300),
@@ -1263,7 +1292,7 @@ pub(crate) fn reserve_field(window: &WindowMetric) -> Option<&'static str> {
         return None;
     }
     Some(match window_minutes(&window.raw.name)? {
-        0..=300 => "5h",
+        1..=1440 => "5h",
         _ => "7d",
     })
 }
@@ -1363,6 +1392,10 @@ pub fn subscription_lines(a: &Account, now: DateTime<chrono::FixedOffset>) -> Ve
 pub fn account_notes(a: &Account, now: DateTime<chrono::FixedOffset>) -> Vec<String> {
     let mut lines = subscription_lines(a, now);
     let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
+    if let Some(summary) = reserve_status::summary(a, en) {
+        lines.push(summary);
+        return lines;
+    }
     let mut floors = Vec::new();
     for (label, n) in [
         (if en { "5h" } else { "5시간" }, a.reserve_5h),
@@ -1400,7 +1433,20 @@ fn project_row(a: &Account, name_parts: AccountName, now: DateTime<Utc>) -> Acco
         // new requests here (account_notes says so below). Error, credit, pause, limit and auth chips
         // (rows 1-9) say more and stay.
         chip = Some(Chip {
-            text: crate::i18n::static_text("남겨 둘 양에 도달").into(),
+            text: if a.reserve_status.as_ref().is_some_and(|s| {
+                s.short.iter().chain(&s.weekly).any(|w| {
+                    !w.assigned_allowed && !matches!(w.cause.as_deref(), Some("crossed" | "full"))
+                })
+            }) {
+                if crate::i18n::language() == crate::i18n::UiLanguage::En {
+                    "On hold"
+                } else {
+                    "배정 보류"
+                }
+            } else {
+                crate::i18n::static_text("남겨 둘 양에 도달")
+            }
+            .into(),
             tone: Tone::Warn,
         });
     }
@@ -1644,6 +1690,14 @@ pub(crate) fn reserve_until(r: &AccountRow) -> Option<DateTime<Utc>> {
     if !r.raw.reserve_blocked {
         return None;
     }
+    if r.raw.reserve_status.as_ref().is_some_and(|s| {
+        s.short
+            .iter()
+            .chain(&s.weekly)
+            .any(|w| !w.assigned_allowed && w.cause.as_deref() != Some("crossed"))
+    }) {
+        return None;
+    }
     r.windows
         .iter()
         .filter(|w| at_reserve(&r.raw, w))
@@ -1654,8 +1708,20 @@ pub(crate) fn reserve_until(r: &AccountRow) -> Option<DateTime<Utc>> {
 }
 /// 이 한도가 남겨 둘 양에 닿아 요청을 막고 있는지.
 pub(crate) fn at_reserve(a: &Account, w: &WindowMetric) -> bool {
-    a.reserve_blocked
-        && matches!((w.remaining, reserve_floor(a, w)), (Some(left), Some(floor)) if left <= floor)
+    if !a.reserve_blocked {
+        return false;
+    }
+    if let Some(status) = &a.reserve_status {
+        let window = match reserve_field(w) {
+            Some("5h") => &status.short,
+            Some("7d") => &status.weekly,
+            _ => return false,
+        };
+        return window.as_ref().is_some_and(|s| {
+            !s.assigned_allowed && matches!(s.cause.as_deref(), Some("crossed" | "full"))
+        });
+    }
+    matches!((w.remaining, reserve_floor(a, w)), (Some(left), Some(floor)) if left <= floor)
 }
 /// 켜진 계정이 다시 요청을 받을 수 있게 되는, 알려진 시각.
 pub(crate) fn back_at(r: &AccountRow) -> Option<DateTime<Utc>> {
@@ -1851,7 +1917,7 @@ fn summarize(
         }
     );
     let outlook = provider_forecast::outlook(provider, rows, eligible, now);
-    let (forecast_line, flyout_forecast) = provider_forecast::lines(
+    let forecast_line = provider_forecast::detail(
         provider,
         outlook.as_ref(),
         now,
@@ -1871,7 +1937,7 @@ fn summarize(
         },
         detail,
         forecast_line,
-        flyout_forecast,
+        flyout_forecast: String::new(),
         todo,
         eligible,
         earliest_until,
@@ -2079,7 +2145,10 @@ fn finish_row(row: &mut AccountRow, summary: &Summary, serving: Option<&str>, no
                         "{0} {1}% 남음{2}",
                         &[
                             (line.window.label).to_string(),
-                            (line.window.remaining.unwrap_or_default()).to_string(),
+                            remaining_number(
+                                &line.window,
+                                line.window.remaining.unwrap_or_default(),
+                            ),
                             (line
                                 .window
                                 .reset_text
@@ -2098,6 +2167,7 @@ fn finish_row(row: &mut AccountRow, summary: &Summary, serving: Option<&str>, no
         Some(row.name.clone()),
         row.plan.clone(),
         Some(row.subscription_lines.join(", ")).filter(|s| !s.is_empty()),
+        reserve_status::detail(&row.raw),
         row.outside_note.clone(),
         row.chip.as_ref().map(|c| c.text.clone()),
         usage_accessibility,
@@ -2320,7 +2390,7 @@ fn menu_info(
         .map(|w| {
             let value = w
                 .remaining
-                .map(|n| crate::i18n::format("{0}% 남음", &[n.to_string()]))
+                .map(|n| crate::i18n::format("{0}% 남음", &[remaining_number(w, n)]))
                 .unwrap_or_else(|| crate::i18n::static_text("사용량 확인 전").into());
             format!(
                 "{} {value}{}{}",

@@ -224,6 +224,7 @@ mod tests {
             reserve_5h: 0,
             reserve_7d: 0,
             reserve_blocked: false,
+            reserve_status: None,
             refresh_attention: false,
             active_sessions: 0,
             spread_threshold: 0,

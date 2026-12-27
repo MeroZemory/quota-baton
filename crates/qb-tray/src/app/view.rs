@@ -203,7 +203,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
             && a.quota_cooling
                 .as_ref()
                 .is_some_and(|q| q.window == w.raw.name))
-            || w.remaining == Some(0)
+            || w.raw.used_pct.is_some_and(|used| used >= 100.)
         {
             Some("quota")
         } else if v2::at_reserve(a, w) {
@@ -257,7 +257,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
         },
         "plan": row.plan,
         "subscription": subscription,
-        "notes": row.subscription_lines,
+        "notes": v2::subscription_lines(a, now.with_timezone(&chrono::Local).fixed_offset()),
         "outside_used": a.outside_used,
         "pool_eligible": a.pool_eligible,
         "state": state,
@@ -271,6 +271,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
                 "label": w.label,
                 "scope": if w.account_scoped { "account" } else { "model" },
                 "remaining_pct": w.remaining,
+                "below_one_pct": v2::below_one_percent(w),
                 "reset_at": opt(w.reset),
                 "observed_at": stamp(w.raw.observed_at.as_deref().or(a.observed_at.as_deref())),
                 "stale": relogin || w.remaining.is_none(),
@@ -293,6 +294,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
         "drain": a.drain,
         "quota_policy": input.settings.accounts.get(&a.id).and_then(|s|s.quota_policy),
         "capacity_tokens":a.placement_capacity_tokens,
+        "reserve_status": input.snapshot.data_at.filter(|_| input.snapshot.connection.core_ok).and_then(|_|v2::reserve_status::app(a)),
         "reserve_5h": a.reserve_5h,
         "reserve_7d": a.reserve_7d,
         "spread_threshold": input.settings.accounts.get(&a.id).and_then(|s| s.spread_threshold),
@@ -611,8 +613,7 @@ struct Line {
     last: Option<(DateTime<Utc>, Option<f64>)>,
 }
 impl Line {
-    const APART: Duration = Duration::seconds(90);
-    fn push(&mut self, t: DateTime<Utc>, v: Option<f64>, keep: bool) {
+    fn accepts(&self, t: DateTime<Utc>, v: Option<f64>, keep: bool) -> bool {
         if let Some((seen, old)) = self.last {
             let same = old.is_none() == v.is_none();
             let near = match (old, v) {
@@ -620,16 +621,48 @@ impl Line {
                 _ => same,
             };
             if !keep && same && near && t - seen < Self::APART {
-                return;
+                return false;
             }
             if (seen, old) == (t, v) {
-                return;
+                return false;
             }
+        }
+        true
+    }
+    const APART: Duration = Duration::seconds(90);
+    fn push(&mut self, t: DateTime<Utc>, v: Option<f64>, keep: bool) {
+        if !self.accepts(t, v, keep) {
+            return;
         }
         self.last = Some((t, v));
         self.points
             .push(json!([at(t), v.map(|v| (v * 100.).round() / 100.)]));
     }
+}
+
+// 트레이와 앱에서 같은 기준점과 같은 간격의 표본으로 속도를 구한다.
+pub(crate) fn pace_history(mut history: model::UsageHistory, clock: &Clock) -> model::UsageHistory {
+    let (from, _) = model::usage_domain(clock);
+    for a in &mut history.accounts {
+        a.truncated |= a.windows.iter().any(|w| w.truncated);
+        for w in &mut a.windows {
+            let points = model::normalized_remaining(w, from, clock.utc());
+            let mut line = Line::default();
+            let last = points.len().saturating_sub(1);
+            w.points = points
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (t, v))| {
+                    if !line.accepts(t, v, i == last) {
+                        return None;
+                    }
+                    line.last = Some((t, v));
+                    Some((t, v.map(|v| 100.0 - (v * 100.).round() / 100.)))
+                })
+                .collect();
+        }
+    }
+    history
 }
 
 fn projection(p: &provider_usage::Projection) -> Value {

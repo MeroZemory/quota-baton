@@ -127,11 +127,12 @@
     // Explanations wait behind one button beside what they explain. What costs money or
     // is a live value stays visible ({show:true}).
     const opened = new Set();
-    QB.info = (about, note) => {
-        const key = `info:${about}`;
-        const text = h("p.note", {hidden:!opened.has(key)}, note);
+    QB.info = (about, note, {id, block} = {}) => {
+        const key = `info:${id || about}`;
+        const text = h(block ? "div.note" : "p.note", {id, hidden:!opened.has(key)}, note);
         const flip = h("button.info", {type:"button", "data-key":key, "aria-expanded":String(opened.has(key)), "aria-label":QB.t(`설명: ${about}`, `About: ${about}`), title:QB.t("설명","About this"), onclick:() => {
             text.hidden = !text.hidden; opened[text.hidden ? "delete" : "add"](key); flip.setAttribute("aria-expanded", String(!text.hidden)); }}, QB.icon("info"));
+        if (id) flip.setAttribute("aria-controls", id);
         return [flip, text];
     };
     const plain = label => h("i", null, label).textContent;

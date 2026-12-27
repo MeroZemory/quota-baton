@@ -116,6 +116,8 @@ pub struct PresentationAccount {
     pub reserve_7d: u8,
     #[serde(default)]
     pub reserve_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_status: Option<qb_proto::AdminReserveStatus>,
     #[serde(default)]
     pub refresh_attention: bool,
     #[serde(default, deserialize_with = "decode_source")]

@@ -274,6 +274,45 @@ async fn connect_gives_the_state_and_the_route_once_without_the_token() {
 }
 
 #[tokio::test]
+async fn reserve_decisions_survive_admin_and_presentation_without_rounding_or_cross_window_leak() {
+    let core = Core::start().await;
+    let mut accounts = accounts_json();
+    let row = &mut accounts[1];
+    row["reserve_5h"] = json!(30);
+    row["reserve_7d"] = json!(15);
+    row["reserve_blocked"] = json!(true);
+    row["pool_eligible"] = json!(false);
+    row["active_sessions"] = json!(7);
+    row["windows"] = json!([
+        {"name":"1440m","used_pct":72.0,"reset_at":null,"observed_at":null,"status":null},
+        {"name":"7d","used_pct":99.6,"reset_at":null,"observed_at":null,"status":null}
+    ]);
+    row["reserve_status"] = json!({
+        "short":{"flexible":true,"cause":"crossed","new_allowed":true,"assigned_allowed":true},
+        "weekly":{"flexible":false,"cause":"crossed","new_allowed":false,"assigned_allowed":false},
+        "inflight":2
+    });
+    let mut state = locked(&core.replies)["GET /admin/v1/state"].1.clone();
+    state["accounts"] = accounts;
+    core.on("GET /admin/v1/state", 200, state);
+    let reply = core.ask(json!({"op":"connect"})).await;
+    assert_eq!(reply["ok"], true);
+    let accounts = &reply["state"]["accounts"];
+    let a = &accounts[1];
+    assert!(accounts[0]["reserve_status"].is_null());
+    assert_eq!(a["reserve_status"]["inflight"], 2);
+    assert_eq!(a["reserve_status"]["new_allowed"], false);
+    assert_eq!(a["reserve_status"]["assigned_allowed"], false);
+    assert_eq!(a["reserve_status"]["short"]["new_allowed"], true);
+    assert_eq!(a["windows"][0]["reserve_field"], "5h");
+    assert_eq!(a["windows"][0]["limited"], Value::Null);
+    assert_eq!(a["windows"][1]["limited"], "reserve");
+    assert_eq!(a["windows"][1]["below_one_pct"], true);
+    assert_eq!(a["state"], "reserve");
+    assert!(core.sent().is_empty());
+}
+
+#[tokio::test]
 async fn a_missing_core_still_opens_in_the_saved_language_and_theme() {
     let core = Core::start().await;
     std::fs::remove_file(core.host.home.join("admin.token")).unwrap();

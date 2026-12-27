@@ -91,20 +91,127 @@ pub(crate) fn project_at(
         if !enabled {
             continue;
         }
-        let mut matching = windows
-            .iter()
-            .filter(|w| crate::bindings::account_window(a.provider, w) == Some(weekly));
-        if let Some(w) = matching.next()
-            && matching.next().is_none()
-            // 새 관측 없이 시간이 흐른 것만으로 속도가 낮아지지 않게 한다.
-            && let Some(at)=w["observed_at"].as_str().and_then(|s|s.parse::<DateTime<Utc>>().ok())
-            && at<=now && now-at<=chrono::Duration::minutes(5)
-            && let Ok(change)=changed.for_observation(at,already_assigned)
-            && let Some(forecast)=obs.dashboard().try_placement_usage_forecast(&a.id,at,change)
-            && slow_window(w, &forecast, now, *floor)
+        if relaxed_at(a.provider, windows, weekly, *floor, now, |at| {
+            let change = changed.for_observation(at, already_assigned).ok()?;
+            obs.dashboard()
+                .try_placement_usage_forecast(&a.id, at, change)
+        })
+        .is_some()
         {
             *floor = 0;
         }
+    }
+}
+
+// 새 관측 없이 시간이 흐른 것만으로 속도가 낮아지지 않게 한다.
+fn relaxed_at(
+    provider: Provider,
+    windows: &[Value],
+    weekly: bool,
+    floor: u8,
+    now: DateTime<Utc>,
+    forecast: impl FnOnce(DateTime<Utc>) -> Option<AccountUsageForecast>,
+) -> Option<DateTime<Utc>> {
+    let mut matching = windows
+        .iter()
+        .filter(|w| crate::bindings::account_window(provider, w) == Some(weekly));
+    let w = matching.next()?;
+    let at = w["observed_at"].as_str()?.parse::<DateTime<Utc>>().ok()?;
+    if matching.next().is_some() || at > now || now - at > chrono::Duration::minutes(5) {
+        return None;
+    }
+    slow_window(w, &forecast(at)?, now, floor).then_some(at)
+}
+
+fn reserve_status(
+    a: &Account,
+    quota: &Value,
+    now: DateTime<Utc>,
+    policy: crate::config::QuotaPolicy,
+    inflight: u64,
+    forecast: impl Fn(DateTime<Utc>) -> Option<AccountUsageForecast>,
+    new_possible: impl Fn(DateTime<Utc>) -> bool,
+) -> qb_proto::AdminReserveStatus {
+    let window = |weekly, flexible: bool| {
+        let floor = if weekly { a.reserve_7d } else { a.reserve_5h };
+        if floor == 0 {
+            return None;
+        }
+        let mut single = a.clone();
+        if weekly {
+            single.reserve_5h = 0;
+        } else {
+            single.reserve_7d = 0;
+        }
+        let cause = single
+            .reserve_block(Some(quota), now)
+            .map(|b| b.cause.as_str().to_owned());
+        let relaxed = if flexible && cause.is_some() {
+            quota["windows"]
+                .as_array()
+                .and_then(|windows| relaxed_at(a.provider, windows, weekly, floor, now, &forecast))
+        } else {
+            None
+        };
+        Some(qb_proto::AdminReserveWindow {
+            flexible,
+            assigned_allowed: cause.is_none() || relaxed.is_some(),
+            new_allowed: cause.is_none() || relaxed.is_some_and(&new_possible),
+            cause,
+        })
+    };
+    qb_proto::AdminReserveStatus {
+        short: window(false, policy.soft_5h),
+        weekly: window(true, policy.soft_7d),
+        inflight,
+    }
+}
+
+impl AccountRuntime {
+    pub(super) fn admin_reserve_status(
+        &self,
+        a: &Account,
+        quota: &Value,
+        now: DateTime<Utc>,
+    ) -> (Account, qb_proto::AdminReserveStatus) {
+        // 수동 해제 전의 관측은 원본 게이지에 남지만 배정 판단에서는 제외된다.
+        let filtered = (a.reserve_5h > 0 || a.reserve_7d > 0)
+            .then(|| self.selection_quota(a, Some(quota.clone())))
+            .flatten();
+        let quota = filtered.as_ref().unwrap_or(quota);
+        let policy = self.store.quota_policy(&a.id);
+        let changed = (policy.soft_5h || policy.soft_7d)
+            .then(|| self.obs.dashboard().try_count_change(&a.id).ok())
+            .flatten();
+        // 새 배정이 가능하면 재검사와 변경 시각이 같다. 관측 뒤 한 건만
+        // 추가됐으면 재검사에서만 그 직전 시각으로 예측을 읽을 수 있다.
+        let status = reserve_status(
+            a,
+            quota,
+            now,
+            policy,
+            self.inflight_count(&a.id) as u64,
+            |at| {
+                let change = changed?.for_observation(at, true).ok()?;
+                self.obs
+                    .dashboard()
+                    .try_placement_usage_forecast(&a.id, at, change)
+            },
+            |at| changed.is_some_and(|c| c.for_observation(at, false).is_ok()),
+        );
+        let mut effective = a.clone();
+        for (window, floor) in [
+            (&status.short, &mut effective.reserve_5h),
+            (&status.weekly, &mut effective.reserve_7d),
+        ] {
+            if window
+                .as_ref()
+                .is_some_and(|w| w.cause.is_some() && w.assigned_allowed)
+            {
+                *floor = 0;
+            }
+        }
+        (effective, status)
     }
 }
 
@@ -145,6 +252,77 @@ impl AccountRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reserve_status_keeps_mixed_windows_and_recheck_separate() {
+        let mut a = crate::accounts::health::tests::fixture();
+        a.reserve_5h = 15;
+        a.reserve_7d = 10;
+        let policy = crate::config::QuotaPolicy {
+            soft_5h: true,
+            ..Default::default()
+        };
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let reset = now + chrono::Duration::minutes(10);
+        let mut f = crate::usage_forecast::Forecasts::default();
+        for i in 0..=4 {
+            f.observe(
+                &a.id,
+                "5h",
+                81.0 + i as f64,
+                Some(reset),
+                now - chrono::Duration::minutes(40 - i * 10),
+            );
+        }
+        let quota = serde_json::json!({"windows":[
+            {"name":"5h","used_pct":85.0,"reset_at":reset,"observed_at":now},
+            {"name":"7d","used_pct":90.0,"reset_at":reset,"observed_at":now}
+        ]});
+        for (pace, new, expected) in [
+            (true, true, (true, true)),
+            (true, false, (false, true)),
+            (false, false, (false, false)),
+        ] {
+            let status = reserve_status(
+                &a,
+                &quota,
+                now,
+                policy,
+                2,
+                |at| pace.then(|| f.view(&a.id, at, None)),
+                |_| new,
+            );
+            assert_eq!(status.inflight, 2);
+            let short = status.short.unwrap();
+            assert!(short.flexible);
+            assert_eq!(short.cause.as_deref(), Some("crossed"));
+            assert_eq!((short.new_allowed, short.assigned_allowed), expected);
+            let weekly = status.weekly.unwrap();
+            assert!(!weekly.flexible && !weekly.new_allowed && !weekly.assigned_allowed);
+            assert_eq!(weekly.cause.as_deref(), Some("crossed"));
+        }
+        a.reserve_7d = 0;
+        let status = reserve_status(
+            &a,
+            &quota,
+            now + chrono::Duration::minutes(16),
+            policy,
+            0,
+            |_| None,
+            |_| false,
+        );
+        assert!(status.weekly.is_none());
+        // 재설정 전 관측만 남으면 이전 창의 도달 판정은 사라진다.
+        assert_eq!(status.short.unwrap().cause, None);
+        let status = reserve_status(&a, &Value::Null, now, policy, 0, |_| None, |_| false);
+        assert_eq!(status.short.unwrap().cause.as_deref(), Some("missing"));
+        let mut stale = quota;
+        stale["windows"][0]["observed_at"] = serde_json::json!(now - chrono::Duration::minutes(16));
+        let status = reserve_status(&a, &stale, now, policy, 0, |_| None, |_| true);
+        let short = status.short.unwrap();
+        assert_eq!(short.cause.as_deref(), Some("stale"));
+        assert!(!short.new_allowed && !short.assigned_allowed);
+    }
+
     #[test]
     fn soft_reserve_requires_matching_fresh_pace_and_margin() {
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();

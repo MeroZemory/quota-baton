@@ -67,15 +67,15 @@ pub(super) fn outlook(
     ))
 }
 
-pub(super) fn lines(
+pub(super) fn detail(
     provider: &str,
     outlook: Option<&qb_core::provider_forecast::ProviderSummary>,
     now: DateTime<Utc>,
     english: bool,
-) -> (String, String) {
+) -> String {
     use qb_core::provider_forecast::SubscriptionOutlook;
     let Some(summary) = outlook else {
-        return (provider_label(provider).to_owned(), String::new());
+        return provider_label(provider).to_owned();
     };
     let total = summary.configured;
     let eligible = summary.usable;
@@ -96,14 +96,6 @@ pub(super) fn lines(
     } else {
         format!(" · 예측 측정 {measured}/{enabled} 계정")
     });
-    // Both layouts share the same calculation. The flyout already places the
-    // provider and verdict immediately above this line.
-    let mut flyout = if english {
-        format!("{count} · Forecast {measured}/{enabled}")
-    } else {
-        format!("{count} · 예측 {measured}/{enabled}계정")
-    };
-    let details = result.len();
     if let SubscriptionOutlook::Next(next) = &summary.subscription {
         // The known reset of the next account that will actually run out is
         // relevant recovery; unrelated healthy-window resets are not.
@@ -146,16 +138,6 @@ pub(super) fn lines(
             " · 다음 소진: 측정 중"
         });
     }
-    if measured > 0 || summary.subscription == SubscriptionOutlook::Exhausted {
-        flyout.push_str(&result[details..]);
-    } else if enabled > 0 {
-        flyout.push_str(if english {
-            " · Measuring"
-        } else {
-            " · 측정 중"
-        });
-    }
-    let recovery_offset = result.len();
     if let Some(at) = recovery {
         let clock = forecast_clock(now, at, english);
         result.push_str(&if english {
@@ -179,7 +161,6 @@ pub(super) fn lines(
             });
         }
     }
-    flyout.push_str(&result[recovery_offset..]);
     if measured < enabled {
         result.push_str(&if english {
             let missing = enabled - measured;
@@ -191,7 +172,7 @@ pub(super) fn lines(
             format!(" ({}개 계정 측정 중)", enabled - measured)
         });
     }
-    (result, flyout)
+    result
 }
 
 fn credit_runway(
@@ -381,13 +362,12 @@ mod tests {
         for language in [UiLanguage::En, UiLanguage::Ko] {
             let english = language == UiLanguage::En;
             assert!(
-                lines(
+                detail(
                     "claude",
                     outlook("claude", &[], None, now()).as_ref(),
                     now(),
                     english
                 )
-                .0
                 .contains(if english {
                     "0 of 0 usable"
                 } else {
@@ -886,13 +866,12 @@ mod tests {
                     "5개 중 2개 사용 가능"
                 }));
             }
-            let empty = lines(
+            let empty = detail(
                 "codex",
                 outlook("codex", &[], None, now()).as_ref(),
                 now(),
                 english,
-            )
-            .0;
+            );
             assert!(empty.contains(if english {
                 "forecast measured 0/0 accounts"
             } else {

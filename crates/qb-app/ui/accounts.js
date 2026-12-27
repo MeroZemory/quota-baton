@@ -15,7 +15,7 @@
     const crowdedAt = a => a.effective_spread_threshold !== null && a.active_conversations >= a.effective_spread_threshold;
     const idle = a => ["paused", "disabled"].includes(a.user_state);
     const tone = (a, w) => idle(a) || w.stale ? "off" : w.limited === "quota" ? "limit" : w.limited === "reserve" || w.remaining_pct < 30 ? w.remaining_pct < 10 ? "bad" : "warn" : "ok";
-    const say = w => w.remaining_pct === null ? t("확인 전","Unknown") : `${w.remaining_pct}%`;
+    const say = w => w.remaining_pct === null ? t("확인 전","Unknown") : w.below_one_pct ? "<1%" : `${w.remaining_pct}%`;
     QB.bar = (a, w, cls = "", full = true) => h("div.bar", {class:`${tone(a, w)} ${cls}`, role:"img", "aria-label":[
             `${W.window(w)} ${t("남은 사용량","left")} ${say(w)}`,
             w.reserve_pct ? `${W.keep()} ${w.reserve_pct}%` : "",
@@ -26,11 +26,66 @@
         full && w.expiry_marks.map(m => h("i.tick.credit", {vars:{"--v":`${m.pct}%`}, title:QB.pick(m.tooltip)})),
         w.pace_pct !== null && !w.stale && h("i.tick.pace", {vars:{"--v":`${w.pace_pct}%`}, title:t(`고르게 썼다면 지금 ${w.pace_pct}%`, `Even use would leave ${w.pace_pct}% now`)}));
 
+    // 배너는 페이지보다 먼저 갱신된다. 연결이 끊긴 직후에도 이전 판정을 현재 값으로 읽지 않는다.
+    const connected = () => !!QB.state.data_at && !document.querySelector('#banner [data-key="lost:logs"]');
+    const windows = [["5h", "short"], ["7d", "weekly"]];
+    const reached = r => r?.cause === "crossed" || r?.cause === "full";
+    const known = r => typeof r?.new_allowed === "boolean" && typeof r.assigned_allowed === "boolean";
+    const modeName = r => r.flexible && r.cause !== "full" ? t("유연", "Flexible") : t("고정", "Fixed");
+    const unknown = () => t("판정 확인 필요", "Status unknown");
+    const permission = r => !known(r) ? unknown()
+        : r.new_allowed ? r.assigned_allowed ? t("새 대화·기존 대화 허용", "New and assigned chats allowed") : t("새 대화만 허용", "New chats only")
+        : r.assigned_allowed ? t("기존 배정만 허용", "Assigned chats only") : t("다음 요청 차단", "Next requests blocked");
+    const policyState = a => ["in_use", "ready", "reserve", "drain"].includes(a.state);
+    // 창별 근거는 차단한 창부터 읽고 전체 판정은 코어가 합친 값만 사용한다.
+    QB.reserveView = (a, live = connected()) => {
+        const r = live && a.reserve_status;
+        const facts = windows.map(([field, key]) => ({field, value:r?.[key]}));
+        const concerns = facts.filter(({value}) => value?.cause);
+        const missing = facts.some(({field, value}) => !value && (a[`reserve_${field}`] > 0
+            || a.windows.some(w => w.reserve_field === field && w.reserve_pct > 0)));
+        if (!concerns.length && a.state !== "reserve" && !missing) return null;
+        const stop = concerns.find(({value}) => reached(value) && value.assigned_allowed === false);
+        const uncertain = !known(r) || !concerns.length || (!stop && (missing || concerns.some(({value}) => !reached(value) || !known(value))));
+        const source = stop || concerns.find(({value}) => !value.assigned_allowed) || concerns.find(({value}) => !value.new_allowed) || concerns[0];
+        const reason = source ? `${W.window(source.field)} ${modeName(source.value)}` : t("남겨 둘 양", "Reserve");
+        const count = Number.isSafeInteger(r?.inflight) && r.inflight >= 0
+            ? t(`처리 중인 요청 ${r.inflight}건`, `${r.inflight} request${r.inflight === 1 ? "" : "s"} in progress`) : "";
+        const other = !policyState(a) ? W.state(a.state, a.state_text)[0]
+            : a.credits?.protected ? t("유료 크레딧 보호", "Paid credits protected")
+            : a.login?.ok === false ? t("다시 로그인 필요", "Sign in again")
+            : a.drain || a.state === "drain" ? t("새 배정 꺼짐", "New assignments off")
+            : a.pool_eligible === false && r?.new_allowed ? t("새 배정 제외", "Outside new assignment pool")
+            : a.pool_eligible == null && r?.new_allowed ? t("배정 여부 확인 필요", "Assignment unknown") : "";
+        const decision = uncertain ? unknown() : other && r.new_allowed && r.assigned_allowed
+            ? t("남겨 둘 양 기준 통과", "Reserve check passed") : permission(r);
+        const headline = [reason, decision].join(" · ");
+        const line = !concerns.length && a.state !== "reserve" ? "" : other || (uncertain ? unknown() :
+            [modeName(source.value), !r.new_allowed && r.assigned_allowed ? t("기존 대화만 허용", "Assigned only")
+                : r.new_allowed && r.assigned_allowed ? t("새 대화도 허용", "New chats allowed") : decision].join(" · "));
+        const help = [other, source ? t(`남겨 둘 양 기준 · ${headline}`, `Reserve rule · ${headline}`) : headline,
+            count && t(`${count} (연결 및 재시도 포함)`, `${count} (including connection attempts and retries)`),
+            !uncertain && t("기존 대화는 이미 이 계정에 배정된 대화입니다. 다음 요청마다 모델과 대화별 조건을 다시 확인합니다.", "Assigned chats are already on this account. Model and chat rules are checked on each request.")].filter(Boolean).join(". ");
+        return {headline, line, other, help, count, uncertain};
+    };
+    QB.reserveEffect = (a, w, changed, live = connected()) => {
+        const r = live && a.reserve_status?.[w.reserve_field === "5h" ? "short" : "weekly"];
+        const saved = w.reserve_pct;
+        const uncertain = saved && (!known(r) || (r.cause !== null && !reached(r)));
+        const effect = uncertain ? unknown() : reached(r) ? (r.new_allowed && r.assigned_allowed
+            ? t("이 기준 통과", "Passes this rule") : r.assigned_allowed
+            ? t("이 기준은 기존 대화만 통과", "Only assigned chats pass this rule") : permission(r)) : "";
+        const text = changed ? [t("저장 전", "Unsaved"), saved
+            ? t(`현재 ${saved}% ${r ? modeName(r) : ""}`, `Current ${saved}% ${r ? modeName(r) : ""}`)
+            : t("현재 제한 없음", "Currently off"), effect].filter(Boolean).join(" · ") : effect;
+        return [text, uncertain || (reached(r) && !r.new_allowed) ? "warn" : ""];
+    };
+
     // One short line under the name: state first, then the one fact that matters for it.
     const status = a => {
         const [label] = W.state(a.state, a.state_text);
         const waiting = QB.state.conversations.filter(c => c.account === a.id && c.waiting).length;
-        const limited = a.windows.find(w => w.limited);
+        const limited = a.windows.find(w => w.limited === a.state) || a.windows.find(w => w.limited);
         const extra = {in_use:crowdedAt(a) ? t(`대화 ${a.active_conversations}개로 몰림`, `${a.active_conversations} active, crowded`) : t(`대화 ${a.active_conversations}개`, `${a.active_conversations} active`),
             drain:a.active_conversations ? t(`하던 대화 ${a.active_conversations}개`, `${a.active_conversations} active`) : ""}[a.state];
         const name = ["quota", "reserve"].includes(a.state) && limited ? `${W.window(limited)} ${a.state === "quota" ? t("한도 소진","limit reached") : t("남겨 둘 양 도달","kept amount reached")}` : label;
@@ -52,12 +107,22 @@
         permission:t("조직 관리자에게 접근 권한을 확인한 뒤 ‘다시 확인’을 누르세요.", "Ask the organization’s admin about access, then choose Check again."),
         plan_without_claude_code:t("유료 요금제로 바꾸면 쓸 수 있습니다.", "It can be used on a paid plan."),
         auth:t("quota-baton이 로그인을 다시 확인하고 있습니다. 잠시 기다리세요.", "quota-baton is checking the sign-in again. Wait a moment.")})[a.state] || t("이 문제가 풀릴 때까지 요청을 보내지 않습니다.", "No requests are sent until this is resolved.");
-    const chip = a => { const [label, kind, glyph] = W.state(a.state, a.state_text); return h("span.chip", {class:kind}, icon(glyph), label); };
+    const accountState = (a, view) => {
+        if (!view || !policyState(a)) return W.state(a.state, a.state_text);
+        if (view.uncertain) return [t("확인 필요", "Check status"), "warn", "alert"];
+        return W.state("reserve");
+    };
+    const chip = (a, view) => {
+        const [label, kind, glyph] = accountState(a, view);
+        return h("span.chip", {class:kind}, icon(glyph), label);
+    };
 
     // What is true now, and what happens next. Written from facts only.
     const flexible = (a, w) => w.reserve_pct > 0 && w.reserve_pct < 100 && a.quota_policy?.[`soft_${w.reserve_field}`];
     QB.story = a => {
-        const limited = a.windows.find(w => w.limited);
+        const view = QB.reserveView(a);
+        if (view && policyState(a)) return [view.help];
+        const limited = a.windows.find(w => w.limited === a.state) || a.windows.find(w => w.limited);
         const when = a.state_until && fmt.whenLong(a.state_until);
         const waiting = QB.state.conversations.filter(c => c.account === a.id && c.waiting).length;
         const others = a.next_account
@@ -67,7 +132,6 @@
         const kept = a.windows.filter(w => w.reserve_pct > 0);
         // contract C7.5: a conversation already here follows the rule for a genuine limit on that window.
         const ongoing = t("하던 대화는 5시간 한도면 대화마다 정한 대로 기다리거나 옮기고, 주간 한도면 옮길 계정을 찾습니다.", "Current conversations wait or switch at the 5-hour limit, as set for each, and look for another account at the weekly limit.");
-        const full = kept.find(w => w.reserve_pct === 100);
         const stop = kept.some(w => flexible(a,w))
             ? t("유연 한도에 닿으면 사용 속도를 다시 확인합니다. 고정 한도에 닿으면 다음 요청부터 다른 계정을 찾습니다.", "At a flexible threshold, we check the pace again. At a fixed threshold, the next request needs another account.")
             : kept.length
@@ -78,19 +142,10 @@
         switch (a.state) {
         case "in_use": return [t(`대화 ${a.active_conversations}개가 이 계정을 쓰고 있습니다.`, `${QB.count(a.active_conversations, "conversation")} ${a.active_conversations === 1 ? "is" : "are"} using this account.`), stop];
         case "ready": return [t("새 대화를 받을 수 있습니다.", "Ready for new conversations."), stop];
-        case "quota": return [t(`${W.window(limited)} 한도를 다 썼습니다. ${when}에 초기화됩니다.`, `The ${W.window(limited).toLowerCase()} limit is used up. It resets ${when}.`), others + stay];
-        case "reserve": return full ? [t("전부 남겨 두도록 설정해 이 계정을 쓰지 않습니다.", "Everything is kept, so this account is not used."), t("남겨 둘 양을 낮추면 다시 씁니다.", "Lower the kept amount to use it again.")]
-            : [t(`${W.window(limited)} 사용량이 ${limited.remaining_pct}% 남아, 남겨 둘 ${limited.reserve_pct}%에 닿았습니다. ${when}에 초기화됩니다.`,
-                `${limited.remaining_pct}% of the ${W.window(limited).toLowerCase()} limit is left, at the ${limited.reserve_pct}% you keep. It resets ${when}.`), others + stay];
+        case "quota": return !limited ? [t("한도를 다 썼습니다.", "Limit reached.")] : [t(`${W.window(limited)} 한도를 다 썼습니다. ${when}에 초기화됩니다.`, `The ${W.window(limited).toLowerCase()} limit is used up. It resets ${when}.`), others + stay];
         case "credits": return [t(`${limited ? W.window(limited) + " " : ""}한도를 다 써서, 허용한 유료 크레딧으로 이어 가고 있습니다.`, "The limit is used up, so it continues on the paid credits you allowed."),
             when ? t(`${when}에 초기화되면 다시 구독 사용량을 씁니다.`, `After the reset ${when}, it uses the subscription again.`) : ""];
-        case "paused": {
-            const held = a.windows.find(w => w.remaining_pct !== null && w.remaining_pct <= w.reserve_pct);
-            if (held) return [t("일시정지 중이라 이 계정으로 요청을 보내지 않습니다.", "Paused. No requests are sent with this account."),
-                t(`다시 시작해도 바로 쓰지는 않습니다. ${W.window(held)} 사용량이 ${held.remaining_pct ? `남겨 둘 ${held.reserve_pct}%에 이미 닿아` : "0%라"} ${fmt.whenLong(held.reset_at)} 초기화 뒤부터 씁니다.`,
-                    `Resuming does not use it right away: the ${W.window(held).toLowerCase()} limit is ${held.remaining_pct ? `already at the ${held.reserve_pct}% you keep` : "used up"}, so it is used after the reset ${fmt.whenLong(held.reset_at)}.`)];
-        }
-        // falls through
+        case "paused":
         case "paused-free": return [t("일시정지 중이라 이 계정으로 요청을 보내지 않습니다.", "Paused. No requests are sent with this account."),
             t("‘다시 시작’을 누를 때까지 그대로입니다. 이 계정의 대화는 다음 요청부터 다른 계정이 이어받고, 한도 알림도 보내지 않습니다.", "It stays paused until you choose Resume. Its conversations continue on another account from their next request, and limit alerts are off.")];
         case "disabled": return [t("꺼져 있어 이 계정으로 요청을 보내지 않습니다.", "Off. No requests are sent with this account."), t("켜면 다시 씁니다. 로그인은 그대로 보관합니다.", "Turn it on to use it again. The sign-in is kept.")];
@@ -133,12 +188,14 @@
             waiting > 0 && h("span.count", {title:t(`대화 ${waiting}개가 초기화를 기다림`, `${waiting} waiting for the reset`)}, icon("hourglass"), String(waiting))];
     };
     const listRow = (a, selected) => {
-        const [, kind, glyph] = W.state(a.state, a.state_text);
+        const view = QB.reserveView(a);
+        const [, kind, glyph] = accountState(a, view);
         const [five, week] = QB.mainWindows(a);
-        const text = loud(a);
+        const text = view?.line || loud(a);
+        const hint = view?.help || status(a);
         return h("button.acct", {type:"button", "data-key":`acct:${a.id}`, "aria-current":a.id === selected ? "true" : undefined, class:idle(a) ? "idle" : "", onclick:() => QB.go({page:"accounts", account:a.id})},
-            h("span.dot", {class:kind, title:status(a)}, icon(glyph), h("span.sr", null, `${status(a)}. `)),
-            h("span.who", null, h("span.whoname", null, QB.name(a.name), counts(a)), text && h("small", {class:`say ${kind}`}, text)),
+            h("span.dot", {class:kind, title:hint}, icon(glyph), h("span.sr", null, `${hint} `)),
+            h("span.who", null, h("span.whoname", null, QB.name(a.name), counts(a)), text && h("small", {class:`say ${kind}`, title:hint, "aria-hidden":"true"}, text)),
             five ? cell(a, five) : h("span.cell"), week ? cell(a, week) : h("span.cell"));
     };
     const keyRow = (k, selected) => {
@@ -176,12 +233,8 @@
     // 일시정지 해제와 예약 기준 해제는 별개다. 저장 전 화면이 아닌 응답에서 상태를 읽는다.
     const accountNotice = (current, done) => {
         if (!current) return QB.notice(t("변경했습니다. 현재 계정 상태는 확인하지 못했습니다.", "Change saved. The current account status is unavailable."));
-        if (current.state !== "reserve") return QB.notice(done);
-        const limits = current.windows.filter(w => w.limited === "reserve")
-            .map(w => t(`${W.window(w)} ${w.reserve_pct}%`, `${w.reserve_pct}% of the ${W.window(w).toLowerCase()} limit`)).join(", ");
-        QB.notice([done, limits
-            ? t(`남겨 둘 양(${limits})에 도달해 이 계정으로는 요청을 보내지 않습니다.`, `Requests are still blocked by the reserved amount (${limits}).`)
-            : t("남겨 둘 양을 보호하기 위해 이 계정으로는 요청을 보내지 않습니다.", "Requests are still blocked to protect the reserved amount.")].join(" "));
+        const view = QB.reserveView(current);
+        QB.notice([done, view?.line && (view.other && !policyState(current) ? view.other : view.headline)].filter(Boolean).join(" "));
     };
     const resume = async a => {
         const reply = await QB.run("account", {id:a.id, operation:"resume"});
@@ -228,14 +281,8 @@
         const effect = w => {
             const v = draft()[w.reserve_field];
             if (!valid(v)) return [t("0에서 100 사이의 정수를 입력하세요.", "Enter a whole number from 0 to 100."), "bad"];
-            const n = Number(v);
-            if (n === 0) return ["", ""];
-            if (n === 100) return [t("이 계정을 쓰지 않습니다", "This account is not used"), "warn"];
-            if (w.remaining_pct === null) return ["", ""];
-            if (!QB.drafts.has(key) && flexible(a,w) && w.remaining_pct <= n && !w.limited && !w.stale && ["ready","in_use"].includes(a.state))
-                return [t("유연 한도 적용 중", "Using reserve"), ""];
-            return w.remaining_pct <= n ? [t("이미 닿음", "Already reached"), "warn"]
-                : [QB.drafts.has(key) ? t(`${w.remaining_pct - n}%p 더 씀`, `${w.remaining_pct - n} points to use`) : "", ""];
+            const soft = `soft_${w.reserve_field}`;
+            return QB.reserveEffect(a, w, Number(v) !== w.reserve_pct || draft()[soft] !== saved[soft]);
         };
         const notes = {};
         const foot = h("div.savebar", {hidden:!QB.drafts.has(key)});
@@ -363,9 +410,11 @@
         }, {kind:"primary", key:"spread:save"});
         save.hidden = !QB.drafts.has(key);
         return QB.section([t("새 대화", "New conversations")],
-            QB.row([icon("chatplus"), t("새 대화 받기", "Take new conversations")], QB.toggle(t("새 대화 받기", "Take new conversations"), !a.drain, on => QB.run("account", {id:a.id, operation:on ? "undrain" : "drain"},
-                on ? t("새 대화를 다시 받습니다.", "New conversations can start here again.") : t("새 대화를 받지 않습니다. 하던 대화는 계속합니다.", "No new conversations start here. Current ones continue.")), {key:"drain"}),
-                idle(a) ? t("이 계정을 다시 쓰기 시작한 뒤의 설정입니다. 꺼도 하던 대화는 계속합니다.", "Applies once this account is in use again. Turning it off lets current conversations continue.") : t("꺼도 하던 대화는 계속합니다. 대화까지 멈추려면 위의 ‘일시정지’를 쓰세요.", "Turning this off lets current conversations continue. To stop those too, use Pause above.")),
+            QB.row([icon("chatplus"), t("새 대화 받기", "Take new conversations")], QB.toggle(t("새 대화 받기", "Take new conversations"), !a.drain, async on => {
+                const reply = await QB.run("account", {id:a.id, operation:on ? "undrain" : "drain"});
+                if (reply) accountNotice(reply.state?.accounts.find(x => x.id === a.id),
+                    on ? t("새 대화 받기를 켰습니다.", "New assignments enabled.") : t("새 대화 받기를 껐습니다.", "New assignments disabled."));
+            }, {key:"drain"}), t("켜도 남겨 둘 양과 계정 상태에 따라 배정이 제한됩니다. 끄면 새 대화만 제외합니다.", "Reserve and account checks still apply when on. Turning this off excludes new conversations only.")),
             QB.row([icon("layers"), t("동시에 맡길 대화 수", "Conversations at once")], h("div.inline", null,
                 QB.choices(t("동시에 맡길 대화 수", "Conversations at once"), [["all", t(`공통 (${all}개)`, `Shared (${all})`)], ["own", t("따로 정하기", "Own number")]], open ? "own" : "all", async v => {
                     if (v === "own") { QB.drafts.set(key, String(a.spread_threshold ?? all)); QB.redraw(); document.getElementById(`spread:${a.id}`)?.focus(); return; }
@@ -492,8 +541,12 @@
         return QB.section(title, QB.row(label, at, about));
     };
     // The same story in a glance: one line for now, one icon line for what comes next. The full sentences are behind the info button.
-    const brief = a => {
-        const limited = a.windows.find(w => w.limited);
+    const brief = (a, view) => {
+        if (view && policyState(a)) {
+            const head = [view.other, view.headline].filter(Boolean).join(" · ");
+            return [head, []];
+        }
+        const limited = a.windows.find(w => w.limited === a.state) || a.windows.find(w => w.limited);
         const until = limited?.reset_at ? fmt.whenLong(limited.reset_at) : "";
         const waiting = QB.state.conversations.filter(c => c.account === a.id && c.waiting).length;
         const stop = a.windows.map(stopAt).filter(Boolean).sort((x, y) => new Date(x.at) - new Date(y.at))[0];
@@ -510,11 +563,9 @@
         switch (a.state) {
         case "in_use": return [t(`대화 ${a.active_conversations}개 사용 중`, `${QB.count(a.active_conversations, "conversation")} running`), [next, next[0] === "move" && ["hourglass", t("하던 대화도 그때 대화마다 정한 대로 대기하거나 이동", "Current ones then wait or switch, as set for each")]].filter(Boolean)];
         case "ready": return [t("새 대화를 받을 수 있음", "Ready for new conversations"), [next]];
-        case "quota": return [t(`${until}까지 쉼`, `Resting until ${until}`), away];
-        case "reserve": return limited.reserve_pct === 100 ? [t("쓰지 않도록 설정됨", "Set to never be used"), []] : [t(`${until}까지 쉼`, `Resting until ${until}`), away];
+        case "quota": return [until ? t(`${until}까지 쉼`, `Resting until ${until}`) : t("한도 소진", "Limit reached"), away];
         case "credits": return [t("유료 크레딧으로 계속하는 중", "Running on paid credits"), until ? [["refresh", t(`${until}부터 다시 구독 사용량으로`, `Back to the subscription ${until}`)]] : []];
-        case "paused": { const held = a.windows.find(w => w.remaining_pct !== null && w.remaining_pct <= w.reserve_pct);
-            return [t("요청을 보내지 않음", "No requests are sent"), held ? [["clock", t(`다시 시작해도 ${fmt.whenLong(held.reset_at)}부터 사용`, `Even if resumed, used from ${fmt.whenLong(held.reset_at)}`)]] : []]; }
+        case "paused": return [t("요청을 보내지 않음", "No requests are sent"), []];
         case "drain": return [a.active_conversations ? t(`하던 대화 ${a.active_conversations}개만 계속`, `Only ${QB.count(a.active_conversations, "current conversation")} may continue`) : t("새 대화를 받지 않음", "No new conversations"), []];
         case "disabled": return [t("요청을 보내지 않음", "No requests are sent"), []];
         default: return [t("요청을 보내지 못함", "Requests cannot be sent"), advice(a) ? [["alert", advice(a)]] : []];
@@ -522,8 +573,11 @@
     };
     const day = iso => new Date(iso).toLocaleDateString(QB.locale(), {year:"2-digit", month:"numeric", day:"numeric"});
     const detail = a => {
-        const [head, steps] = brief(a);
-        const [whyFlip, why] = QB.info(t("지금 상태","Current state"), [QB.story(a), a.forecast_lines, a.notes].flat().filter(Boolean).join(" "));
+        const view = QB.reserveView(a);
+        const [head, steps] = brief(a, view);
+        if (view?.count) steps.unshift(["activity", view.count]);
+        const notes = a.notes || [];
+        const [whyFlip, why] = QB.info(t("지금 상태","Current state"), [QB.story(a), !policyState(a) && view?.help, a.forecast_lines, notes].flat().filter(Boolean).join(" "));
         const paused = a.user_state === "paused";
         const todo = a.user_state === "active" && fix(a);
         const primary = todo ? button(todo.text, todo.go, {key:"main", icon:todo.icon, kind:"primary"})
@@ -532,7 +586,7 @@
                 t("일시정지했습니다. 이미 보낸 요청은 끝까지 갑니다.", "Paused. Requests already sent will finish.")), {key:"main", icon:paused ? "play" : "pause", kind:paused ? "primary" : ""});
         const copied = async (value, what) => QB.notice(await QB.copy(value) ? t(`${what} 복사했습니다.`, `Copied the ${what}.`) : t("복사하지 못했습니다.", "Could not copy."), "ok");
         return [h("header.dhead", null,
-                h("div.dtitle", null, QB.providerMark(a.provider), h("h1", {tabindex:"-1", id:"detail-title"}, QB.name(a.name)), chip(a)),
+                h("div.dtitle", null, QB.providerMark(a.provider), h("h1", {tabindex:"-1", id:"detail-title"}, QB.name(a.name)), chip(a, view)),
                 h("p.ids", null, a.plan && h("span", null, a.plan), QB.state.settings.private_names ? h("span", null, icon("eyeoff"), t("이름 가림","Name hidden")) : h("span", null, icon("mail"), a.name.email || t("이메일 없음","No email")), !QB.state.settings.private_names && a.name.email && button(t("이메일 복사","Copy email"), () => copied(a.name.email, t("이메일을","email")), {icon:"copy", only:true, key:"copy"}),
                     a.name.tag !== a.id && h("span.mono", null, a.id), a.subscription && h("span", null, icon("calendar"), a.subscription.kind === "since" ? t(`${day(a.subscription.at)}부터 구독`, `since ${day(a.subscription.at)}`) : t(`${day(a.subscription.at)}까지 구독`, `until ${day(a.subscription.at)}`)), a.outside_used && h("span", {title:t("quota-baton 밖에서도 쓰고 있어 더 빨리 줄 수 있습니다", "Also used outside quota-baton, so it may drop faster")}, icon("external"), t("밖에서도 사용","Used elsewhere too"))),
                 h("div.story", null, h("div", null, h("p.brief", null, h("b", null, head), whyFlip), steps.map(([glyph, text]) => h("p.step", null, icon(glyph), text)), why, idle(a) && !a.login.ok && h("p", null, t("다시 켜려면 로그인도 다시 해야 합니다.", "It also needs a new sign-in before it can be used.")),
@@ -553,23 +607,25 @@
                 draw:data => { history = data; }, failed:() => {}});
         }
         const line = p => {
-            const verdict = ({available:[t("사용 가능","Available"),"use"], unavailable:[t("지금은 쓸 계정 없음","No account available now"),"limit"], credits:[t("유료 크레딧으로 사용 중","Running on paid credits"),"warn"], none:[t("계정 없음","No accounts"),"off"], unknown:[t("확인 전","Not checked"),"off"], off:[t("꺼짐","Off"),"off"]})[p.verdict] || [t("확인 전","Not checked"),"off"];
-            const first = QB.state.accounts.filter(a => a.provider === p.provider && a.user_state === "active").flatMap(a => a.windows.map(stopAt).filter(Boolean).map(x => ({...x, account:a.id}))).sort((x, y) => new Date(x.at) - new Date(y.at))[0];
-            const u = p.usage;
-            const [flip, text] = QB.info(W.provider(p.provider), [u && `${QB.totalLeft(u)}. ${QB.totalPace(u)}. ${QB.totalScope(u)}. `, p.detail]);
-            return h("article.prov-sum", null, h("h2", null, QB.providerMark(p.provider), h("span", {"aria-hidden":"true"}, W.provider(p.provider)), h("span.chip", {class:verdict[1]}, verdict[0]), flip),
-                u && [h("small.muted", null, t("주간 한도에서 남은 양","Weekly limits left")), QB.totalFigure(u), u.left !== null && h("div.bar.ok.big", {role:"img", "aria-label":`${QB.totalLeft(u)}. ${QB.totalPace(u)}`}, h("i.fill", {vars:{"--v":`${u.left / u.total * 100}%`}}), u.gap !== null && h("i.tick.pace", {vars:{"--v":`${(u.left - u.gap) / u.total * 100}%`}})), QB.totalOut(u) && h("small.muted", null, QB.totalOut(u))],
-                QB.paceIndicator(p, history),
-                first && h("p.step", null, icon("clock"), h("span.muted", null, t("먼저 멈춤","Stops first")), h("b", null, fmt.whenLong(first.at)), QB.accountLink(first.account)),
-                p.earliest_back && h("p.step", null, icon("refresh"), h("span.muted", null, t("먼저 회복","Back first")), h("b", null, fmt.whenLong(p.earliest_back.at)), p.earliest_back.account && QB.accountLink(p.earliest_back.account)), text);
+            const first = state.accounts.filter(a => a.provider === p.provider && a.user_state === "active")
+                .flatMap(a => a.windows.map(stopAt).filter(Boolean).map(x => ({...x, account:a.id})))
+                .sort((x, y) => new Date(x.at) - new Date(y.at))[0];
+            return h("article.prov-sum", null, QB.providerOverview(p, history, {first}));
         };
-        QB.load({slot:"recent", node:recent, read:() => QB.api.activity({days:2}), draw:r => recent.replaceChildren(...r.rows.slice(0, 5).map(QB.eventRow)), failed:again => recent.replaceChildren(QB.loadFailed(again))});
+        QB.load({slot:"recent", node:recent, read:() => QB.api.activity({days:2}),
+            draw:r => recent.replaceChildren(...(r.rows.length ? r.rows.slice(0, 5).map(QB.eventRow)
+                : [h("p.muted", null, t("최근 이틀간 기록 없음","No activity in the past two days"))])),
+            failed:again => recent.replaceChildren(QB.loadFailed(again))});
         const m = state.move_cost;
+        const fold = (key, glyph, label, ...children) => h("details.summary-fold", {"data-key":key},
+            h("summary", {"data-key":"fold:"+key}, icon(glyph), label, icon("down","caret")), children);
         return [h("header.dhead", null, h("h1", {tabindex:"-1", id:"detail-title"}, t("전체 요약","Summary"))),
-            tasks.length > 0 && h("section.sec.todo", null, h("h3", null, t("할 일", "Needs you")), h("ul", null, tasks)),
             h("div.provs", null, state.providers.filter(p => p.total || QB.sharedReset(state, p.provider) > QB.now()).map(line)),
-            h("section.sec", null, h("div.sechead", null, h("h3", null, t("최근 기록", "Recent activity")), button(t("모두 보기","Show all"), () => QB.go({page:"activity"}), {key:"recent:all"})), recent),
-            m && h("details", {"data-key":"movecost"}, h("summary", null, t("계정을 옮기며 다시 읽은 토큰", "Tokens reread after account changes")),
+            tasks.length > 0 && h("section.sec.todo", null, h("h3", null, t("할 일", "Needs you")), h("ul", null, tasks)),
+            h("div.summary-recent", null, fold("recent", "history", t("최근 기록","Recent activity"), recent),
+                h("button.link", {type:"button", "data-key":"recent:all", onclick:() => QB.go({page:"activity"})},
+                    t("모두 보기","Show all"), icon("right"))),
+            m && fold("movecost", "move", t("계정을 옮기며 다시 읽은 토큰", "Tokens reread after account changes"),
                 QB.row(t("최근 1시간", "Last hour"), h("b", null, fmt.num(m.hour_tokens))), QB.row(t("최근 24시간", "Last 24 hours"), h("b", null, fmt.num(m.day_tokens)),
                     t(`${fmt.whenLong(m.observed_since)}부터 측정 · 측정 ${m.known}건, 미측정 ${m.unknown}건`, `measured since ${fmt.whenLong(m.observed_since)} · ${m.known} measured, ${m.unknown} not`)))];
     };

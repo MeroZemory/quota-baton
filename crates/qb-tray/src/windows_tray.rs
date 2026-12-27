@@ -569,7 +569,7 @@ fn admission_error() {
 }
 
 fn projected() -> v2::View {
-    let rows = model().lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+    let (rows, _, online) = model().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let input = rows
         .first()
         .and_then(|r| r.view_input.as_deref())
@@ -580,8 +580,13 @@ fn projected() -> v2::View {
         .reset_credits
         .project_inventory(input);
     let keys = PAID_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    v2::project_with_paid(&input, SystemTime::now(), &keys)
-        .expect("published state was parsed before publication")
+    let now = SystemTime::now();
+    let mut view = v2::project_with_connection(&input, now, &keys, online)
+        .expect("published state was parsed before publication");
+    if let Some(plan) = tray_worker::shared_plan() {
+        plan.apply(&mut view, now.into());
+    }
+    view
 }
 
 fn overlay(state: Option<&str>) -> Overlay {
@@ -809,7 +814,17 @@ fn presentation(
                 } else {
                     "다시 시작하는 중"
                 });
-                row.reason = Some(message.into());
+                // 행 아래에 진행 줄을 더하면 트레이 높이가 바뀌면서 누른 버튼이 이동한다.
+                // 경고가 없는 경우에만 상태 자리에서 진행을 표시한다. 버튼은 시계로 바뀐다.
+                if row.chip.as_ref().is_none_or(|c| c.tone == v2::Tone::Use)
+                    || row.state == v2::DisplayState::Paused
+                {
+                    row.chip = Some(v2::Chip {
+                        text: message.into(),
+                        tone: v2::Tone::Secondary,
+                    });
+                    row.chip_tooltip = Some(message.into());
+                }
                 row.accessible_name.push_str(" · ");
                 row.accessible_name.push_str(message);
             } else if let Some(error) = session.error(&row.raw.id, elapsed()) {
@@ -2774,6 +2789,42 @@ fn excluded_tooltip(row: &v2::AccountRow) -> Option<String> {
             .join(" · ")
     })
 }
+fn summary_tooltip(summary: &v2::Summary) -> String {
+    [&summary.tooltip, &summary.forecast_line]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn usage_detail(row: &v2::AccountRow) -> String {
+    let policy = v2::reserve_status::detail(&row.raw);
+    [
+        policy.as_deref(),
+        geometry::folded_reserve(row),
+        row.usage.as_ref().map(|u| u.tooltip.as_str()),
+        Some(row.forecast_tooltip.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+fn marker_details(row: &geometry::RowBox) -> impl Iterator<Item = &str> {
+    row.usage_lines.iter().flat_map(|line| {
+        let goal = line.goal.as_ref().map(|g| g.tooltip.as_str());
+        goal.into_iter().chain(
+            line.credit_markers
+                .iter()
+                .map(|m| m.tooltip.as_str())
+                .filter(move |s| !goal.is_some_and(|g| g.contains(*s))),
+        )
+    })
+}
+
 fn tooltip_content(
     view: &v2::View,
     scene: &geometry::Scene,
@@ -2856,6 +2907,12 @@ fn tooltip_content(
         let en = i18n::language() == i18n::UiLanguage::En;
         let text=match &hit.target {
             HitTarget::Accounts=>i18n::text("잔여량 · 일시정지").into_owned(),
+            HitTarget::Pause(_) | HitTarget::Resume(_) if !scene.core_ok => i18n::static_text("코어에 연결할 수 없습니다").into(),
+            HitTarget::Pause(id) | HitTarget::Resume(id) if !hit.enabled => {
+                let row = row_view(view, id)?;
+                row.chip.as_ref().filter(|c| c.tone == v2::Tone::Secondary)
+                    .map(|c| c.text.clone()).unwrap_or_else(|| i18n::static_text("변경 중…").into())
+            }
             HitTarget::Pause(_) if en => "Pause · Skip this account for new conversations and the next request in existing ones. Usage checks continue.".into(),
             HitTarget::Pause(_) => "일시정지 · 새 대화와 기존 대화의 다음 요청에서 이 계정을 건너뜁니다. 사용량은 계속 확인합니다.".into(),
             HitTarget::Resume(_) if en => "Resume · Allow requests on this account again.".into(),
@@ -2870,13 +2927,28 @@ fn tooltip_content(
     }
     for (r, summary) in scene.header.summaries.iter().zip(&view.summaries) {
         if contains(*r, x, y) {
-            return Some((summary.tooltip.clone(), *r));
+            return Some((summary_tooltip(summary), *r));
         }
     }
-    for (r, summary) in scene.header.forecasts.iter().zip(&view.summaries) {
+    for (r, summary) in scene.header.forecasts.iter().zip(
+        view.summaries
+            .iter()
+            .filter(|s| !s.flyout_forecast.is_empty()),
+    ) {
         if contains(*r, x, y) {
-            return Some((summary.forecast_line.clone(), *r));
+            return Some((summary_tooltip(summary), *r));
         }
+    }
+    if scene.core_ok
+        && let Some(key) = scene.header.note.filter(|r| contains(*r, x, y))
+    {
+        return Some((
+            view.note
+                .as_deref()
+                .unwrap_or_else(|| v2::bar_key(view))
+                .into(),
+            key,
+        ));
     }
     if !contains(scene.list, x, y) {
         return None;
@@ -2885,6 +2957,7 @@ fn tooltip_content(
         .sections
         .iter()
         .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
+        .filter(|b| contains(b.rect, x, y))
     {
         let Some(row) = row_view(view, &boxrow.id) else {
             continue;
@@ -2911,6 +2984,19 @@ fn tooltip_content(
         {
             return Some((marker.tooltip.clone(), marker.hit));
         }
+        // 각 한도에서 비율·막대·시각 모두를 가리킬 수 있다. 좁은 표식이 먼저다.
+        if let Some(line) = boxrow.usage_lines.iter().find(|line| {
+            let bottom = line.line.bottom.max(line.bar.bottom);
+            (16.0..344.).contains(&x) && y >= line.line.top && y < bottom
+        }) {
+            let bounds = qb_tray::Rect {
+                left: 16.,
+                top: line.line.top,
+                right: 344.,
+                bottom: line.line.bottom.max(line.bar.bottom),
+            };
+            return Some((usage_detail(row), bounds));
+        }
         for (rect, text) in [
             (boxrow.chip, row.chip_tooltip.clone()),
             (
@@ -2930,15 +3016,9 @@ fn tooltip_content(
                 row.paid
                     .as_ref()
                     .map(|p| p.tooltip.clone())
-                    .or_else(|| row.usage.as_ref().map(|u| u.tooltip.clone())),
+                    .or_else(|| row.usage.as_ref().map(|_| usage_detail(row))),
             ),
-            (
-                boxrow.bar,
-                row.paid
-                    .as_ref()
-                    .map(|p| p.tooltip.clone())
-                    .or_else(|| row.usage.as_ref().map(|u| u.tooltip.clone())),
-            ),
+            (boxrow.bar, row.paid.as_ref().map(|p| p.tooltip.clone())),
         ] {
             if let (Some(rect), Some(text)) = (rect, text)
                 && contains(rect, x, y)
@@ -2982,18 +3062,13 @@ fn focus_tooltip(
     if let Some(text) = excluded_tooltip(row) {
         return Some((text, scene.row(id)?.rect));
     }
-    let mut text = row
-        .usage
-        .as_ref()
-        .map(|usage| usage.tooltip.clone())
-        .unwrap_or_default();
-    if !row.forecast_tooltip.is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&row.forecast_tooltip);
+    let boxes = scene.row(id)?;
+    let mut text = usage_detail(row);
+    for detail in marker_details(boxes) {
+        text.push('\n');
+        text.push_str(detail);
     }
-    (!text.is_empty()).then_some((text, scene.row(id)?.forecast.or(scene.row(id)?.usage)?))
+    (!text.is_empty()).then_some((text, boxes.forecast.or(boxes.usage)?))
 }
 fn hover_pointer(hwnd: HWND, x: f32, y: f32) {
     let Some(frame) = painted_frame(hwnd) else {
@@ -3386,7 +3461,19 @@ fn element_name(frame: &PaintedFrame, target: &HitTarget) -> String {
             })
             .unwrap_or_default(),
         HitTarget::Row(id) => row_view(&frame.view, id)
-            .map(|r| r.accessible_name.clone())
+            .map(|r| {
+                let mut name = r.accessible_name.clone();
+                if let Some(boxes) = frame.scene.row(id) {
+                    for detail in marker_details(boxes) {
+                        let detail = detail.replace('\n', ", ");
+                        if !name.contains(&detail) {
+                            name.push_str(", ");
+                            name.push_str(&detail);
+                        }
+                    }
+                }
+                name
+            })
             .unwrap_or_default(),
         HitTarget::Inline { id, .. } => row_view(&frame.view, id)
             .and_then(|r| r.action.as_ref())
@@ -4118,6 +4205,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         SETTINGS_CHANGED => {
+            tray_worker::settings_changed();
             use qb_tray::i18n::{self, UiLanguage};
             i18n::set_language(if wparam.0 == 1 {
                 UiLanguage::En
@@ -4906,7 +4994,7 @@ mod tests {
         );
     }
     #[test]
-    fn r21_healthy_tray_forecast_region_exposes_capacity_without_warning_or_layout_change() {
+    fn r21_healthy_tray_limits_expose_capacity_without_warning_or_layout_change() {
         for (language, estimate) in [
             (qb_tray::i18n::UiLanguage::Ko, "약 72만 토큰 남음 (추정)"),
             (
@@ -4920,7 +5008,8 @@ mod tests {
                     let mut account = serde_json::json!({
                         "id":"sample-hover", "provider":"codex", "user_state":"active",
                         "pool_eligible":true, "health":{"kind":"ready"}, "source":"oauth",
-                        "windows":[{"name":"5h","used_pct":20.,"reset_at":"2099-01-01T00:00:00Z"}]
+                        "windows":[{"name":"5h","used_pct":20.,"reset_at":"2099-01-01T00:00:00Z"},
+                            {"name":"7d","used_pct":35.,"reset_at":"2099-01-07T00:00:00Z"}]
                     });
                     if let Some(tokens) = capacity {
                         account["placement_capacity_tokens"] = serde_json::json!(tokens);
@@ -4936,19 +5025,24 @@ mod tests {
                     assert_eq!(row.raw.pool_eligible, Some(true));
                     let scene =
                         geometry::Scene::build(&view, geometry::Presentation::default(), 900.);
-                    let bounds = scene
-                        .row("sample-hover")
-                        .unwrap()
-                        .forecast
-                        .expect("existing healthy forecast region");
-                    let pointer = [
-                        (bounds.left + bounds.right) / 2.,
-                        (bounds.top + bounds.bottom) / 2.,
-                    ];
-                    let (text, hovered) =
-                        tooltip_content(&view, &scene, pointer[0], pointer[1]).unwrap();
-                    assert_eq!(hovered, bounds);
-                    assert_eq!(text, row.forecast_tooltip);
+                    let boxes = scene.row("sample-hover").unwrap();
+                    assert!(boxes.forecast.is_none());
+                    assert_eq!(boxes.usage_lines.len(), 2);
+                    let text = usage_detail(row);
+                    assert!(text.contains(&row.forecast_tooltip));
+                    assert!(text.contains(&row.usage.as_ref().unwrap().tooltip));
+                    for line in &boxes.usage_lines {
+                        for region in [line.line, line.bar, line.reset.unwrap()] {
+                            let x = (region.left + region.right) / 2.;
+                            let y = (region.top + region.bottom) / 2.;
+                            let (hovered, bounds) = tooltip_content(&view, &scene, x, y).unwrap();
+                            assert!(contains(bounds, x, y));
+                            assert_eq!(hovered, text);
+                        }
+                    }
+                    let focus = HitTarget::Row("sample-hover".into());
+                    assert_eq!(focus_tooltip(&view, &scene, Some(&focus)).unwrap().0, text);
+                    let bounds = boxes.rect;
                     if capacity.is_some() {
                         let (previous_bounds, lines, tooltip) = baseline.as_ref().unwrap();
                         assert_eq!(&bounds, previous_bounds);
@@ -4961,6 +5055,65 @@ mod tests {
                 }
             });
         }
+    }
+    #[test]
+    fn folded_reserves_are_readable_from_any_limit_and_keyboard_focus() {
+        let view = v2::project(
+            r#"{"pools":{"codex":{"eligible":1}},"accounts":[{"id":"threshold","provider":"codex","user_state":"active","pool_eligible":true,"health":{"kind":"ready"},"reserve_5h":15,"reserve_7d":10,"windows":[{"name":"5h","used_pct":12},{"name":"7d","used_pct":20}]}]}"#,
+            SystemTime::UNIX_EPOCH,
+        ).unwrap();
+        let scene = geometry::Scene::build(
+            &view,
+            geometry::Presentation {
+                limits_inline: true,
+                ..Default::default()
+            },
+            540.,
+        );
+        let row = row_view(&view, "threshold").unwrap();
+        let boxes = scene.row("threshold").unwrap();
+        assert!(boxes.subscription.is_empty());
+        let note = &row.subscription_lines[0];
+        assert!(note.contains("15%") && note.contains("10%"));
+        assert!(row.accessible_name.contains(note));
+        assert_eq!(boxes.usage_lines.len(), 2);
+        for line in &boxes.usage_lines {
+            let hint = tooltip_content(&view, &scene, line.bar.left + 1., line.bar.top + 1.)
+                .unwrap()
+                .0;
+            assert!(hint.contains(note));
+        }
+        let focus = HitTarget::Row("threshold".into());
+        assert!(
+            focus_tooltip(&view, &scene, Some(&focus))
+                .unwrap()
+                .0
+                .contains(note)
+        );
+    }
+    #[test]
+    fn second_provider_goal_and_both_summaries_keep_their_own_details() {
+        let mut view = v2::project(
+            r#"{"accounts":[{"id":"one","provider":"codex","user_state":"active"}]}"#,
+            SystemTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        view.summaries[0].forecast_line = "Claude detail".into();
+        view.summaries[1].forecast_line = "Codex detail".into();
+        view.summaries[1].flyout_forecast = "09:00까지 · 속도 확인 중".into();
+        let scene = geometry::Scene::build(&view, geometry::Presentation::default(), 900.);
+        assert_eq!(scene.header.forecasts.len(), 1);
+        let hover = |r: qb_tray::Rect| {
+            tooltip_content(&view, &scene, r.left + 1., r.top + 1.)
+                .unwrap()
+                .0
+        };
+        for (index, rect) in scene.header.summaries.iter().copied().enumerate() {
+            assert!(hover(rect).contains(&view.summaries[index].forecast_line));
+            assert!(hover(rect).contains(&view.summaries[index].tooltip));
+        }
+        let detail = hover(scene.header.forecasts[0]);
+        assert!(detail.contains("Codex detail") && !detail.contains("Claude detail"));
     }
     #[test]
     fn disclosure_click_inverts_the_painted_collapsed_default_without_a_manual_entry() {

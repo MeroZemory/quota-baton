@@ -81,9 +81,30 @@ pub struct AdminAccount {
     pub reserve_7d: u8,
     #[serde(default)]
     pub reserve_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_status: Option<AdminReserveStatus>,
     pub refresh_attention: bool,
     pub active_sessions: u64,
     pub spread_threshold: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminReserveStatus {
+    pub short: Option<AdminReserveWindow>,
+    pub weekly: Option<AdminReserveWindow>,
+    /// 실제로 처리 중인 요청 수. 배정된 대화 수와 구분한다.
+    pub inflight: u64,
+}
+
+/// 해당 창의 남김 조건만 판정한다. 다른 창이나 계정 상태는 별도로 확인한다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminReserveWindow {
+    pub flexible: bool,
+    pub new_allowed: bool,
+    pub assigned_allowed: bool,
+    /// 유연 정책을 적용하기 전 하한 판정. 막히지 않으면 null이다.
+    #[serde(deserialize_with = "required_nullable")]
+    pub cause: Option<String>,
 }
 
 impl AdminAccount {
@@ -636,6 +657,19 @@ mod tests {
             (legacy.reserve_5h, legacy.reserve_7d, legacy.reserve_blocked),
             (0, 0, false)
         );
+        assert!(legacy.reserve_status.is_none());
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("reserve_status")
+                .is_none()
+        );
+        let status = json!({
+            "short":{"flexible":true,"new_allowed":false,"assigned_allowed":true,"cause":"crossed"},
+            "weekly":{"flexible":false,"new_allowed":false,"assigned_allowed":false,"cause":"full"},
+            "inflight":1
+        });
+        value["reserve_status"] = status.clone();
         value["reserve_5h"] = json!(25);
         value["reserve_7d"] = json!(100);
         value["reserve_blocked"] = json!(true);
@@ -644,6 +678,7 @@ mod tests {
         assert_eq!(output["reserve_5h"], 25);
         assert_eq!(output["reserve_7d"], 100);
         assert_eq!(output["reserve_blocked"], true);
+        assert_eq!(output["reserve_status"], status);
     }
 
     #[test]

@@ -210,6 +210,25 @@ impl AdminClient {
         Self::decode_dashboard_object(&bytes)
     }
 
+    /// 공통 일정 표시 전용. 활성 마감이 없을 때는 이력도 읽지 않는다.
+    pub async fn tray_plan(&self) -> Result<Option<crate::v2::shared_pace::Plan>, ClientError> {
+        let settings = self.get("/admin/v1/settings").await?;
+        let mut plan = crate::v2::shared_pace::Plan::from_settings(settings);
+        if !plan.active(chrono::Utc::now()) {
+            return Ok(None);
+        }
+        // 이력 읽기가 실패하더라도 공통 일정과 회차 평균은 그대로 사용한다.
+        if let Ok(Ok(history)) =
+            tokio::time::timeout(Duration::from_secs(2), self.dashboard_usage_history()).await
+        {
+            plan.history = Some(crate::app::view::pace_history(
+                history,
+                &crate::dashboard_model::Clock::local_now(),
+            ));
+        }
+        Ok(Some(plan))
+    }
+
     pub async fn dashboard_usage_history(
         &self,
     ) -> Result<qb_tray::dashboard_model::UsageHistory, ClientError> {
