@@ -35,20 +35,74 @@
         const needed = goal.available / hours;
         const result = {field:goal.field, floor:goal.floor, soft:goal.soft, recent:goal.recent,
             rate:goal.rate, needed, until, uncertain:goal.uncertain, protected:goal.protected};
-        if (!needed) return {...result, kind:"met"};
+        if (!needed) return {...result, kind:"met", factor:0, eta:now, remaining:0};
         const first = short[0];
-        // 주간 목표에 앞서 5시간 한도가 막히면 이후의 배정·속도를 단정할 수 없다.
-        if (long.length && first && first.earliest <= Math.min(until, first.reset) &&
-            first.earliest < goal.latest) {
-            return {...result, kind:goal.earliest > until ? "behind" : "limited", limitedUntil:first.reset, flexible:first.soft};
+        const factor = needed / goal.rate;
+        // 지금은 막히지 않아도 목표 속도로 올리면 5시간 한도에 먼저 닿을 수 있다.
+        // 첫 회복 뒤에도 같은 작업 비중을 유지할지는 알 수 없다.
+        const blocked = speed => first.earliest - now <= (Math.min(until, first.reset) - now) * speed &&
+            first.earliest < goal.latest;
+        if (long.length && first && (blocked(1) || blocked(factor))) {
+            return {...result, kind:goal.earliest > until ? "behind" : "limited", limitedUntil:first.reset,
+                flexible:first.soft, acceleratingOnly:!blocked(1), factor:null, eta:null, remaining:null};
         }
+        const eta = now + goal.available / goal.rate * 3600000;
+        const remaining = Math.max(0, goal.available - goal.rate * hours);
         const kind = goal.latest <= until ? "enough" : goal.earliest > until ? "behind" : "uncertain";
-        return {...result, kind};
+        // 현 회차가 끝나면 같은 잔량을 이어 쓸 수 없다.
+        return {...result, kind, factor, remaining, eta:eta <= goal.reset ? eta : null};
+    };
+
+    // 같은 배정 비중에서 모든 목표를 만족하려면 가장 큰 필요 배율을 충족해야 한다.
+    // 회차 마감이 다르면 그 계정이 시간상 마지막으로 끝나는 계정과 다를 수 있다.
+    const completion = (results, common) => {
+        if (!Number.isFinite(common)) return null;
+        const incomplete = results.some(r => !r.plan);
+        const plans = results.filter(r => r.plan);
+        const has = kind => plans.some(r => r.plan.kind === kind);
+        const blocked = plans.some(r => r.plan.limitedUntil);
+        const kind = !results.length ? "off" : has("behind") ? "behind" : blocked ? "limited" :
+            incomplete || has("uncertain") ? "uncertain" : has("enough") ? "enough" : "met";
+        const approximate = plans.some(r => r.plan.uncertain);
+        const base = {kind, approximate, incomplete, factor:null, id:null, remaining:null, eta:null};
+        if (!plans.length || incomplete || blocked || kind === "met") return base;
+        const peak = plans.reduce((a,b) => a.plan.factor >= b.plan.factor ? a : b);
+        const eta = plans.every(r => Number.isFinite(r.plan.eta)) ? Math.max(...plans.map(r => r.plan.eta)) : null;
+        return {...base, factor:peak.plan.factor, id:peak.id, remaining:peak.plan.remaining, eta};
+    };
+
+    // 최근 표본이 드문 경우에만 기존 1–2시간 이력으로 보완한다. 이력은 잔량이 바뀐 시점만
+    // 남으므로 시작 직전 값과 마지막 실제 관측값을 쓴다. 다른 회차나 크레딧은 섞지 않는다.
+    const historyRate = (history, id, w, at, hours) => {
+        if (!history || history.truncated || !id) return null;
+        const a = history.accounts?.find(x => x.account === id);
+        const series = a?.windows?.filter(x => x.name === w.name);
+        if (a?.truncated || series?.length !== 1) return null;
+        const start = at - hours * 3600000, line = series[0];
+        // 이력은 변화가 없으면 새 점을 남기지 않는다. 시작 직전의 마지막 점이
+        // 오래됐다는 이유만으로 버리지 말고 그 점부터 회차 경계·공백을 확인한다.
+        const index = line.points.findLastIndex(([t]) => Date.parse(t) <= start);
+        if (index < 0) return null;
+        const [stamp, first] = line.points[index], anchor = Date.parse(stamp);
+        if (line.resets?.some(t => Date.parse(t) >= anchor && Date.parse(t) <= at) ||
+            a.credits_spans?.some(([l,r]) => Date.parse(l) <= at && Date.parse(r) >= anchor)) return null;
+        let last = first, changes = 0, previous = -Infinity;
+        for (let i = index; i < line.points.length; i++) {
+            const [time, left] = line.points[i], t = Date.parse(time);
+            if (t > at) break;
+            if (!(t > previous) || !Number.isFinite(left) || left < 0 || left > 100 || left > last) return null;
+            previous = t;
+            if (left < last) changes++;
+            last = left;
+        }
+        // 트레이 잔량은 사용률을 반올림한 뒤 100에서 뺀다. 이력 차이는 소수점을 유지한다.
+        const matches = 100 - Math.round(100 - last) === w.remaining_pct;
+        return matches && changes >= 2 && first - last >= 2 ? (first - last) / hours : null;
     };
 
     // 서로 다른 구독의 백분율을 합치지 않는다. 현재 작업 비중을 유지할 때 가능한
     // 공통 속도 배율은 각 창에서 목표 시각까지 쓸 수 있는 속도 배율 중 최솟값이다.
-    QB.poolPace = (state, provider, now) => {
+    QB.poolPace = (state, provider, now, history) => {
         const hour = 3600000, fresh = at => at <= now && now - at < 300000;
         const future = ms => Number.isFinite(ms) && ms > now ? ms : Infinity;
         const common = future(QB.sharedReset(state, provider));
@@ -66,10 +120,13 @@
             const start = Date.parse(sample.recent_start), asOf = Date.parse(sample.as_of);
             if (!(at <= asOf && asOf <= now)) return null;
             // 최근 속도의 분모에서 마지막 관측 이후의 공백을 분리한다.
-            const recent = at - start >= 600000 && sample.recent_rate > 0;
-            const rate = recent ? sample.recent_rate * (asOf - start) / (at - start) : sample.average_rate;
+            const measured = at - start >= 600000 && sample.recent_rate > 0;
+            const hourly = !measured && Number.isFinite(common)
+                ? historyRate(history, a.id, w, at, 1) ?? historyRate(history, a.id, w, at, 2) : null;
+            const recent = measured || hourly !== null;
+            const rate = measured ? sample.recent_rate * (asOf - start) / (at - start) : hourly ?? sample.average_rate;
             if (!Number.isFinite(rate) || rate <= 0) return null;
-            const uncertain = !recent || !!(sample.recent_changing || sample.truncated || a.outside_used);
+            const uncertain = !measured || !!(sample.recent_changing || sample.truncated || a.outside_used);
             const spread = uncertain ? 2 : 1;
             const floor = Math.max(guard, w.reserve_pct);
             const soft = floor > guard && !!a.quota_policy?.["soft_" + w.reserve_field];
@@ -121,7 +178,7 @@
         const scale = (status === "room" || status === "slow") && results.every(x => !x.uncertain)
             ? Math.min(...results.map(x => x.low)) : null;
         const reviewAt = Math.min(recovery, ...results.map(r => r.review ?? Infinity));
-        return {status, scale, common, results, excluded:all.length-n, n, unknown, overlap, lastStop, recovery, reviewAt};
+        return {status, scale, common, completion:completion(results,common), results, excluded:all.length-n, n, unknown, overlap, lastStop, recovery, reviewAt};
     };
 
     // 상태 스트림이 조용한 동안에도 만료 순간에는 과거 계획을 걷어 낸다.
@@ -132,6 +189,7 @@
             : t(`${fmt.span(ms)} 남음`, `${fmt.span(ms)} left`);
     };
     QB.resetCountdown = at => {
+        let planMinute = Math.floor(QB.now() / 60000);
         if (!clock) clock = setTimeout(function tick() {
             clock = null;
             const nodes = [...document.querySelectorAll("[data-reset-clock]")];
@@ -142,8 +200,11 @@
                 el.textContent = countdown(time);
                 expired ||= time <= QB.now();
             }
-            if (expired) QB.refresh();
-            else clock = setTimeout(tick, 1000);
+            const minute = Math.floor(QB.now() / 60000);
+            const recalculate = planMinute !== minute && document.querySelector(".reset-plan");
+            planMinute = minute;
+            clock = setTimeout(tick, 1000);
+            if (expired || recalculate) QB.refresh();
         }, 1000);
         return h("b.reset-count", {"data-reset-clock":at}, countdown(at));
     };
@@ -153,60 +214,114 @@
         const when = time => fmt.whenLong(new Date(time).toISOString());
         const at = a.common;
         const label = W.provider(provider) + " · " + heading;
+        const date = Number.isFinite(at) ? when(at) : t("공통 일정 설정","Set planned reset");
         const link = h("button.link.reset-edit", {type:"button", "data-key":"deadline:"+provider,
-            "aria-label":label + " " + t("설정","settings"), title:t("예정 시각 설정","Set planned reset"),
+            "aria-label":label + " " + t("설정","settings") + " · " + date, title:t("예정 시각 설정","Set planned reset"),
             onclick:async () => {
                 await QB.go({page:"settings",section:"placement"});
                 document.querySelector(`[data-key="set:${provider}_reset_at"]`)?.focus();
-            }}, Number.isFinite(at) ? when(at) : t("공통 일정 설정","Set planned reset"), icon("right"));
+            }}, date, icon("right"));
         if (!Number.isFinite(at)) return Number.isSafeInteger(QB.state.settings[provider+"_reset_at"]) ? link : null;
+        const c = a.completion;
         const rows = a.results.map(r => ({id:r.id, ...r.plan}));
         const count = kind => rows.filter(r => r.kind === kind).length;
-        const yes = count("enough") + count("met"), behind = count("behind"), limited = count("limited");
-        const both = rows.filter(r => r.kind === "behind" && r.limitedUntil).length;
-        const remaining = rows.length - yes - behind - limited;
-        const summary = !rows.length ? t("현재 배정 가능한 구독 없음","No eligible subscriptions")
-            : [yes && t(`도달 예상 ${yes}개`, `${yes} on track`), behind && (t(`잔량 예상 ${behind}개`, `${behind} behind`) +
-                   (both ? t(`(이 중 5시간 제약 ${both}개)`, ` (${both} also limited by 5h)`) : "")),
-               limited && t(`5시간 제약 ${limited}개`, `${limited} limited by 5h`), remaining && t(`미확정 ${remaining}개`, `${remaining} uncertain`)].filter(Boolean).join(" · ");
-        const [flip, detail] = QB.info(label, [
-            t("공급자가 한도 초기화 대신 리셋권을 지급할 수도 있습니다. 이 일정으로 리셋권을 사용하지 않습니다.", "The provider may issue a reset credit instead. This schedule never spends one."),
-            t("한 칸은 계정 하나이고 가득 차면 필요한 속도에 도달한 것입니다. 주간 한도에서 남겨 둘 양까지 계산하고, 주간 한도가 없으면 5시간 기준입니다. 실제 회차가 먼저 끝나면 그때까지만 봅니다. 개인 마감은 새 대화 배정에 별도로 반영합니다.", "A full segment means an account is at or above the required pace. Uses the weekly allowance above the reserve, or 5h if no weekly limit is shown. An earlier actual reset ends the estimate. Personal deadlines still affect assignment."),
-            a.excluded ? t(`배정 대상에서 제외된 계정 ${a.excluded}개.`, `Excluded accounts: ${a.excluded}.`) : ""
-        ].join(" "));
-        const number = v => v > 0 && v < .1 ? "<0.1" : String(Math.round(v*10)/10);
-        const measured = rows.filter(r => r.needed > 0);
-        const ratios = measured.map(r => r.rate/r.needed);
-        const relative = ratio => ratio < .01 ? "<1%" : ratio > 9.99 ? ">999%" : Math.floor(100 * ratio) + "%";
-        const range = [...new Set([Math.min(...ratios), Math.max(...ratios)].map(relative))].join("–");
+        const behind = count("behind"), limited = count("limited");
+        const both = rows.filter(r => r.kind === "behind" && r.limitedUntil && !r.acceleratingOnly).length;
+        const acceleration = rows.filter(r => r.kind === "behind" && r.acceleratingOnly).length;
+        const uncertain = rows.filter(r => !r.kind || r.kind === "uncertain").length;
+        const summary = c.kind === "off" ? t("현재 배정 가능한 구독 없음","No eligible subscriptions")
+            : c.kind === "met" ? t("모두 남겨 둘 양에 도달","All reserves reached")
+            : c.kind === "enough" ? t("마감 전 모두 소진 예상","All on track by the deadline")
+            : [behind && (t(`마감 시 잔량 예상 ${behind}개 계정`, `${behind} behind at the deadline`) +
+                (both ? t(`(이 중 5시간 제약 ${both}개)`, ` (${both} also limited by 5h)`) : "")),
+                acceleration && t(`가속 시 5시간 한도 주의 ${acceleration}개`, `Faster pace may hit the 5h limit · ${acceleration}`),
+                limited && t(`5시간 제약 ${limited}개`, `${limited} limited by 5h`),
+                uncertain && t(`소진 여부 미확정 ${uncertain}개`, `${uncertain} uncertain`)].filter(Boolean).join(" · ");
+        const number = v => v >= 1000 ? short(v) : some(v);
+        const multiplier = f => {
+            if (!(f > 0)) return null;
+            if (f > 1 && f < 1.005) return t("현재보다 0.5% 미만 더 필요","Less than 0.5% faster needed");
+            if (f < .1) return t("필요 속도는 현재의 0.1배 미만","Under 0.1× current pace needed");
+            const ratio = f > 1 && one(f) === 1 ? f.toFixed(2) : number(f);
+            return t(`현재 속도의 약 ${ratio}배 필요`, `Needs ≈ ${ratio}× current pace`);
+        };
+        const accountLink = (id, key) => {
+            const account = QB.accountLink(id);
+            account.dataset.key = key + ":" + id;
+            return account;
+        };
+        const eta = (time, all) => {
+            if (!Number.isFinite(time)) return null;
+            const date = when(time);
+            if (time > at) return all ? t(`현 속도로 초기화 없이 ${date}쯤 모두 소진`, `At this pace without a reset, all used up around ${date}`)
+                : t(`초기화가 없다면 ${date}쯤 소진`, `Without a reset, used up around ${date}`);
+            return all ? t(`현재 속도면 ${date}쯤 모두 소진`, `At this pace, all used up around ${date}`)
+                : t(`현 속도면 ${date}쯤 소진`, `At this pace, used up around ${date}`);
+        };
+        // 먼저 끝나는 회차가 있으면 가장 큰 배율이 필요한 계정과 마지막 소진 계정이 다를 수 있다.
+        const leftover = n => t(`남겨 둘 양을 뺀 예상 잔량 ${number(n)}%p`, `${number(n)} pp above reserve at the deadline`);
+        const peak = c.factor > 1 && rows.find(r => r.id === c.id);
+        const peakNote = peak && [
+            peak.until < at && t(`이 계정은 ${when(peak.until)} 회차 종료`, `This window ends ${when(peak.until)}`),
+            c.eta === null && c.remaining > 0 && leftover(c.remaining)
+        ].filter(Boolean).join(" · ");
+        const scope = [t("현재 배정 기준","Current workload split"), c.incomplete && t("일부 미측정","partial data"),
+            c.approximate && t("추정","estimate")].filter(Boolean).join(" · ");
+        const [flip, detail] = QB.info(label);
+        const action = rows.length ? t("계정별 속도","Pace by account") : t("계산 기준","How it works");
+        detail.id = "reset-detail-" + provider;
+        flip.setAttribute("aria-controls", detail.id);
+        flip.setAttribute("aria-label", action + " · " + label);
+        flip.title = action;
+        flip.replaceChildren(action, icon("down"));
         for (const r of rows) {
-            const account = QB.accountLink(r.id);
-            account.dataset.key = "reset-plan:" + r.id;
-            const basis = r.recent ? t("최근","Recent") : t("평균","Average");
-            const speed = r.field ? t(`${basis} ${number(r.rate)} · 필요 ${number(r.needed)}%p/시간`,
-                `${basis} ${number(r.rate)} · Need ${number(r.needed)} pp/h`) : t("측정 중","Measuring");
-            const status = {behind:t("잔량 예상","Behind"), enough:t("도달 예상","On track"), met:t("목표 도달","Met"),
-                limited:r.flexible ? t("유연 5시간 한도 확인","Check flexible 5h reserve") : t("5시간 한도 확인","Check 5h limit"),
-                uncertain:t("변동 범위 내","Uncertain")}[r.kind];
+            const account = accountLink(r.id, "reset-plan");
+            if (!r.field) {
+                detail.append(h("span.pace-item", null, h("span.pace-head", null, account, t("측정값 부족","Insufficient data"))));
+                continue;
+            }
+            const basis = r.recent ? t("최근","Recent") : t("회차 평균","Window average");
+            const speed = t(`${basis} ${number(r.rate)}%p/시간 · 필요 ${number(r.needed)}%p/시간`,
+                `${basis} ${number(r.rate)} pp/h · Need ${number(r.needed)} pp/h`);
+            const status = r.kind === "met" ? t("목표 도달","Reserve reached") : r.acceleratingOnly
+                ? t("가속 시 5시간 한도 주의","5h limit at higher pace") : r.limitedUntil
+                ? t("5시간 제약","5h constraint") : r.factor > 1 ? multiplier(r.factor)
+                : r.kind === "enough" ? t("현재 속도면 충분","On track") : t("소진 미확정","Uncertain");
             const floor = r.protected ? t("크레딧 보호","Credit guard") : r.soft ? t("유연","Flexible") : t("고정","Fixed");
-            const constraint = r.limitedUntil && r.kind !== "limited" && t("5시간 제약", "5h constraint");
-            const meta = [status, constraint, r.field, r.floor && floor+" "+r.floor+"%", r.until < at && when(r.until)].filter(Boolean).join(" · ");
-            detail.append(h("span.pace-item", null, account, h("span", null, speed, h("small.muted", null, meta))));
+            const meta = [W.window(r.field), floor+" "+r.floor+"%", r.until < at && t(`${when(r.until)} 회차 종료`, `Window ends ${when(r.until)}`),
+                r.uncertain && t("추정","estimate")].filter(Boolean).join(" · ");
+            const outcome = [r.kind === "uncertain" && r.factor > 1 && t("마감 전 소진 불확실","May miss the deadline"),
+                r.kind === "behind" && r.limitedUntil && t("잔량 예상","Behind"),
+                r.remaining > 0 && r.kind !== "uncertain" && leftover(r.remaining),
+                r.kind !== "met" && eta(r.eta, false),
+                r.limitedUntil && (r.flexible ? t("유연 5시간 한도","Flexible 5h reserve") : t("5시간 한도","5h limit")),
+                r.limitedUntil && t(`${when(r.limitedUntil)} 초기화`, `Resets ${when(r.limitedUntil)}`)].filter(Boolean).join(" · ");
+            detail.append(h("span.pace-item", null,
+                h("span.pace-head", null, account, h("b", {class:r.kind}, status)),
+                h("span", null, speed),
+                r.needed > 0 && r.kind !== "uncertain" && h("span.reset-bars", {"aria-hidden":"true"},
+                    h("i", {class:r.kind, vars:{"--progress":Math.min(100, 100*r.rate/r.needed)+"%"}})),
+                outcome && h("small", null, outcome), h("small.muted", null, meta)));
         }
-        return h("div.reset-plan", null,
-            h("div.pace-head", null, h("span", null, heading, flip), QB.resetCountdown(at)),
-            h("div.pace-head", null, link, h("span", null, summary)),
-            measured.length > 0 && h("small.muted", null,
-                t(`계정별 속도 · 필요 속도의 ${range}`, `Per account · ${range} of required pace`),
-                measured.some(r => r.uncertain) && t(" · 추정", " · estimate"),
-                measured.length < rows.length && t(` · 측정 ${measured.length}/${rows.length}`, ` · measured ${measured.length}/${rows.length}`)),
-            measured.length > 0 && h("div.reset-bars", {"aria-hidden":"true"}, measured.map(r =>
-                h("i", {class:r.kind, title:QB.accountName(r.id)+" · "+relative(r.rate/r.needed), vars:{"--progress":Math.min(100, 100*r.rate/r.needed)+"%"}}))),
+        detail.append(h("span.reset-note", null, [
+            (limited || both || acceleration) ? t("현재 속도나 필요 속도에서 5시간 한도에 먼저 닿을 수 있습니다.", "The 5h limit may interrupt work at the current or required pace.")
+                : rows.some(r => r.needed > 0) && t("막대가 차면 필요한 속도에 도달한 것입니다.", "A full bar means the required pace is met."),
+            a.excluded ? t(`유료 크레딧과 배정 대상이 아닌 계정 ${a.excluded}개는 제외했습니다.`, `Excludes paid credits and ${QB.count(a.excluded,"ineligible account")}.`)
+                : t("유료 크레딧은 제외합니다.", "Excludes paid credits."),
+            t("공통 일정은 초기화를 보장하지 않으며 리셋권을 쓰지 않습니다.", "A planned reset is not guaranteed and never spends a reset credit.")
+        ].filter(Boolean).join(" ")));
+        return h("div.reset-plan", {role:"group", "aria-label":label},
+            h("div.pace-head", null, h("span.reset-date", null, heading, link), QB.resetCountdown(at)),
+            h("div.pace-head", null, h("b", {class:c.kind}, summary), rows.length > 0 && h("small.muted", null, scope)),
+            Number.isFinite(c.eta) && h("span", null, eta(c.eta, true)),
+            peak && h("div.pace-head", null, accountLink(c.id, "reset-peak"), h("b", null, multiplier(c.factor))),
+            peakNote && h("small.muted", null, peakNote),
+            h("div.pace-head", null, flip, rows.length > 0 && h("small.muted", null, t("남겨 둘 양 제외","Reserves excluded"))),
             detail);
     };
 
-    QB.paceIndicator = p => {
-        const a = QB.poolPace(QB.state, p.provider, QB.now());
+    QB.paceIndicator = (p, history) => {
+        const a = QB.poolPace(QB.state, p.provider, QB.now(), history);
         const plan = resetIndicator(p.provider, a);
         if (!a.n) return plan;
         const labels = {
@@ -217,14 +332,16 @@
         const titles = {...labels, room:t("목표까지 여유","Room until target"), balance:t("계정 간 배정 확인","Check workload split"),
             partial:a.unknown === a.n ? t("속도 판단 보류","Uncertain pace") : t("일부만 예측 가능","Partial estimate"),
             slow:t("전체 속도 낮추기","Slow down"), watch:t("소진 순서 확인","Check timing")};
-        const heading = Number.isFinite(a.common) ? t("작업 연속성", "Continuity") : t("전체 사용 속도","Overall pace");
+        const scheduled = Number.isFinite(a.common);
+        const heading = scheduled ? t("작업 연속성", "Continuity") : t("전체 사용 속도","Overall pace");
         const slices = ["fast","conditional","near","room","unknown"].map(kind => ({
             kind, n:a.results.filter(r => r.kind === kind).length
         })).filter(s => s.n);
         const legend = slices.map(s => t(`${labels[s.kind]} ${s.n}개`, `${labels[s.kind]} · ${s.n}`)).join("  ·  ");
         const when = time => fmt.whenLong(new Date(time).toISOString());
         const note = [
-            t("한 칸은 계정 하나입니다. 현재 배정 비율을 유지할 때 5시간과 주간 중 더 빠듯한 한도를 기준으로 봅니다.", "One segment per account. At the current workload split, each limit is checked up to its reset or an earlier target."),
+            !scheduled && t("한 칸은 계정 하나입니다.", "One segment per account."),
+            t("현재 배정 비율을 유지할 때 5시간과 주간 중 더 빠듯한 한도를 기준으로 봅니다.", "At the current workload split, each limit is checked up to its reset or an earlier target."),
             t("배정 목표가 더 이르면 그때까지만 계산합니다. 유연 한도 아래의 잔량과 유료 크레딧은 여유에서 뺍니다.", "A target does not guarantee a reset. Headroom excludes flexible reserves and paid credits."),
             a.results.some(r => r.uncertain) && t("평균을 쓰거나 속도가 불안정하면 절반과 두 배 속도에서도 같은 판단일 때만 방향을 표시합니다.", "When using averages or unstable readings, the direction must hold at both half and double the estimated pace."),
             a.excluded && t(`판단에서 제외한 계정 ${a.excluded}개.`, `Excluded accounts: ${a.excluded}.`)
@@ -245,6 +362,16 @@
             : a.status === "room" ? t(`현재 배정 비율 기준 · ${when(a.reviewAt)}까지`, `Same workload split · until ${when(a.reviewAt)}`)
             : a.status === "balance" ? t("전체 속도를 낮추기 전에 배정을 확인하세요.", "Check assignments before slowing down.")
             : a.results.some(r => r.average) ? t("일부 한도는 회차 평균 기준", "Includes averages since reset") : null;
+        if (scheduled) {
+            const status = a.status === "slow" ? t("모두 중단될 수 있음","All may pause")
+                : a.status === "room" ? t("한도에 여유","Room left") : titles[a.status];
+            if (multiple && multiple !== 1) detail.prepend(h("b.reset-note", null,
+                t(`먼저 닿는 한도 기준 · ${extra}`, `First limit · ${extra}`)));
+            if (reason && !a.overlap) detail.append(h("span.reset-note", null, reason));
+            return [plan, h("div.pool-pace.scheduled", null,
+                h("div.pace-head", null, h("span", null, heading, flip), h("b", {class:a.status}, status)),
+                a.overlap && h("small", null, reason), detail)];
+        }
         return [plan, h("div.pool-pace", null,
             h("div.pace-head", null, h("span", null, heading, flip), h("b", {class:a.status}, extra)),
             h("div.pace-strip", {"aria-hidden":"true"}, slices.flatMap(s => Array.from({length:s.n}, () => h("i", {class:s.kind})))),
@@ -327,17 +454,17 @@
         })]).reverse();
     });
 
-    const providerChart = (p, span) => {
+    const providerChart = (p, span, history) => {
         const u = p.usage;
         const name = W.provider(p.provider);
         if (!u || !span) return h("article.chartbox", null,
             h("header", null, h("h2", null, QB.providerMark(p.provider), h("span", {"aria-hidden":"true"}, name))),
-            QB.paceIndicator(p));
+            QB.paceIndicator(p, history));
         const lines = [{name:t("남은 양","left"), points:u.points, cls:p.provider, wash:true}];
         const unit = some;
         const [flip, text] = QB.info(`${name} ${t("합계","total")}`, `${QB.totalLeft(u)}. ${QB.totalPace(u)}. ${t("요금제 크기와 관계없이 계정 하나를 1로 셉니다. ", "Every account counts as 1, whatever its plan. ")}${QB.totalScope(u)}`);
         return h("article.chartbox", null, h("header", null, h("h2", null, QB.providerMark(p.provider), h("span", {"aria-hidden":"true"}, name), flip), QB.totalFigure(u), numbers(name, lines, unit)), text,
-            QB.paceIndicator(p),
+            QB.paceIndicator(p, history),
             lineChart({W:560, H:190, ...span, top:u.total, unit, series:lines, steady:u.pace, label:`${name}: ${QB.totalLeft(u)}. ${QB.totalPace(u)}`}));
     };
     const accountChart = (a, data, span) => {
@@ -412,16 +539,16 @@
         const waiting = () => h("p.muted", null, t("불러오는 중…","Loading…"));
         const used = h("div", null, waiting());
         // 공통 일정은 과거 차트가 없거나 응답을 기다리는 동안에도 현재 상태로 표시한다.
-        const providers = span => h("div.charts.wide", null, state.providers
+        const providers = (span, history) => h("div.charts.wide", null, state.providers
             .filter(p => (p.usage && span) || QB.sharedReset(state, p.provider) > QB.now())
-            .map(p => providerChart(p, span)));
+            .map(p => providerChart(p, span, history)));
         const totals = h("div", null, providers(null), waiting());
         const left = h("div");
         QB.load({slot:"consumption", id:view.range, fresh:30000, node:used, read:() => QB.api.consumption({range:view.range}), draw:data => used.replaceChildren(data ? consumption(data) : ""), failed:again => used.replaceChildren(QB.loadFailed(again))});
         QB.load({slot:"history", fresh:30000, node:left, read:() => QB.api.history(), draw:data => {
             const span = {from:new Date(data.from), to:new Date(data.to)};
             const of = id => data.accounts.find(x => x.account === id) || {windows:[], credits_spans:[]};
-            totals.replaceChildren(providers(span));
+            totals.replaceChildren(providers(span, data));
             left.replaceChildren(h("div.lefthead", null, h("h2", null, t("계정마다 남은 양","Left per account")), h("p.legend", null, h("span", null, h("i.sw.five"), t("5시간","5-hour")), h("span", null, h("i.sw.week"), t("주간","Weekly")), h("span", null, h("i.lg.dots"), t("예측","Forecast")), h("span", null, h("i.lg.resettip"), t("초기화","Reset")), data.accounts.some(a => a.credits_spans.length) && h("span", null, h("i.lg.creditbox"), t("유료 크레딧","Paid credits"))), data.truncated && h("p.muted", null, t("관측한 값이 없는 구간은 비워 둡니다","Gaps are periods with no readings"))),
                 h("div.charts", null, ["claude", "codex"].flatMap(p => state.accounts.filter(a => a.provider === p && a.user_state !== "disabled")).map(a => accountChart(a, of(a.id), span))));
         }, failed:again => totals.replaceChildren(providers(null), QB.loadFailed(again))});

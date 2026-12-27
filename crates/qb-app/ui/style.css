@@ -222,17 +222,47 @@ details.event{display:block;padding:0}.event summary{display:grid;grid-template-
 .pace-item>.link{max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .lost .pool-pace{display:none}
 
-.reset-plan{margin-top:.875rem;padding-block:.7rem;border-block:1px solid var(--line);display:grid;gap:.36rem;line-height:1.45}
+/* 글자를 크게 키웠을 때도 계정 목록이 요약 창을 밀어내지 않도록 좁은 화면과 같은 탐색을 쓴다. */
+main:has(>.split .provs){container:account-summary / inline-size}
+@media (min-width:640px){
+    @container account-summary (width < 39rem){
+        .split{grid-template-columns:minmax(0,1fr)}
+        .split.picked .list,.split:not(.picked) .detail{display:none}
+        .split .backbtn{display:inline-flex;margin-bottom:.625rem}
+    }
+}
+@media (min-width:960px){
+    @container account-summary (width < 60rem){
+        .split{grid-template-columns:minmax(0,1fr)}
+        .split.picked .list,.split:not(.picked) .detail{display:none}
+        .split .backbtn{display:inline-flex;margin-bottom:.625rem}
+    }
+}
+.provs:has(.reset-plan){grid-template-columns:repeat(auto-fit,minmax(min(16rem,100%),1fr))}
+.reset-plan{margin-top:.875rem;padding-block:.625rem;border-block:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1fr);gap:.25rem;line-height:1.45;overflow-wrap:anywhere}
+.reset-plan .pace-head{gap:.125rem .5rem}
+.reset-plan .reset-date{flex:1 1 8rem;flex-wrap:wrap;gap:0 .375rem}
 .reset-count{color:var(--use);font-variant-numeric:tabular-nums;font-size:.875rem}
-.reset-plan .pace-item small{display:block}
-.reset-plan .pace-head:nth-child(2),.reset-edit.link{font-size:.8rem}
-.reset-edit.link{display:inline-flex;gap:.15rem;align-items:center;color:var(--use)}
+.reset-plan b:is(.behind,.limited){color:var(--warn-t)}
+.reset-plan b:is(.enough,.met){color:var(--use)}
+.reset-plan .info{display:inline-flex;align-items:center;gap:.25rem;width:auto;max-width:100%;height:auto;min-height:1.75rem;border-radius:4px;font-size:.8125rem;font-weight:600;color:var(--use)}
+.reset-plan .info[aria-expanded=true] .i{transform:rotate(180deg)}
+.reset-plan .pace-item{display:grid;grid-template-columns:minmax(0,1fr);justify-content:stretch;gap:.125rem;color:var(--text)}
+.reset-plan .pace-item>span{text-align:start}
+.reset-plan .link:has(.name){min-width:0;min-height:1.5rem;align-items:center}
+.reset-plan .name{flex-wrap:wrap;row-gap:0}
+.reset-plan .name b,.reset-plan .name .nhead,.reset-plan .name .ntail{white-space:normal;overflow-wrap:anywhere}
+.reset-plan .name b:has(.ntail){display:inline}
+.reset-note{display:block;margin-top:.5rem}
+.reset-edit.link{display:inline-flex;gap:.15rem;align-items:center;color:var(--use);font-size:.8125rem;min-height:1.5rem}
 .prov-sum>.reset-edit,.chartbox>.reset-edit{display:flex;width:fit-content;margin-top:.55rem}
-.reset-bars{display:flex;gap:min(.3rem,.5%)}
-.reset-bars i{flex:1;height:.375rem;background:var(--track);overflow:hidden;border-radius:.17rem}
+.reset-bars{display:block;margin:.125rem 0}
+.reset-bars i{display:block;height:.25rem;background:var(--track);overflow:hidden;border-radius:.17rem}
 .reset-bars i:before{content:"";display:block;width:var(--progress);height:100%;background:var(--off)}
 .reset-bars .enough:before{background:var(--ok)}
 .reset-bars .behind:before{background:var(--warn)}
 .reset-bars .limited:before{background:repeating-linear-gradient(120deg,var(--warn) 0 2px,var(--warn-bg) 2px 4px)}
+.pool-pace.scheduled{margin:.5rem 0;color:var(--soft);grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere}
+.pool-pace.scheduled .pace-head,.pool-pace.scheduled .pace-head>b{font-size:.8125rem}
 .lost .reset-plan,.lost .reset-count,.lost .reset-edit{display:none}
 .reset-preview{display:grid;gap:.15rem}.reset-preview:empty{display:none}

@@ -546,6 +546,12 @@
     const task = a => h("li", null, icon("alert"), h("div", null, h("span.who", null, QB.providerMark(a.provider), QB.name(a.name)), h("small", null, W.state(a.state, a.state_text)[0])), button(fix(a).text, fix(a).go, {key:`task:${a.id}`, kind:"primary"}));
     const summary = state => {
         const tasks = state.accounts.filter(QB.needsYou).map(task);
+        const recent = h("div.recent", {"aria-live":"off"});
+        let history;
+        if (state.providers.some(p => QB.sharedReset(state, p.provider) > QB.now())) {
+            QB.load({slot:"history", fresh:30000, node:recent, read:() => QB.api.history(),
+                draw:data => { history = data; }, failed:() => {}});
+        }
         const line = p => {
             const verdict = ({available:[t("사용 가능","Available"),"use"], unavailable:[t("지금은 쓸 계정 없음","No account available now"),"limit"], credits:[t("유료 크레딧으로 사용 중","Running on paid credits"),"warn"], none:[t("계정 없음","No accounts"),"off"], unknown:[t("확인 전","Not checked"),"off"], off:[t("꺼짐","Off"),"off"]})[p.verdict] || [t("확인 전","Not checked"),"off"];
             const first = QB.state.accounts.filter(a => a.provider === p.provider && a.user_state === "active").flatMap(a => a.windows.map(stopAt).filter(Boolean).map(x => ({...x, account:a.id}))).sort((x, y) => new Date(x.at) - new Date(y.at))[0];
@@ -553,11 +559,10 @@
             const [flip, text] = QB.info(W.provider(p.provider), [u && `${QB.totalLeft(u)}. ${QB.totalPace(u)}. ${QB.totalScope(u)}. `, p.detail]);
             return h("article.prov-sum", null, h("h2", null, QB.providerMark(p.provider), h("span", {"aria-hidden":"true"}, W.provider(p.provider)), h("span.chip", {class:verdict[1]}, verdict[0]), flip),
                 u && [h("small.muted", null, t("주간 한도에서 남은 양","Weekly limits left")), QB.totalFigure(u), u.left !== null && h("div.bar.ok.big", {role:"img", "aria-label":`${QB.totalLeft(u)}. ${QB.totalPace(u)}`}, h("i.fill", {vars:{"--v":`${u.left / u.total * 100}%`}}), u.gap !== null && h("i.tick.pace", {vars:{"--v":`${(u.left - u.gap) / u.total * 100}%`}})), QB.totalOut(u) && h("small.muted", null, QB.totalOut(u))],
-                QB.paceIndicator(p),
+                QB.paceIndicator(p, history),
                 first && h("p.step", null, icon("clock"), h("span.muted", null, t("먼저 멈춤","Stops first")), h("b", null, fmt.whenLong(first.at)), QB.accountLink(first.account)),
                 p.earliest_back && h("p.step", null, icon("refresh"), h("span.muted", null, t("먼저 회복","Back first")), h("b", null, fmt.whenLong(p.earliest_back.at)), p.earliest_back.account && QB.accountLink(p.earliest_back.account)), text);
         };
-        const recent = h("div.recent", {"aria-live":"off"});
         QB.load({slot:"recent", node:recent, read:() => QB.api.activity({days:2}), draw:r => recent.replaceChildren(...r.rows.slice(0, 5).map(QB.eventRow)), failed:again => recent.replaceChildren(QB.loadFailed(again))});
         const m = state.move_cost;
         return [h("header.dhead", null, h("h1", {tabindex:"-1", id:"detail-title"}, t("전체 요약","Summary"))),

@@ -183,3 +183,106 @@ test("주간 목표를 못 채우는 계정의 5시간 제약도 함께 표시",
     assert.equal(p.kind,"behind");
     assert.equal(p.limitedUntil,Date.parse(iso(2)));
 });
+
+test("계정별 마감까지 다 쓰려면 필요한 최대 배율과 마지막 소진 시각은 따로 구한다", () => {
+    const a = {...acct(win(5,20,65,5)), id:"a"};
+    const b = {...acct(win(4,2,30,10)), id:"b"};
+    // a는 12시간, b는 5시간 분량. 공통 8시간보다 b의 현 회차가 먼저 끝난다.
+    for (const accounts of [[a,b],[b,a]]) {
+        const p = pool(accounts,8);
+        assert.equal(p.completion.kind,"behind");
+        assert.equal(p.completion.id,"b");
+        assert.equal(p.completion.factor,2.5);
+        assert.equal(p.completion.remaining,12);
+        assert.equal(p.completion.eta,null);
+        assert.equal(p.results.find(x=>x.id==="a").plan.eta,now+12*hour);
+    }
+    b.windows[0].reset_at=iso(18);
+    const done = pool([a,b],8).completion;
+    assert.equal(done.eta,now+12*hour);
+    assert.equal(done.factor,1.5);
+    assert.equal(done.remaining,20);
+    assert.equal(pool([a,b]).completion,null);
+});
+test("첫 계정이 일찍 끝나도 남은 계정의 속도가 전체 판단을 결정한다", () => {
+    const a = {...acct(win(10,120,22,0)),id:"one"};
+    const b = {...acct(win(2,120,88,5)),id:"two"};
+    const x = pool([a,b],8).completion;
+    assert.equal(x.kind,"behind");
+    assert.equal(x.factor,83/16);
+    assert.equal(x.id,"two");
+    assert.equal(x.eta,now+41.5*hour);
+    assert.equal(x.remaining,67);
+    assert.equal(pool([a],8).completion.kind,"enough");
+    assert.equal(pool([a],8).completion.factor,22/80);
+    assert.equal(pool([],8).completion.kind,"off");
+    const c = {...acct(win(2,12,10,10)),quota_policy:{soft_7d:true}};
+    assert.equal(pool([c],8).completion.kind,"met");
+    assert.equal(pool([a,{...b,state:"reserve",pool_eligible:false}],8).completion.id,"one");
+});
+test("측정 불가나 5시간 제약이 있으면 달성 배율을 단정하지 않는다", () => {
+    const a = acct(win(7,3,35,0,"5h"), win(2,12,60,20));
+    // 현재 속도면 3시간을 넘기지만 4시간 내 주간 목표를 위한 5배 가속은 불가하다.
+    const b = acct(win(20,7)); b.windows[0].pace = null;
+    assert.equal(pool([a],4).completion.factor,null);
+    assert.equal(pool([a],4).results[0].plan.limitedUntil,now+3*hour);
+    assert.equal(pool([a],4).results[0].plan.eta,null);
+    assert.equal(pool([a],4).results[0].plan.acceleratingOnly,true);
+    a.windows[0].pace.recent_rate=20;
+    assert.equal(pool([a],4).results[0].plan.acceleratingOnly,false);
+    const p = pool([b,acct(win(20,7))],4).completion;
+    assert.equal(p.kind,"uncertain");
+    assert.equal(p.incomplete,true);
+    assert.equal(p.factor,null);
+    assert.equal(p.eta,null);
+});
+test("최근 두 번 이상 변한 이력으로 전체 회차의 평균을 보완하고 다른 회차·유료 구간은 섞지 않는다", () => {
+    const a = {...acct(win(null,120,88,5)),id:"sample"};
+    const w = a.windows[0];
+    const state = {accounts:[a],settings:{codex_reset_at:(now+8*hour)/1000}};
+    const series = {name:"7d", points:[[-2.1,91],[-1.5,90],[-1.1,89],[-.5,88]].map(([t,n])=>[iso(t),n]),resets:[]};
+    const row = {account:a.id,windows:[series],credits_spans:[]};
+    const check = () => QB.poolPace(state,"codex",now,{accounts:[row]}).results[0].plan;
+    assert.equal(check().rate,1.5);
+    assert.equal(check().uncertain,true);
+    assert.equal(check().recent,true);
+    row.credits_spans=[[iso(-.5),iso(-.1)]];
+    assert.equal(check().rate,.1);
+    row.credits_spans=[];
+    series.resets=[iso(-1)];
+    assert.equal(check().rate,.1);
+    series.resets=[];
+    series.points[3][1]=87;
+    assert.equal(check().rate,.1);
+    series.points=[[-1.1,91],[-.6,90],[-.5,88]].map(([t,n])=>[iso(t),n]);
+    assert.equal(check().rate,3);
+    w.pace.recent_rate=6;
+    assert.equal(check().rate,6);
+});
+
+test("변화만 기록하는 이력에서 시작 직전 표본이 30분보다 오래돼도 같은 속도다", () => {
+    const a = {...acct(win(null,150,88,5)),id:"sparse"};
+    const state = {accounts:[a],settings:{codex_reset_at:(now+8*hour)/1000}};
+    for (const offset of [29,31]) {
+        const line = {name:"7d",points:[120,80,40,0].map((n,i)=>[iso(-(n+offset)/60),91-i])};
+        const h = {accounts:[{account:a.id,windows:[line]}]};
+        const plan = () => QB.poolPace(state,"codex",now,h).results[0].plan;
+        assert.equal(plan().rate,1.5);
+        line.resets=[iso(-2.2)];
+        assert.equal(plan().rate,.1);
+        line.resets=[];
+        line.points[1][1]=null;
+        assert.equal(plan().rate,.1);
+    }
+});
+
+test("Claude 이력은 사용률을 먼저 반올림한 현재 잔량과 대조하고 속도에는 소수점을 유지한다", () => {
+    const a = {...acct(win(null,150,87,5)),provider:"claude",id:"fractional"};
+    const state = {accounts:[a],settings:{claude_reset_at:(now+8*hour)/1000}};
+    const line = {name:"7d",points:[[-2.1,90.75],[-1.2,89],[-.5,87.5]].map(([t,n])=>[iso(t),n])};
+    const h = {accounts:[{account:a.id,windows:[line]}]};
+    const plan = () => QB.poolPace(state,"claude",now,h).results[0].plan;
+    assert.equal(plan().rate,1.625);
+    a.windows[0].remaining_pct=88;
+    assert.equal(plan().rate,.1);
+});

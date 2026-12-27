@@ -245,7 +245,11 @@ A shared deadline guides new conversations. It does not move existing conversati
 
 When measurements are reliable, quota-baton compares how many input tokens each account can still handle after reserves and current work. The tighter of its five-hour and weekly limits wins. An account already on track to run out early can yield to another one. Without enough observations, quota-baton skips that comparison.
 
-Check **Summary** or **Usage** for the countdown and projected usage. A planned reset is an estimate. The provider might issue a credit instead. **Overall pace** estimates how much faster you could work at the current split without hitting the tightest limit. It excludes paid credits and the flexible part of reserves. If the rate is too uncertain, the app omits the multiplier.
+Check **Summary** or **Usage** to see whether all eligible accounts are on track. The multiplier belongs to the account that needs the largest increase. For example, with 60% left, a 20% reserve and four hours to go, you need ten percentage points per hour. If that account is using five points per hour, it needs twice its current pace. Other accounts may already be on track.
+
+Open **Pace by account** to compare each account’s current and required rates and estimated finish time. If recent samples are sparse, the app checks the last one or two hours in the same window, then falls back to the average since reset. A missing estimate or a five-hour limit that could interrupt the work prevents an overall multiplier. Reassigning work can change the estimates.
+
+A planned reset is an estimate. The provider might issue a credit instead. **Overall pace** estimates how much faster you could work at the current split without hitting the tightest limit. It excludes paid credits and the flexible part of reserves. If the rate is too uncertain, the app omits the multiplier.
 
 
 ## Optional Claude API fallback on Windows
