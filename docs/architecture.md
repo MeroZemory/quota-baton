@@ -422,7 +422,7 @@ Relay design:
 - **After commit,** error frames are relayed as is. A synthesized error frame MUST include `status`, because Codex ignores error frames without one.
 - **The pinned account becomes ineligible while idle:** close the client socket. Codex reconnects silently on its next request.
 - **Timeouts.** The upstream idle read timeout is 10 min.
-  - Upstream pings reset it; Codex itself only answers pings.
+  - Upstream pings reset it; Codex itself only answers pings. For Codex 0.179.0 the CLI's independent 300-second timer requires an application event. The downstream-only wait notice (C4) repeats every 240 seconds even when only pings arrive. Its 60-minute window begins with the response and cannot be renewed by pings or notices.
   - Pings are answered promptly and never wait behind large writes.
 - **Idle pairs.**
   - A socket pair idle for more than `[websocket] idle_close_secs` (default 1800) is closed. The server's 60-minute limit also applies. This value must stay below `rebalance_idle_secs`.

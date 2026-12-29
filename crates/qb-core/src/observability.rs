@@ -1428,6 +1428,22 @@ impl Observability {
         })));
     }
 
+    // 요청 식별자와 본문은 받지 않는다. 시간은 첫 응답 이벤트부터 잰다.
+    pub(crate) fn record_ws_timing(
+        &self,
+        [read, flushed, notices]: [u64; 3],
+        [elapsed, gap, flush]: [std::time::Duration; 3],
+        [first, last]: [Option<std::time::Duration>; 2],
+    ) {
+        self.enqueue(Command::Ledger(serde_json::json!({
+            "ts":Utc::now().to_rfc3339(), "event":"ws_timing", "transport":"ws",
+            "response_events":read, "flushed":flushed, "wait_notices":notices,
+            "elapsed_ms":elapsed.as_millis(), "max_read_gap_ms":gap.as_millis(),
+            "max_read_to_flush_ms":flush.as_millis(),
+            "first_output_ms":first.map(|v|v.as_millis()), "last_output_ms":last.map(|v|v.as_millis())
+        })));
+    }
+
     pub fn record_ws_connection(
         &self,
         connection: &str,

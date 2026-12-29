@@ -39,6 +39,8 @@ use crate::{
     session::Session,
 };
 
+mod wait;
+
 const PARSE_LIMIT: usize = 1024 * 1024;
 const TYPE_LIMIT: usize = 100;
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(600);
@@ -184,6 +186,7 @@ impl Context {
 
 pub(in crate::relay) struct CurrentCompletion {
     completion: Completion,
+    wait: Option<Box<wait::Wait>>,
     committed: bool,
     first_message: bool,
     model: Option<String>,
@@ -236,6 +239,7 @@ impl CurrentCompletion {
             .map(|guard| guard.pacing_source());
         Some(Self {
             completion,
+            wait: None,
             committed: false,
             first_message: true,
             model: None,
@@ -2542,6 +2546,16 @@ async fn run_with_read_timeout(
     let mut counts = BTreeMap::new();
     let mut last_activity = Instant::now();
     let mut upstream_activity = last_activity;
+    let waiting_enabled =
+        wait::supported(crate::observability::ua_product(&context.headers).as_deref());
+    let mut writing_notice = None;
+    let notice_interval = wait::INTERVAL;
+    #[cfg(test)]
+    let notice_interval = if context.headers.contains_key("x-test-short-wait") {
+        Duration::from_millis(100)
+    } else {
+        notice_interval
+    };
     let mut ending: Option<(Option<CloseFrame>, &'static str)> = None;
     let mut end_deadline = last_activity;
     let mut managed_socket = if draining {
@@ -2729,6 +2743,25 @@ async fn run_with_read_timeout(
                 || quota_replay
                     .as_ref()
                     .is_some_and(|error| error.publication.is_some()));
+        let notice = if waiting_enabled
+            && current.len() == 1
+            && ending.is_none()
+            && !terminal_pending
+            && !pending_client_admission
+            && to_client.is_none()
+            && deferred_upstream.is_none()
+            && !draining
+        {
+            current.first_key_value().and_then(|(&id, active)| {
+                let deadline = active.wait.as_ref()?.deadline()?;
+                (active.committed
+                    && deadline < upstream_activity + upstream_read_timeout
+                    && deadline < last_activity + context.idle_close)
+                    .then_some((id, deadline))
+            })
+        } else {
+            None
+        };
         let quota_handoff_deadline = quota_replay
             .as_ref()
             .filter(|error| error.publication.is_some())
@@ -2953,9 +2986,23 @@ async fn run_with_read_timeout(
                 let (sink, success, delivered) = result;
                 client_sink = Some(sink);
                 to_client = None;
+                if let Some(id) = writing_notice.take() {
+                    if success {
+                        if let Some(wait) = current.get_mut(&id).and_then(|a| a.wait.as_mut()) {
+                            wait.notified(Instant::now(), notice_interval);
+                        }
+                    } else if ending.is_none() {
+                        ending = Some((None, "client_write_error"));
+                        end_deadline = Instant::now() + CLOSE_TIMEOUT;
+                    }
+                    continue;
+                }
                 if success {
                     last_activity = Instant::now();
                     if let Some(active) = delivered.request.and_then(|id| current.get_mut(&id)) {
+                        if let Some(wait) = &mut active.wait {
+                            wait.written(last_activity, notice_interval);
+                        }
                         active.completion.record.bytes_out = active.completion.record.bytes_out.saturating_add(delivered.bytes as u64);
                     }
                     if let Some(outcome) = delivered.terminal {
@@ -3388,6 +3435,15 @@ async fn run_with_read_timeout(
                         } else {
                             (retained.unwrap_or_else(|| context.budget.reserve_message(bytes)), response_completion(&mut current, event.as_ref()))
                         };
+                        if waiting_enabled
+                            && let Some(active) = request.and_then(|id| current.get_mut(&id))
+                            && let Some(kind) = event.as_ref().and_then(|v|v["type"].as_str())
+                            && kind.starts_with("response.") {
+                            if active.wait.is_none() && matches!(kind, "response.created" | "response.in_progress") {
+                                active.wait = Some(Box::new(wait::Wait::new(&context.observability, upstream_activity)));
+                            }
+                            if let Some(wait) = &mut active.wait { wait.read(upstream_activity, kind); }
+                        }
                         if let Some(event) = event.as_ref() { physical.observe_created(event, &current); }
                         if request.is_none() && connection_errors < 16
                             && let Some(error) = event.as_ref().filter(|event| {
@@ -3625,6 +3681,17 @@ async fn run_with_read_timeout(
                 if context.relay.as_ref().is_some_and(|relay| relay.bindings.overload_marked(context.session.key.as_deref(), chrono::Utc::now())) {
                     ending = Some((Some(CloseFrame { code: 1000.into(), reason: "".into() }), "overload"));
                     end_deadline = Instant::now() + CLOSE_TIMEOUT;
+                }
+            }
+            _ = async { tokio::time::sleep_until(notice.unwrap().1).await }, if notice.is_some() => {
+                let now = Instant::now();
+                let (id, due) = notice.unwrap();
+                if now < upstream_activity + upstream_read_timeout && now < last_activity + context.idle_close
+                    && current.get(&id).and_then(|active| active.wait.as_ref()?.deadline()) == Some(due) {
+                    writing_notice = Some(id);
+                    to_client = Some(write(client_sink.take().unwrap(), Message::text(wait::NOTICE),
+                        context.budget.reserve_message(wait::NOTICE.len()),
+                        Delivered { bytes: 0, request: None, terminal: None, completed: false }));
                 }
             }
             _ = tokio::time::sleep_until(last_activity + context.idle_close), if ending.is_none() && !draining && to_client.is_none() && to_upstream.is_none() && pending_quota.is_none() && quota_replay.is_none() => {

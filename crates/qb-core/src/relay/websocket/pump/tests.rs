@@ -113,9 +113,15 @@ async fn pair_with_rate_options(
         read_timeout,
         tracking,
         rate,
-        None,
+        Default::default(),
     )
     .await
+}
+
+#[derive(Default)]
+struct PumpOptions {
+    timer: Option<Arc<PumpTimerProbe>>,
+    short_wait_ua: Option<&'static str>,
 }
 
 async fn pair_with_pump_timer_probe(
@@ -125,7 +131,7 @@ async fn pair_with_pump_timer_probe(
     read_timeout: Duration,
     tracking: bool,
     rate: Option<(u64, u32)>,
-    timer_probe: Option<Arc<PumpTimerProbe>>,
+    options: PumpOptions,
 ) -> Pair {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -203,7 +209,8 @@ async fn pair_with_pump_timer_probe(
     let handler_budget = budget.clone();
     let handler_memory_guard = memory_guard.clone();
     let handler_relay = relay.clone();
-    let handler_timer_probe = timer_probe;
+    let handler_timer_probe = options.timer;
+    let ua = options.short_wait_ua;
     let (drain, drained) = tokio::sync::oneshot::channel();
     let drained = Arc::new(Mutex::new(Some(drained)));
     let router = Router::new().route(
@@ -251,7 +258,14 @@ async fn pair_with_pump_timer_probe(
                             memory_guard: handler_memory_guard.clone(),
                             observability: obs,
                             account: "fake-account".into(),
-                            headers: HeaderMap::new(),
+                            headers: {
+                                let mut headers = HeaderMap::new();
+                                if let Some(ua) = ua {
+                                    headers.insert("user-agent", ua.parse().unwrap());
+                                    headers.insert("x-test-short-wait", "yes".parse().unwrap());
+                                }
+                                headers
+                            },
                             upstream_url: String::new(),
                             idle_close,
                             close_after_response,
@@ -2133,7 +2147,10 @@ async fn n5b_outer_timer_does_not_cancel_admitted_initial_flush() {
         UPSTREAM_READ_TIMEOUT,
         false,
         None,
-        Some(control.probe.clone()),
+        PumpOptions {
+            timer: Some(control.probe.clone()),
+            ..Default::default()
+        },
     )
     .await;
     let create =
@@ -2217,4 +2234,196 @@ async fn n5b_outer_timer_does_not_cancel_admitted_initial_flush() {
     );
     pair.client.close(None).await.unwrap();
     assert!(matches!(next(&mut pair.peer).await, Message::Close(_)));
+}
+
+async fn waiting_pair(ua: &'static str, read_ms: u64) -> Pair {
+    let mut pair = pair_with_pump_timer_probe(
+        Duration::from_secs(10),
+        false,
+        PARSE_LIMIT,
+        Duration::from_millis(read_ms),
+        false,
+        None,
+        PumpOptions {
+            timer: None,
+            short_wait_ua: Some(ua),
+        },
+    )
+    .await;
+    let create = Message::text(r#"{"type":"response.create","model":"synthetic-model"}"#);
+    pair.client.send(create.clone()).await.unwrap();
+    assert_eq!(next(&mut pair.peer).await, create);
+    pair
+}
+
+async fn relay_event(pair: &mut Pair, kind: &str) -> usize {
+    let msg = Message::text(
+        serde_json::json!({"type":kind, "response":{"id":"resp_synthetic"}}).to_string(),
+    );
+    pair.peer.send(msg.clone()).await.unwrap();
+    assert_eq!(next(&mut pair.client).await, msg);
+    msg.len()
+}
+
+#[tokio::test]
+async fn quiet_codex_response_waits_without_replaying_or_charging_notice_bytes() {
+    assert_eq!(wait::INTERVAL, Duration::from_secs(240));
+    let mut pair = waiting_pair("codex_exec/0.179.0", 5000).await;
+    let quiet = Duration::from_millis(160);
+    assert!(
+        tokio::time::timeout(quiet, pair.client.next())
+            .await
+            .is_err()
+    );
+    let mut bytes = relay_event(&mut pair, "response.created").await;
+    for _ in 0..4 {
+        assert_eq!(next(&mut pair.client).await, Message::text(wait::NOTICE));
+    }
+    bytes += relay_event(&mut pair, "response.output_text.delta").await;
+    assert_eq!(next(&mut pair.client).await, Message::text(wait::NOTICE));
+    bytes += relay_event(&mut pair, "response.completed").await;
+    assert!(
+        tokio::time::timeout(quiet, pair.client.next())
+            .await
+            .is_err()
+    );
+    assert!(tokio::time::timeout(quiet, pair.peer.next()).await.is_err());
+    let rows = requests(&pair, 1).await;
+    assert_eq!(rows[0]["attempts"], 1);
+    assert_eq!(rows[0]["outcome"], "ok");
+    assert_eq!(rows[0]["bytes_out"], bytes);
+}
+
+#[tokio::test]
+async fn waiting_does_not_renew_upstream_deadline() {
+    let mut pair = waiting_pair("codex-tui/0.179.0", 550).await;
+    // 실제 소켓을 쓰되 운영체제 스케줄링 지연을 응답 기한에 더하지 않는다.
+    // yield_now로 I/O를 처리하는 동안 가상 시계의 자동 전진을 막는다.
+    tokio::time::pause();
+    let wall = std::time::Instant::now();
+    tokio::select! {
+        () = async {
+            relay_event(&mut pair, "response.created").await;
+            for _ in 0..5 {
+                tokio::time::advance(Duration::from_millis(105)).await;
+                assert_eq!(next(&mut pair.client).await, Message::text(wait::NOTICE));
+            }
+            // 525 ms에 마지막 알림이 전송돼도 최초 550 ms 기한에서 닫혀야 한다.
+            tokio::time::advance(Duration::from_millis(27)).await;
+            assert!(matches!(
+                next(&mut pair.client).await,
+                Message::Close(Some(frame)) if frame.code == 1001.into()
+            ));
+        } => {}
+        () = async {
+            loop {
+                assert!(wall.elapsed() < Duration::from_secs(10), "socket did not make progress");
+                tokio::task::yield_now().await;
+            }
+        } => unreachable!(),
+    }
+    tokio::time::resume();
+    assert_eq!(requests(&pair, 1).await[0]["outcome"], "upstream_error");
+    assert!(
+        records(&pair)
+            .iter()
+            .any(|row| row["reason"] == "upstream_read_timeout")
+    );
+}
+
+#[tokio::test]
+async fn quiet_other_clients_remain_transparent() {
+    let mut pair = waiting_pair("other/0.179.0", 5000).await;
+    relay_event(&mut pair, "response.created").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(280), pair.client.next())
+            .await
+            .is_err()
+    );
+    relay_event(&mut pair, "response.completed").await;
+    assert_eq!(requests(&pair, 1).await[0]["outcome"], "ok");
+}
+
+#[tokio::test]
+async fn waiting_deadline_does_not_cross_turns_or_hide_cancel() {
+    let mut pair = waiting_pair("codex_exec/0.179.0", 5000).await;
+    relay_event(&mut pair, "response.created").await;
+    let create = Message::text(r#"{"type":"response.create","model":"synthetic-model"}"#);
+    pair.client.send(create.clone()).await.unwrap();
+    assert_eq!(next(&mut pair.peer).await, create);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(260), pair.client.next())
+            .await
+            .is_err()
+    );
+    pair.client.close(None).await.unwrap();
+    let rows = requests(&pair, 2).await;
+    assert!(
+        rows.iter()
+            .all(|r| r["outcome"] == "client_drop" && r["attempts"] == 1)
+    );
+}
+
+#[tokio::test]
+async fn waiting_sample_reports_read_and_flush_without_identifiers() {
+    let pair = pair(Duration::from_secs(100), false, PARSE_LIMIT).await;
+    let first = Instant::now() - Duration::from_secs(40);
+    let mut sample = wait::Wait::new(&pair.obs, first);
+    sample.read(first, "response.created");
+    sample.written(first + Duration::from_millis(1), wait::INTERVAL);
+    sample.read(
+        first + Duration::from_secs(35),
+        "response.output_text.delta",
+    );
+    sample.written(first + Duration::from_millis(35008), wait::INTERVAL);
+    drop(sample);
+    let rows = records(&pair);
+    let row = rows.iter().find(|r| r["event"] == "ws_timing").unwrap();
+    assert_eq!(row["flushed"], 2);
+    assert_eq!(row["response_events"], 2);
+    assert_eq!(row["max_read_gap_ms"], 35000);
+    assert_eq!(row["first_output_ms"], 35000);
+    assert_eq!(row["max_read_to_flush_ms"], 8);
+    assert_eq!(row["wait_notices"], 0);
+    assert_eq!(row.as_object().unwrap().len(), 11);
+    for k in ["account", "session", "req", "connection", "body"] {
+        assert!(row.get(k).is_none());
+    }
+}
+
+#[tokio::test]
+async fn upstream_ping_keeps_the_leg_alive_across_the_third_wait_notice() {
+    let mut pair = waiting_pair("codex_exec/0.179.0", 550).await;
+    relay_event(&mut pair, "response.created").await;
+    for _ in 0..3 {
+        assert_eq!(next(&mut pair.client).await, Message::text(wait::NOTICE));
+    }
+    let ping = bytes::Bytes::from_static(b"server");
+    pair.peer.send(Message::Ping(ping.clone())).await.unwrap();
+    assert_eq!(next(&mut pair.client).await, Message::Ping(ping.clone()));
+    assert_eq!(next(&mut pair.peer).await, Message::Pong(ping));
+    // 최초 응답부터 600ms가 지나도 서버 Ping 덕분에 550ms 읽기 기한 안이다.
+    for _ in 0..3 {
+        assert_eq!(next(&mut pair.client).await, Message::text(wait::NOTICE));
+    }
+    relay_event(&mut pair, "response.completed").await;
+    let rows = requests(&pair, 1).await;
+    assert_eq!(rows[0]["outcome"], "ok");
+    assert_eq!(rows[0]["attempts"], 1);
+}
+
+#[tokio::test]
+async fn waiting_has_a_fixed_horizon_even_if_ping_never_stops() {
+    let pair = pair(Duration::from_secs(10), false, PARSE_LIMIT).await;
+    let start = Instant::now();
+    let mut state = wait::Wait::new(&pair.obs, start);
+    state.read(start, "response.created");
+    state.written(start, wait::INTERVAL);
+    for n in 1..=14 {
+        let at = start + Duration::from_secs(240 * n);
+        assert_eq!(state.deadline(), Some(at));
+        state.notified(at, wait::INTERVAL);
+    }
+    assert_eq!(wait::HORIZON, Duration::from_secs(3600));
+    assert_eq!(state.deadline(), None);
 }
