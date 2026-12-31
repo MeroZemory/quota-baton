@@ -241,19 +241,32 @@ At the threshold, the account list shows whether the reserve allows new chats, a
 
 If a reserve stops a running Codex conversation and no other account can take it, Codex shows "You’ve hit your usage limit" followed by a quota-baton line that names the account, its remaining and reserved percentages and where to lower the reserve (**Keep unused** under Accounts in the quota-baton app).
 
+## Pace Codex usage
+
+Open **Settings → Codex speed control**. Choose a mode, set an end time in local time, select the accounts and click **Apply speed control**. The default is **Off**. Accounts you add later stay out until you select them.
+
+- **Balance** requests Fast on some turns if you’re likely to have quota left at the deadline. If you’re likely to reach your reserve early, it can request Standard instead. Turn off **Allow slowing CLI Fast to Standard** to keep explicit Fast requests even when you’re ahead of schedule.
+- **Boost** requests Fast on every eligible turn. You may run out early. Fast can use more quota, and the provider decides which speed you get.
+
+Balance uses the earliest of the end time, the planned Codex reset and the account deadline. If you chose a reset credit as the account deadline, the target is five minutes before it expires. If the expiry time is unknown, Balance waits for confirmation even if there’s a shared deadline. If changing a planned reset changes the effective deadline, control stops. Reapply the plan to resume. Speed control never spends a reset credit, starts extra requests or moves conversations.
+
+**Global first** temporarily takes priority over a selected account’s speed override. An unexpired override resumes when control ends. Choose **Account first** to keep overrides active. Balance counts measured usage on those accounts toward the total for the same deadline.
+
+If the remaining quota jumps unexpectedly, **Checking reset** shows the last confirmed value. Forecasts for that window and automatic acceleration pause while the reset is unconfirmed. Neither mode automatically speeds up accounts near a reserve or closed to new chats. Both require paid credit use to be off and a confirmed zero credit balance. Concurrent requests and delayed readings can still take you below the reserve. Check the last request in the app to see what happened. After a core restart, review and reapply the saved plan.
+
 ## Temporarily change the speed of one Codex account
 
 Under **Accounts**, select a Codex account and find **Response speed**. Choose **Fast** or **Standard**, check the end time on this PC, then select **Apply speed**. If a future Codex reset is scheduled, its time is filled in for you. Changing the reset later won’t change an end time you’ve saved.
 
-The next request routed to that account uses the selected speed, including requests in existing conversations. The CLI keeps its own setting and display. Each conversation returns to its CLI setting at the end time. To stop sooner, select **Follow CLI → Apply speed**.
+Unless **Global first** takes priority, the override starts with the next request, including in existing conversations. The CLI keeps its own setting and display. To stop early, select the first option (Balance, Boost or Follow CLI) and click **Apply speed**. When the override ends, the active plan applies. Without a plan, each conversation follows its CLI setting.
 
-Fast requires a supported model and can use more quota. This setting leaves account assignment, reserves and paid credit permissions unchanged. If the relay cannot apply the selected speed and blocks a request, switch back to **Follow CLI** and retry.
+Fast requires a supported model and can use more quota. This setting leaves account assignment, reserves and paid credit permissions unchanged. If the relay cannot apply the selected speed and blocks a request, clear the override and retry. To follow the CLI, also turn off speed control or remove the account from the plan.
 
 ## Plan for a reset
 
 Open **Accounts → Summary → Set planned reset** to enter a local time for Codex or Claude. If an account has an earlier deadline under **Assignment priority**, it takes precedence. For example, a 4 pm shared deadline leaves a 2 pm account deadline in place and brings a 6 pm deadline forward to 4 pm. You can also clear the shared time in Settings.
 
-A shared deadline guides new conversations. It does not move existing conversations, enable Fast mode or spend a reset credit. On Codex, you can also prioritize an account until five minutes before its earliest eligible credit expires. Automatic use requires separate consent.
+A shared deadline guides new conversations and any active Balance plan. Setting a deadline alone does not move existing conversations, enable Fast mode or spend a reset credit. On Codex, you can also prioritize an account until five minutes before its earliest eligible credit expires. Automatic use requires separate consent.
 
 In rebalance mode, to let an account take over existing conversations, turn on **Include existing chats** under **Assignment priority** for that account. Its deadline must be earlier than the shared deadline, or there must be no shared deadline. A tie goes to the shared deadline.
 

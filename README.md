@@ -27,7 +27,9 @@ Click once to check remaining quota.
   </picture></a>
 </p>
 
-**Usage** compares what is left with an even pace. This is a recorded day with names and dates changed. Other pictures use sample data.
+**Usage** shows whether your quota is likely to last until reset. For Codex, [Balance](docs/user-guide.en.md#pace-codex-usage) adjusts speed toward a deadline. Boost requests Fast whenever eligible. Both are opt-in. Fast can use more quota.
+
+The chart uses recorded activity with names and dates changed. Other screenshots use sample data.
 
 <a href="docs/assets/ui-usage-light.png?raw=1">
   <picture>
