@@ -55,6 +55,40 @@ fn event_label(status: &Status, id: &str) -> String {
             .to_owned()
         })
 }
+fn continuing_warning(
+    status: &Status,
+    event: &qb_proto::reset_automation::Event,
+    now: DateTime<Utc>,
+) -> bool {
+    status.warning == Some(event.kind)
+        && !DateTime::parse_from_rfc3339(&event.at)
+            .is_ok_and(|at| (0..600).contains(&now.signed_duration_since(at).num_seconds()))
+}
+
+fn warning_text(event: &qb_proto::reset_automation::Event) -> String {
+    let reason = match event.kind {
+        Kind::RapidStop => tr(
+            "1시간 내 두 번째 사용 시도 차단",
+            "Second attempt within one hour blocked",
+        ),
+        Kind::StorageStop => tr("안전 기록 확인 필요", "Check the safety record"),
+        Kind::UncertainStop => tr("이전 사용 결과 확인 필요", "Check the previous attempt"),
+        Kind::ClockStop => tr("시계 변경 감지", "Clock change detected"),
+        Kind::Stopped => tr("사용자가 중지함", "Stopped by user"),
+        other => kind(other),
+    };
+    if let Ok(at) = DateTime::parse_from_rfc3339(&event.at)
+        && at <= Utc::now()
+    {
+        format!(
+            "{} · {reason}",
+            at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+        )
+    } else {
+        reason.to_owned()
+    }
+}
+
 fn notice_text(event: &qb_proto::reset_automation::Event, label: &str) -> String {
     let label: String = label.chars().take(64).collect();
     if event.kind == Kind::Scheduled
@@ -188,6 +222,28 @@ pub(super) fn take_notice() -> Option<crate::notices::AutomationNotice> {
             return None;
         }
         while let Some((event, label)) = m.notices.pop_front() {
+            let continuing = m
+                .status
+                .as_ref()
+                .is_some_and(|s| continuing_warning(s, &event, Utc::now()));
+            if continuing {
+                if m.received
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+                {
+                    continue;
+                }
+                return Some(crate::notices::AutomationNotice {
+                    title: tr(
+                        "리셋권 자동 사용 중지 상태 유지",
+                        "Automatic reset credit use remains off",
+                    ),
+                    text: warning_text(&event),
+                    forced: matches!(
+                        event.kind,
+                        Kind::RapidStop | Kind::UncertainStop | Kind::StorageStop | Kind::ClockStop
+                    ),
+                });
+            }
             if event.kind == Kind::Scheduled {
                 let valid = m.status.as_ref().is_some_and(|status| {
                     !status.events.iter().any(|newer| {
@@ -257,6 +313,33 @@ mod tests {
             blocked_until: None,
         }
     }
+    #[test]
+    fn d38_restarted_tray_distinguishes_existing_stop_from_new_attempt() {
+        let mut s = status();
+        let now = Utc::now();
+        s.warning = Some(Kind::RapidStop);
+        let at = now - chrono::Duration::days(6);
+        s.events.push(qb_proto::reset_automation::Event {
+            sequence: 2,
+            at: at.to_rfc3339(),
+            account: "cx-fake".into(),
+            expires_at: None,
+            kind: Kind::RapidStop,
+        });
+        let e = Alerts::default().fresh(&s, now).remove(0);
+        assert!(continuing_warning(&s, &e, now));
+        assert!(
+            warning_text(&e).contains(
+                &at.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            )
+        );
+        assert!(!continuing_warning(&s, &e, at));
+        s.warning = None;
+        assert!(!continuing_warning(&s, &e, now));
+    }
+
     #[test]
     fn d38_monitor_alerts_without_any_window() {
         let now = Utc::now();

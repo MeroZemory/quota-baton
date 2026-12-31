@@ -89,13 +89,20 @@ impl Alerts {
             && self.active_warning != Some(kind)
             && !result.iter().any(|e| e.kind == kind)
         {
-            result.push(Event {
+            // 트레이 재시작이 새 차단으로 보이지 않도록 원래 시각을 보존한다.
+            // 기록을 읽지 못한 경우에는 현재 시각으로 대체하지 않는다.
+            let prior = status
+                .events
+                .iter()
+                .filter(|e| e.kind == kind)
+                .max_by_key(|e| e.sequence);
+            result.push(prior.cloned().unwrap_or_else(|| Event {
                 account: String::new(),
                 sequence: status.revision,
-                at: now.to_rfc3339(),
+                at: String::new(),
                 expires_at: None,
                 kind,
-            });
+            }));
         }
         self.active_warning = status.warning;
         // Keep only identifiers still present in the bounded server history.
@@ -165,8 +172,13 @@ mod tests {
         let mut restarted = Alerts::default();
         let later = now + chrono::Duration::days(1);
         assert!(restarted.fresh(&status, later).is_empty());
+        status.warning = Some(Kind::RapidStop);
+        let prior = restarted.fresh(&status, later);
+        assert_eq!(prior, status.events);
+        assert!(restarted.fresh(&status, later).is_empty());
         status.events.clear();
         status.warning = Some(Kind::StorageStop);
+        assert!(Alerts::default().fresh(&status, later)[0].at.is_empty());
         assert_eq!(restarted.fresh(&status, later)[0].kind, Kind::StorageStop);
         assert!(restarted.fresh(&status, later).is_empty());
     }
