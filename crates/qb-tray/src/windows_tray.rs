@@ -2900,14 +2900,6 @@ fn tooltip_content(
                 row_view(view, id).and_then(|r| v2::reset_credit_account_refusal(&r.raw))
             {
                 reason
-            } else if row_view(view, id).is_some_and(|r| {
-                r.raw.provider == "codex"
-                    && r.raw
-                        .reset_credits
-                        .as_ref()
-                        .is_some_and(|i| i.available_count == Some(0))
-            }) {
-                i18n::static_text("사용 가능한 리셋권이 없습니다.")
             } else {
                 i18n::static_text("리셋권 확인 또는 사용 작업이 진행 중입니다.")
             };

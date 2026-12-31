@@ -1807,14 +1807,7 @@ fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
         } else {
             v2::reset_credit_account_refusal(&row.raw)
         };
-        // Claude details are explicit-read only; a cached zero must not prevent
-        // checking for newly offered grants. This entry never authorizes a POST.
-        let zero = row.raw.provider == "codex"
-            && row
-                .raw
-                .reset_credits
-                .as_ref()
-                .is_some_and(|i| i.available_count == Some(0));
+        // 보유량은 마지막 조회 결과다. 0개여도 새 지급분을 확인할 수 있다.
         let label = row
             .raw
             .reset_credits
@@ -1824,8 +1817,6 @@ fn row_parts(row: &v2::AccountRow, core_ok: bool) -> Vec<Part> {
                 || crate::i18n::static_text("리셋권 확인").into(),
                 |n| crate::i18n::format("리셋권 확인 ({0}개)", &[n.to_string()]),
             );
-        let reason = reason
-            .or_else(|| zero.then(|| crate::i18n::static_text("사용 가능한 리셋권이 없습니다.")));
         if let Some(reason) = reason {
             parts.push(Part::HintInfo(reason.into(), Some(reason.into()), 16.));
         }
@@ -4549,52 +4540,48 @@ mod r27_reset_flow_tests {
         }
     }
     #[test]
-    fn r27_menu_single_entry_works_with_unknown_count_only_and_stale_details() {
-        for (inventory, enabled) in [
-            (serde_json::Value::Null, true),
-            (
-                serde_json::json!({"state":"fresh","available_count":2,"grants":[]}),
-                true,
-            ),
-            (
-                serde_json::json!({"state":"stale","available_count":2,"grants":[]}),
-                true,
-            ),
-            (
-                serde_json::json!({"state":"fresh","available_count":0,"grants":[]}),
-                false,
-            ),
+    fn r27_menu_checks_even_zero_inventory_without_bypassing_busy_or_offline() {
+        for inventory in [
+            serde_json::Value::Null,
+            serde_json::json!({"state":"fresh","available_count":2,"grants":[]}),
+            serde_json::json!({"state":"stale","available_count":2,"grants":[]}),
+            serde_json::json!({"state":"fresh","available_count":0,"grants":[]}),
+            serde_json::json!({"state":"stale","available_count":0,"grants":[]}),
         ] {
             for language in [crate::i18n::UiLanguage::Ko, crate::i18n::UiLanguage::En] {
                 crate::i18n::with_language(language, || {
                     let v = view(inventory.clone(), "active");
-                    let scene = Scene::build(
-                        &v,
-                        Presentation {
-                            overlay: Overlay::RowMenu("cx-synthetic".into()),
-                            ..Default::default()
-                        },
-                        800.,
-                    );
-                    let popup = scene.popup.unwrap();
-                    let entries: Vec<_> = popup
-                        .items
-                        .iter()
-                        .filter(|i| {
-                            matches!(
-                                i.target,
-                                Target::Menu {
-                                    action: MenuAction::UseResetCredit
-                                        | MenuAction::RefreshResetCredits,
-                                    ..
-                                }
-                            )
-                        })
-                        .collect();
-                    assert_eq!(entries.len(), 1);
-                    assert_eq!(entries[0].enabled, enabled);
-                    if !enabled {
-                        assert!(popup.info.iter().any(|i| i.tooltip.is_some()));
+                    for (core_ok, reset_busy) in [(true, false), (true, true), (false, false)] {
+                        let scene = Scene::build(
+                            &v,
+                            Presentation {
+                                overlay: Overlay::RowMenu("cx-synthetic".into()),
+                                core_ok,
+                                reset_busy,
+                                ..Default::default()
+                            },
+                            800.,
+                        );
+                        let popup = scene.popup.unwrap();
+                        let entries: Vec<_> = popup
+                            .items
+                            .iter()
+                            .filter(|i| {
+                                matches!(
+                                    i.target,
+                                    Target::Menu {
+                                        action: MenuAction::UseResetCredit
+                                            | MenuAction::RefreshResetCredits,
+                                        ..
+                                    }
+                                )
+                            })
+                            .collect();
+                        assert_eq!(entries.len(), 1);
+                        assert_eq!(entries[0].enabled, core_ok && !reset_busy);
+                        if !entries[0].enabled {
+                            assert!(popup.info.iter().any(|i| i.tooltip.is_some()));
+                        }
                     }
                 });
             }
