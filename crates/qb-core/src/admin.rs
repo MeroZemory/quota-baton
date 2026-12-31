@@ -543,7 +543,7 @@ async fn runtime_state(State(state): State<RuntimeAdmin>) -> Response {
                     count: state.relay.bindings.count() as u64,
                 },
                 data_port: state.data_port,
-                version: env!("CARGO_PKG_VERSION").to_owned(),
+                version: crate::BUILD_VERSION.to_owned(),
             })
             .into_response();
             if let Some(worker) = crate::service::observability_worker_header(&state.relay) {

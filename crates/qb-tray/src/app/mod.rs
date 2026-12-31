@@ -80,6 +80,7 @@ pub enum Provider {
 pub enum Section {
     Display,
     Placement,
+    Pace,
     Alerts,
     Stop,
     Files,
@@ -373,6 +374,7 @@ impl Host {
             | Op::Privacy(_)
             | Op::Notifications(_)
             | Op::Placement(_)
+            | Op::CodexPace(_)
             | Op::AccountSpeed(_)
             | Op::AccountSpread(_)) => {
                 let _one = self.writing.lock().await;
@@ -917,6 +919,7 @@ impl Host {
                 gate_weekly_pct: None,
                 gate_weekly_pct_max: None,
                 codex_speed: None,
+                codex_pace: None,
                 accounts: Default::default(),
                 runtime: None,
             }),

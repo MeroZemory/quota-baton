@@ -54,12 +54,24 @@ fn visible_usage_forecast(
     credits_in_use: bool,
 ) -> crate::usage_forecast::AccountUsageForecast {
     visible_usage_forecast_for_names(forecast, credits_in_use, |name| {
-        snapshot["windows"].as_array().is_some_and(|windows| {
-            windows
-                .iter()
-                .any(|current| current["name"].as_str() == Some(name))
-        })
+        snapshot["pending_resets"].get(name).is_none()
+            && snapshot["windows"].as_array().is_some_and(|windows| {
+                windows
+                    .iter()
+                    .any(|current| current["name"].as_str() == Some(name))
+            })
     })
+}
+
+fn visible_windows(snapshot: &Value) -> Result<Vec<qb_proto::admin_account::AdminWindow>, ()> {
+    let mut windows: Vec<qb_proto::admin_account::AdminWindow> = serde_json::from_value(
+        Value::Array(snapshot["windows"].as_array().cloned().unwrap_or_default()),
+    )
+    .map_err(|_| ())?;
+    for window in &mut windows {
+        window.reset_pending = snapshot["pending_resets"].get(&window.name).is_some();
+    }
+    Ok(windows)
 }
 
 fn visible_usage_forecast_for_names(
@@ -90,6 +102,16 @@ mod r13_forecast_view_tests {
         }
         samples.observe_credit("cx-123abc", 10., now);
         let raw = samples.view("cx-123abc", now, None);
+        let pending = json!({"pending_resets":{"7d":now},"windows":[
+            {"name":"7d","status":null,"observed_at":null,"used_pct":80.,"reset_at":now},
+            {"name":"5h","status":null,"observed_at":now,"used_pct":100.,"reset_at":now}
+        ]});
+        let windows = visible_windows(&pending).unwrap();
+        assert!(windows[0].reset_pending && !windows[1].reset_pending);
+        assert_eq!(windows[0].used_pct, Some(80.));
+        let visible = visible_usage_forecast(raw.clone(), &pending, false);
+        assert_eq!(visible.windows.len(), 1);
+        assert_eq!(visible.earliest_window.as_deref(), Some("5h"));
         let snapshot = json!({"windows":[{"name":"7d"}]});
         let hidden = visible_usage_forecast(raw.clone(), &snapshot, false);
         assert_eq!(hidden.windows.len(), 1);
@@ -1145,6 +1167,8 @@ pub struct QuotaObservation {
 
 /// Captured before sending the usage request; never serialized or persisted.
 pub(crate) struct PollUsageReport {
+    /// Codex가 방금 사용 성공을 확인한 창 수. 일반 조회·지급·이미 사용은 0이다.
+    pub reset_windows: u64,
     pub account: Account,
     pub access_token: zeroize::Zeroizing<String>,
     pub started_at: DateTime<Utc>,
@@ -2908,10 +2932,7 @@ impl AccountRuntime {
                         release_interval_ms: pacing.rate_release_interval.as_millis() as u64,
                         waiting: pacing.waiting as u64,
                     },
-                    windows: serde_json::from_value(Value::Array(
-                        quota["windows"].as_array().cloned().unwrap_or_default(),
-                    ))
-                    .map_err(|_| ())?,
+                    windows: visible_windows(quota)?,
                     credits: serde_json::from_value(quota["credits"].clone()).map_err(|_| ())?,
                     last_used_at: None,
                     bound_sessions: 0,
@@ -3198,16 +3219,8 @@ impl AccountRuntime {
         let _ = self
             .apply_quota_snapshot_reported(id, snapshot, &reported, model)
             .await;
-        let limits = event.get("rate_limits").unwrap_or(event);
-        let serving = event
-            .get("serving_from_credits")
-            .or_else(|| limits.get("serving_from_credits"))
-            .or_else(|| event.get("credits").and_then(|c| c.get("used")))
-            .and_then(Value::as_bool);
-        let active = event
-            .get("active_limit")
-            .or_else(|| limits.get("active_limit"))
-            .and_then(Value::as_str);
+        let serving = reported["signals"]["serving_from_credits"].as_bool();
+        let active = reported["signals"]["active_limit"].as_str();
         if serving == Some(true) || (serving.is_none() && active == Some("credits")) {
             self.credit_notice(id, observed_at).await;
         }
@@ -3291,7 +3304,7 @@ impl AccountRuntime {
         )
         .await
         .map(|(account, receipt, snapshot, quota_applied)| {
-            if complete && quota_applied {
+            if complete && quota_applied && snapshot["pending_resets"].is_null() {
                 self.observe_polled_placement_capacity(&account, &snapshot, report_started_at);
             }
             let receipt = receipt.and_then(|receipt| match receipt {
@@ -3312,6 +3325,9 @@ impl AccountRuntime {
         // private copy does not alter quota reduction or native health proofs.
         let mut measured = reported.clone();
         if let Some(windows) = measured["windows"].as_array_mut() {
+            if account.provider == Provider::Codex {
+                windows.retain(|w| w["observed_at"] == json!(started_at));
+            }
             for window in windows {
                 if !window["observed_at"].is_null() {
                     window["observed_at"] = Value::String(started_at.to_rfc3339());
@@ -3339,7 +3355,7 @@ impl AccountRuntime {
         reset: Option<reset_recovery::ResetRecovery>,
     ) -> Result<(Account, Option<wait_owner::ReportReceipt>, Value, bool), ()> {
         let (origin, publication) = publication;
-        let reported = reported.clone();
+        let mut reported = reported.clone();
         let store = self.store.clone();
         let wait_owner = self.wait_owner.clone();
         let obs = self.obs.clone();
@@ -3432,7 +3448,7 @@ impl AccountRuntime {
                         history.missing.clear();
                     }
                     if report.complete {
-                        let windows = snapshot["windows"].as_array_mut().ok_or(())?;
+                        let windows = snapshot["windows"].as_array().ok_or(())?;
                         let mut inventory = previous.as_ref()
                             .and_then(|value| value["windows"].as_array()).cloned().unwrap_or_default();
                         // Usage cache publication can outlive a failed metadata
@@ -3457,10 +3473,6 @@ impl AccountRuntime {
                                 && time(&old["observed_at"]).is_none_or(|at| at < report.started_at)
                             {
                                 removed_windows.insert(name.to_owned());
-                            } else if native_cause.is_none_or(|cause| cause.window != name) {
-                                // Only real cached usage is retained. A durable
-                                // cause supplies identity, never invented usage.
-                                windows.push(old.clone());
                             }
                         }
                         history.pending_plan_change = false;
@@ -3468,12 +3480,13 @@ impl AccountRuntime {
                     // Force the root timestamp to the captured send time even if a
                     // caller accidentally supplied a response-completion timestamp.
                     snapshot["observed_at"] = json!(report.started_at);
-                    snapshot = match current.quota_cooling.as_ref().filter(|cause| {
+                    let cause = current.quota_cooling.as_ref().filter(|cause| {
                         removed_windows.contains(&cause.window) && report.started_at > cause.started_at
-                    }) {
-                        Some(cause) => obs.observe_poll_after_window_removal(&account_id, snapshot, cause),
-                        None => obs.observe_poll(&account_id, snapshot, report.complete),
-                    }.ok_or(())?;
+                    });
+                    // 누락된 창은 캐시에만 보존한다. 직접 측정한 표본에 섞지 않는다.
+                    (snapshot, reported) = obs.observe_codex_poll_reported(
+                        &account_id, snapshot, &removed_windows, cause, report.reset_windows
+                    ).ok_or(())?;
                     history_update = Some(history);
                 }
                 // Consume the pre-send ordinal before classification, even for a
@@ -3710,7 +3723,8 @@ impl AccountRuntime {
                     &snapshot,
                     model.as_deref(),
                 );
-                let publish_outside = ran && !store.writes_stopped() && outside.is_some() && reset_published;
+                let publish_outside = ran && !store.writes_stopped() && outside.is_some() && reset_published
+                    && snapshot["pending_resets"].is_null();
                 if publish_outside
                     && let Some(outside_owner::PollApplication {
                         origin: Some(origin),

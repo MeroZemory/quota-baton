@@ -181,6 +181,9 @@ fn routes_name_a_screen_and_plain_ids_only() {
         Route::Settings {
             section: Some(Section::Placement),
         },
+        Route::Settings {
+            section: Some(Section::Pace),
+        },
     ] {
         assert_eq!(Route::parse(&route.to_string()), Some(route));
     }
@@ -249,6 +252,8 @@ async fn connect_gives_the_state_and_the_route_once_without_the_token() {
     let state = &reply["state"];
     assert_eq!(state["revision"], "r1");
     assert_eq!(state["language"], "ko");
+    assert_eq!(state["version"], qb_core::BUILD_VERSION);
+    assert_eq!(state["core_version"], "synthetic");
     assert_eq!(state["settings"]["limit_layout"], "side");
     let ids: Vec<_> = state["accounts"]
         .as_array()
@@ -775,4 +780,112 @@ async fn account_speed_patches_one_codex_id_and_preserves_the_revision() {
         assert_ne!(rejected["ok"], true);
         assert!(core.sent().is_empty());
     }
+}
+
+#[tokio::test]
+async fn pending_reset_keeps_amount_through_the_tray_and_app_boundary() {
+    let core = Core::start().await;
+    let mut source = locked(&core.replies)["GET /admin/v1/state"].1.clone();
+    let account = &mut source["accounts"][1];
+    account["windows"] = json!([{
+        "name":"7d","used_pct":80.,"status":null,"reset_at":null,
+        "observed_at":null,"reset_pending":true
+    }]);
+    core.on("GET /admin/v1/state", 200, source);
+    let view = core.ask(json!({"op":"connect"})).await;
+    assert_eq!(view["ok"], true);
+    let w = &view["state"]["accounts"][1]["windows"][0];
+    assert_eq!(w["remaining_pct"], 20);
+    assert_eq!(w["reset_pending"], true);
+    assert_eq!(w["stale"], true);
+    for field in ["observed_at", "forecast", "pace", "pace_pct"] {
+        assert!(w[field].is_null(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn codex_pace_is_one_revisioned_setting_and_does_not_touch_manual_speed() {
+    let core = Core::start().await;
+    core.on("PATCH /admin/v1/settings", 200, json!({}));
+    let request = |pace: &Value| json!({"op":"codex_pace","revision":"r1","args":pace});
+    for pace in [
+        json!({"mode":"balance","until":4_000_000_000_i64,"slow_fast":true,"accounts":["cx-00000a","cx-00000b"]}),
+        json!({"mode":"balance","until":4_000_000_000_i64,"slow_fast":false,"account_first":true,"accounts":["cx-00000b"]}),
+        json!({"mode":"boost","until":4_000_000_000_i64,"slow_fast":false,"accounts":["cx-00000b"]}),
+        json!({"mode":"off","until":0,"slow_fast":false,"accounts":[]}),
+    ] {
+        let result = core.ask(request(&pace)).await;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            core.sent(),
+            [(
+                "PATCH /admin/v1/settings".into(),
+                json!({"revision":"r1","codex_pace":pace})
+            )]
+        );
+    }
+    for id in ["cl-00000a", "cx-ffffff"] {
+        let pace =
+            json!({"mode":"boost","until":4_000_000_000_i64,"slow_fast":false,"accounts":[id]});
+        let reply = core.ask(request(&pace)).await;
+        assert_eq!(error(&reply), "account_not_found");
+    }
+    let off = json!({"mode":"off","until":0,"slow_fast":false,"accounts":[]});
+    let bare = core.ask(json!({"op":"codex_pace","args":off})).await;
+    assert_eq!(error(&bare), "invalid");
+    let mut extra = request(&off);
+    extra["args"]["codex_speed"] = json!({});
+    assert_eq!(error(&core.ask(extra).await), "invalid");
+    assert!(core.sent().is_empty());
+}
+
+#[tokio::test]
+async fn codex_pace_separates_saved_runtime_and_last_decision_and_respects_private_names() {
+    let core = Core::start().await;
+    let mut prefs = settings("r1");
+    let off = json!({"mode":"off","until":0,"slow_fast":false,"accounts":[]});
+    prefs["runtime"] = json!({"burst_new_sessions":4,"spread_threshold":3,"gate_weekly_pct":97.0,
+        "account_spread_thresholds":{"cl-00000a":3,"cx-00000a":3,"cx-00000b":3}});
+    core.on("GET /admin/v1/settings", 200, prefs.clone());
+    let old = core.ask(json!({"op":"connect"})).await;
+    assert_eq!(old["ok"], true);
+    assert!(old["state"]["settings"]["codex_pace"].is_null());
+    assert!(old["state"]["runtime"]["codex_pace"].is_null());
+
+    let mut source = locked(&core.replies)["GET /admin/v1/state"].1.clone();
+    source["accounts"][1]["private_name"] = json!("c***a***");
+    core.on("GET /admin/v1/state", 200, source);
+    prefs["private_names"] = json!(true);
+    prefs["codex_speed"] = json!({});
+    prefs["codex_pace"] = json!({"mode":"balance","until":4_000_000_000_i64,
+        "slow_fast":true,"accounts":["cx-00000a"]});
+    prefs["runtime"]["codex_pace"] = off.clone();
+    prefs["runtime"]["codex_pace_status"] = json!({
+        "cl-00000a":"standard","cx-00000a":"keep_fast","cx-00000b":"private detail"
+    });
+    prefs["runtime"]["codex_pace_deadlines"] = json!({
+        "cl-00000a":456,"cx-00000a":3_999_999_999_i64,"cx-00000b":0
+    });
+    core.on("GET /admin/v1/settings", 200, prefs.clone());
+    let read = core.ask(json!({"op":"read"})).await;
+    let state = &read["state"];
+    assert_eq!(state["settings"]["codex_pace"], prefs["codex_pace"]);
+    assert_eq!(state["runtime"]["codex_pace"], off);
+    assert_eq!(state["runtime_mismatch"], true);
+    assert!(state["accounts"][0]["pace_status"].is_null());
+    assert!(state["accounts"][0]["pace_deadline"].is_null());
+    assert_eq!(state["accounts"][1]["pace_deadline"], 3_999_999_999_i64);
+    assert_eq!(state["accounts"][2]["pace_deadline"], 0);
+    assert_eq!(state["accounts"][1]["pace_status"], "keep_fast");
+    assert_eq!(state["accounts"][1]["name"]["main"], "c***a***");
+    assert!(state["accounts"][2]["pace_status"].is_null());
+    assert!(!state.to_string().contains("cx-00000a@example.invalid"));
+    prefs["codex_pace"]["until"] = json!(1);
+    prefs["runtime"]["codex_pace_deadlines"] = json!({});
+    prefs["runtime"]["codex_pace_status"] = json!({"cx-00000a":"no_slow"});
+    core.on("GET /admin/v1/settings", 200, prefs);
+    let expired = core.ask(json!({"op":"read"})).await;
+    assert_eq!(expired["state"]["runtime_mismatch"], false);
+    assert!(expired["state"]["accounts"][1]["pace_deadline"].is_null());
+    assert_eq!(expired["state"]["accounts"][1]["pace_status"], "no_slow");
 }

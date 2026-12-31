@@ -24,6 +24,8 @@ pub struct Config {
     pub accounts: BTreeMap<String, AccountConfig>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_speed: BTreeMap<String, CodexSpeed>,
+    #[serde(skip_serializing_if = "CodexPace::is_default")]
+    pub codex_pace: CodexPace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -39,6 +41,66 @@ pub struct CodexSpeed {
     pub mode: CodexSpeedMode,
     /// 이 Unix 시각(초)부터 CLI 선택을 그대로 따른다.
     pub until: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodexPaceMode {
+    #[default]
+    Off,
+    Balance,
+    Boost,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexPace {
+    pub mode: CodexPaceMode,
+    /// 공통 초기화 예정 시각과 별개로 이 Unix 시각(초)부터 조절을 끝낸다.
+    pub until: i64,
+    /// 밸런스에서 CLI가 요청한 Fast도 표준으로 낮출 수 있는지 여부.
+    pub slow_fast: bool,
+    /// 명시적으로 선택한 경우에만 계정별 고정을 전역 조절보다 먼저 적용한다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_first: bool,
+    /// 새로 등록한 계정은 사용자가 직접 추가할 때까지 제외한다.
+    pub accounts: Vec<String>,
+}
+
+fn valid_codex_id(id: &str) -> bool {
+    id.starts_with("cx-")
+        && id.len() == 9
+        && id[3..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+impl CodexPace {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    // 시한이 지났거나 계정을 지운 뒤에도 시작과 다른 설정 편집은 가능해야 한다.
+    // 미래 시각과 계정의 존재는 정책을 새로 저장할 때만 검사한다.
+    fn validate(&self) -> anyhow::Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        let valid = match self.mode {
+            CodexPaceMode::Off => {
+                self.until == 0 && self.accounts.is_empty() && !self.account_first
+            }
+            CodexPaceMode::Balance | CodexPaceMode::Boost => {
+                self.until > 0
+                    && chrono::DateTime::from_timestamp(self.until, 0).is_some()
+                    && !self.accounts.is_empty()
+                    && self
+                        .accounts
+                        .iter()
+                        .all(|id| valid_codex_id(id) && seen.insert(id))
+            }
+        };
+        anyhow::ensure!(valid, "invalid codex_pace accounts or expiration");
+        Ok(())
+    }
 }
 
 /// Endpoint declarations never create or contain credentials.
@@ -741,6 +803,21 @@ impl Config {
         // 파싱 오류에 설정 원문이 포함되지 않도록 외부 오류는 고정 문구로 제한한다.
         let mut value: toml::Value =
             toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid config.toml"))?;
+        // 구판은 codex_pace 내부의 추가 필드를 거절한다. 파일에는 독립 키로 보관하고
+        // API에서는 같은 계획에 묶어 한 번에 읽고 쓴다. 서로 다른 두 출처는 허용하지 않는다.
+        if let Some(priority) = value
+            .as_table_mut()
+            .and_then(|v| v.remove("codex_pace_account_first"))
+            && let Some(plan) = value
+                .get_mut("codex_pace")
+                .and_then(toml::Value::as_table_mut)
+            && plan.get("mode").and_then(toml::Value::as_str) != Some("off")
+        {
+            anyhow::ensure!(
+                plan.insert("account_first".into(), priority).is_none(),
+                "duplicate codex_pace priority"
+            );
+        }
         for key in clamp_numeric_bounds(&mut value) {
             config_warning("config_value_clamped", &key);
         }
@@ -765,13 +842,10 @@ impl Config {
         config.routing_replay.validate()?;
         config.validate_account_aliases()?;
         config.validate_boxes()?;
+        config.codex_pace.validate()?;
         for (id, speed) in &config.codex_speed {
             anyhow::ensure!(
-                id.starts_with("cx-")
-                    && id.len() == 9
-                    && id[3..]
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                valid_codex_id(id)
                     && speed.until > 0
                     && chrono::DateTime::from_timestamp(speed.until, 0).is_some(),
                 "invalid codex_speed account or expiration"
@@ -796,6 +870,7 @@ impl Config {
         warn_unknown(&value, &known, "");
         if let Some(accounts) = value.get("accounts").and_then(toml::Value::as_table) {
             let known = toml::Value::try_from(AccountConfig {
+                quota_policy: Some(QuotaPolicy::default()),
                 short: Some("rh".into()),
                 spread_threshold: Some(1),
                 images_last_resort: Some(false),
@@ -819,6 +894,41 @@ fn config_warning(code: &'static str, path: &str) {
         tracing::warn!(event = "core_warning", code, config_key = path, "{message}");
     } else {
         eprintln!("WARN core_warning {code}: {message}: {path}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn codex_pace_config_allows_expired_history_but_rejects_invalid_scope() {
+    let legacy = Config::parse_text("").unwrap();
+    assert_eq!(legacy.codex_pace, CodexPace::default());
+    assert!(!toml::to_string(&legacy).unwrap().contains("codex_pace"));
+    let policy = |mode: &str, until: i64, accounts: &str| {
+        format!(
+            "[codex_pace]\nmode = '{mode}'\nuntil = {until}\nslow_fast = true\naccounts = [{accounts}]\n"
+        )
+    };
+    let expired = policy("balance", 1, "'cx-012abc'");
+    let saved = Config::parse_text(&expired).unwrap().codex_pace;
+    assert_eq!(saved.mode, CodexPaceMode::Balance);
+    assert_eq!(saved.until, 1);
+    assert!(saved.slow_fast);
+    assert_eq!(saved.accounts, ["cx-012abc"]);
+    for invalid in [
+        policy("off", 1, ""),
+        policy("off", 0, "'cx-012abc'"),
+        policy("balance", 0, "'cx-012abc'"),
+        policy("boost", i64::MAX, "'cx-012abc'"),
+        policy("boost", 1, ""),
+        policy("boost", 1, "'cx-012abc', 'cx-012abc'"),
+        policy("boost", 1, "'cx-012ABC'"),
+        policy("boost", 1, "'cx-012ab'"),
+        policy("boost", 1, "'cx-012abz'"),
+        policy("balance", 1, "'cl-012abc'"),
+        policy("other", 1, "'cx-012abc'"),
+        format!("{expired}extra = true\n"),
+    ] {
+        assert!(Config::parse_text(&invalid).is_err(), "{invalid}");
     }
 }
 
@@ -1089,7 +1199,9 @@ fn clamp_numeric_bounds(value: &mut toml::Value) -> Vec<String> {
 fn warn_unknown(value: &toml::Value, known: &toml::Value, prefix: &str) {
     if let (Some(value), Some(known)) = (value.as_table(), known.as_table()) {
         for (key, value) in value {
-            if prefix.is_empty() && matches!(key.as_str(), "accounts" | "codex_speed") {
+            if prefix.is_empty()
+                && matches!(key.as_str(), "accounts" | "codex_speed" | "codex_pace")
+            {
                 continue;
             }
             let path = format!("{prefix}{key}");

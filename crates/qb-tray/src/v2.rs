@@ -374,6 +374,8 @@ pub struct AccountRow {
     pub plan: Option<String>,
     pub subscription_lines: Vec<String>,
     pub outside_note: Option<String>,
+    /// 한도나 결제 등 우선 표시가 상태 칸을 차지할 때만 별도로 표시한다.
+    pub intake_note: Option<String>,
     pub plan_tooltip: Option<String>,
     pub name_tooltip: Option<String>,
     pub state: DisplayState,
@@ -1103,13 +1105,31 @@ fn metric(w: &Window, a: &Account, now: DateTime<Utc>) -> WindowMetric {
             && scope != "account"
             && (scope == w.name || scope.strip_prefix("model:") == Some(w.name.as_str())),
     };
-    window.goal = crate::weekly_goal::pace(a, &window, now);
+    if window.reset_pending() {
+        window.reset_text = Some(
+            if crate::i18n::language() == crate::i18n::UiLanguage::En {
+                "Checking reset"
+            } else {
+                "초기화 확인 중"
+            }
+            .into(),
+        );
+    } else {
+        window.goal = crate::weekly_goal::pace(a, &window, now);
+    }
     window
 }
 impl WindowMetric {
+    pub(crate) fn reset_pending(&self) -> bool {
+        self.raw.extra.get("reset_pending").and_then(Value::as_bool) == Some(true)
+    }
+
     // The bar shows remaining quota, so equal consumption over the whole
     // window leaves the same fraction as the time remaining until reset.
     pub(crate) fn pace_remaining(&self, now: DateTime<Utc>) -> Option<f32> {
+        if self.reset_pending() {
+            return None;
+        }
         let span = self.span_ms()?;
         let left = (self.reset? - now).num_milliseconds();
         (left > 0 && left as u64 <= span).then(|| left as f32 / span as f32)
@@ -1136,6 +1156,18 @@ pub struct CreditPace {
 }
 
 impl AccountRow {
+    /// 새 대화 설정이 상태 칸에 있을 때의 설명을 마우스·키보드·화면 읽기에 공유한다.
+    pub fn drain_hint(&self) -> Option<&str> {
+        if self.raw.drain
+            && matches!(self.state, DisplayState::InUse | DisplayState::Drain)
+            && self.intake_note.is_none()
+        {
+            self.chip_tooltip.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn credit_paces(
         &self,
         window: &WindowMetric,
@@ -1539,6 +1571,7 @@ fn project_row(a: &Account, name_parts: AccountName, now: DateTime<Utc>) -> Acco
         name_parts,
         plan,
         subscription_lines: account_notes(a, now.with_timezone(&Local).fixed_offset()),
+        intake_note: None,
         outside_note: a
             .outside_used
             .then(|| crate::i18n::static_text("qb 밖에서도 사용 중").to_owned()),
@@ -2130,9 +2163,27 @@ fn finish_row(row: &mut AccountRow, summary: &Summary, serving: Option<&str>, no
             )
             .into(),
         ),
-        Drain => Some(crate::i18n::static_text("이미 연결된 대화만 계속 처리합니다.").into()),
         _ => None,
     };
+    // 새 대화 수신 설정은 최근 활동과 독립적이다. 정렬과 실제 배정 상태는 유지한다.
+    if a.drain && a.user_state == "active" && row.excluded_reason.is_none() {
+        let label = crate::i18n::static_text("새 대화 안 받음");
+        if let Some(chip) = &mut row.chip
+            && matches!(
+                (row.state, chip.tone),
+                (InUse, Tone::Use) | (Drain, Tone::Off)
+            )
+        {
+            chip.text = label.into();
+            let hint = crate::i18n::static_text("이미 연결된 대화만 계속 처리합니다.");
+            row.chip_tooltip = Some(match row.chip_tooltip.take() {
+                Some(activity) => format!("{hint}\n{activity}"),
+                None => hint.into(),
+            });
+        } else {
+            row.intake_note = Some(label.into());
+        }
+    }
     let usage_accessibility = row.usage.as_ref().map(|usage| {
         if usage.lines.is_empty() {
             usage.text.clone()
@@ -2169,7 +2220,9 @@ fn finish_row(row: &mut AccountRow, summary: &Summary, serving: Option<&str>, no
         Some(row.subscription_lines.join(", ")).filter(|s| !s.is_empty()),
         reserve_status::detail(&row.raw),
         row.outside_note.clone(),
+        row.intake_note.clone(),
         row.chip.as_ref().map(|c| c.text.clone()),
+        row.drain_hint().map(|hint| hint.replace('\n', ", ")),
         usage_accessibility,
         row.windows
             .iter()
@@ -2916,6 +2969,23 @@ mod tests {
     }
 
     #[test]
+    fn pending_reset_keeps_only_the_last_confirmed_amount() {
+        let mut a = base("a");
+        a["windows"] = json!([{"name":"7d","used_pct":80.,"reset_pending":true,
+            "reset_at":now() + chrono::Duration::hours(4)}]);
+        let v = view(vec![a], 1);
+        let row = &codex(&v).rows[0];
+        let w = &row.windows[0];
+        assert!(w.reset_pending());
+        assert_eq!(w.remaining, Some(20));
+        assert!(w.pace_remaining(now()).is_none());
+        assert!(matches!(
+            w.reset_text.as_deref(),
+            Some("Checking reset" | "초기화 확인 중")
+        ));
+    }
+
+    #[test]
     fn empty_unknown_and_invalid_input() {
         let v = project(r#"{"future":{"anything":true}}"#, now().into()).unwrap();
         assert!(v.empty && v.sections.is_empty() && v.summaries.is_empty());
@@ -3229,6 +3299,63 @@ mod tests {
         assert_eq!(window_label("10080m"), "7일");
         assert_eq!(window_label("300m"), "300분");
     }
+    #[test]
+    fn drain_is_visible_with_recent_activity_and_preserves_the_primary_warning() {
+        use crate::i18n::{UiLanguage, with_language};
+        for (lang, label, explanation) in [
+            (UiLanguage::Ko, "새 대화 안 받음", "이미 연결된 대화"),
+            (UiLanguage::En, "New chats off", "Only existing"),
+        ] {
+            with_language(lang, || {
+                for provider in ["codex", "claude"] {
+                    let mut a = base("work");
+                    a["provider"] = json!(provider);
+                    a["plan"] = json!("pro");
+                    a["bound_sessions"] = json!(13);
+                    for n in [0, 7] {
+                        a["active_sessions"] = json!(n);
+                        a["drain"] = json!(false);
+                        let on = view(vec![a.clone()], 1);
+                        let normal = actual_row(&on, "work");
+                        assert!(!normal.accessible_name.contains(label));
+                        a["drain"] = json!(true);
+                        let off = view(vec![a.clone()], 0);
+                        let r = actual_row(&off, "work");
+                        assert_eq!(r.group, normal.group);
+                        assert_eq!(r.chip.as_ref().unwrap().text, label);
+                        assert!(r.intake_note.is_none());
+                        assert_eq!(r.accessible_name.matches(label).count(), 1);
+                        let tip = r.chip_tooltip.as_deref().unwrap();
+                        assert!(tip.contains(explanation));
+                        assert!(r.accessible_name.contains(&tip.replace('\n', ", ")));
+                        if n > 0 {
+                            assert!(tip.contains('7') && tip.contains("13"));
+                        }
+                    }
+                    a["reserve_blocked"] = json!(true);
+                    a["reserve_5h"] = json!(20);
+                    let blocked = view(vec![a.clone()], 0);
+                    let r = actual_row(&blocked, "work");
+                    assert_eq!(r.chip.as_ref().unwrap().tone, Tone::Warn);
+                    assert_eq!(r.intake_note.as_deref(), Some(label));
+                    assert!(r.drain_hint().is_none());
+                    assert_eq!(r.accessible_name.matches(label).count(), 1);
+                    assert!(
+                        !r.chip_tooltip
+                            .as_deref()
+                            .unwrap_or("")
+                            .contains(explanation)
+                    );
+                    a["user_state"] = json!("paused");
+                    let paused = view(vec![a], 0);
+                    let r = actual_row(&paused, "work");
+                    assert_eq!(r.state, DisplayState::Paused);
+                    assert!(r.intake_note.is_none() && !r.accessible_name.contains(label));
+                }
+            });
+        }
+    }
+
     /// tray-reserve-display: the reserve chip covers every usable-looking row
     /// (tray-v2 §6.2 rows 10-12, including a draining account) and never
     /// hides an error, credit, pause or limit chip (rows 1-9).

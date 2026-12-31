@@ -100,8 +100,8 @@ struct Reservation<'a> {
     succeeded: bool,
     unsupported: bool,
     started: bool,
-    placement: bool,
-    manual: bool,
+    placement_only: bool,
+    manual_cooldown: bool,
 }
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
@@ -123,9 +123,9 @@ impl Drop for Reservation<'_> {
         );
         let next = Instant::now() + Duration::from_secs_f64(delay);
         clock.failure_until = (!self.succeeded).then_some(next);
-        if !self.placement {
+        if !self.placement_only {
             clock.next = Some(next);
-            if self.manual {
+            if self.manual_cooldown {
                 clock.manual_next = Some(next);
             }
         }
@@ -284,6 +284,10 @@ impl UsagePoller {
         manual: bool,
         now: Instant,
     ) -> Result<Reservation<'_>, PollError> {
+        let confirming = self
+            .obs
+            .quota_snapshot(id)
+            .is_some_and(|s| !s["pending_resets"].is_null());
         let mut clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
         let clock = clocks.entry(id.into()).or_default();
         if placement && let Some(last) = clock.placement_last {
@@ -316,6 +320,11 @@ impl UsagePoller {
                 .chain(clock.disabled_until)
                 .max()
         };
+        let next = if confirming {
+            next.max(clock.next)
+        } else {
+            next
+        };
         if clock.running || next.is_some_and(|next| next > now) {
             return Err(PollError::TooSoon {
                 retry_after: next.map_or(self.min_interval, |next| {
@@ -332,8 +341,9 @@ impl UsagePoller {
             succeeded: false,
             unsupported: false,
             started: false,
-            placement,
-            manual,
+            // 같은 회차 확인 요청은 정기·수동 조회의 대기 시간을 공유한다.
+            placement_only: placement && !confirming,
+            manual_cooldown: manual || confirming,
         })
     }
     async fn load(&self, id: &str) -> Result<Account, PollError> {
@@ -637,11 +647,11 @@ impl UsagePoller {
                             }
                         }
                     }
-                    let reported = snapshot.clone();
                     let (mut updated, receipt, reconciled) = self
                         .runtime
                         .apply_polled_usage_report(
                             crate::account_runtime::PollUsageReport {
+                                reset_windows: 0,
                                 account: account.clone(),
                                 access_token: zeroize::Zeroizing::new(tokens.access_token.clone()),
                                 started_at: usage_started_at,
@@ -661,10 +671,16 @@ impl UsagePoller {
                             if replace_windows {
                                 table.replace_usage_windows_asof_token(id, &reconciled, asof);
                             } else {
-                                table.note_usage_observation_asof_token(id, &reported, asof);
+                                let mut observed = reconciled.clone();
+                                if let Some(windows) = observed["windows"].as_array_mut() {
+                                    windows.retain(|w| {
+                                        w["observed_at"] == serde_json::json!(usage_started_at)
+                                    });
+                                }
+                                table.note_usage_observation_asof_token(id, &observed, asof);
                             }
                         }
-                        if probe.is_some() {
+                        if probe.is_some() && reconciled["pending_resets"].is_null() {
                             self.runtime
                                 .poll_probe_success(id)
                                 .await
@@ -775,7 +791,10 @@ impl UsagePoller {
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3600));
         let snapshot = self.obs.quota_snapshot(&account.id);
         let utc_now = Utc::now();
-        let stale = account.reserve_refresh_due(snapshot.as_ref(), utc_now)
+        let stale = snapshot
+            .as_ref()
+            .is_some_and(|s| !s["pending_resets"].is_null())
+            || account.reserve_refresh_due(snapshot.as_ref(), utc_now)
             || snapshot
                 .as_ref()
                 .and_then(|s| {
@@ -784,9 +803,13 @@ impl UsagePoller {
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 })
                 .is_none_or(|at| (utc_now - at.with_timezone(&Utc)).num_seconds() > 600);
-        let eligible = account.eligible_at(None, utc_now);
-        let candidate = account.user_state == UserState::Active
-            && (eligible || matches!(account.health, Health::Cooling { .. }));
+        // 일시정지는 대화 배정을 막아도 정상 계정의 정기 조회는 유지한다.
+        // 대기 중인 계정의 별도 조회 주기와 배정 직전 검사는 그대로 둔다.
+        let regular =
+            matches!(account.health, Health::Ready) && account.health_eligible_at(None, utc_now);
+        let candidate = regular
+            || (account.user_state == UserState::Active
+                && matches!(account.health, Health::Cooling { .. }));
         let subscription_end_due = account.provider == Provider::Codex
             && account.user_state == UserState::Active
             && matches!(
@@ -798,7 +821,7 @@ impl UsagePoller {
         if hourly || subscription_end_due || (stale && (candidate || self.tray_open())) {
             return true;
         }
-        if !eligible || !matches!(account.health, Health::Ready) {
+        if !regular {
             return false;
         }
         if let Some(last) = last {
@@ -967,20 +990,23 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap()
-            .join(".sandbox/usage-capture-tests");
+            .join(".work/usage-capture-tests");
         std::fs::create_dir_all(&base).unwrap();
         let root = qb_testkit::fixture::tempdir_in(base).unwrap();
+        // 캡처가 요구하는 경로는 시험용 임시 홈 안에서만 구성한다.
+        let capture_dir = root.path().join(".sandbox");
+        std::fs::create_dir(&capture_dir).unwrap();
         let obs = Observability::new(
             root.path(),
             Some(crate::observability::CaptureOptions {
-                dir: root.path().into(),
+                dir: capture_dir.clone(),
                 limit: 1,
             }),
         )
         .unwrap();
         obs.capture_poll(Provider::Codex, br#"{"rate_limit":{"primary_window":{"used_percent":10,"opaque":"synthetic-secret"}},"access_token":"synthetic-secret","email":"synthetic@example.invalid"}"#);
         obs.flush().unwrap();
-        let capture = std::fs::read_dir(root.path())
+        let capture = std::fs::read_dir(capture_dir)
             .unwrap()
             .map(|e| e.unwrap().path())
             .find(|p| {
@@ -1036,7 +1062,7 @@ mod tests {
                         .unwrap()
                         .parent()
                         .unwrap()
-                        .join(".sandbox/usage-unit-tests")
+                        .join(".work/usage-unit-tests")
                 });
             std::fs::create_dir_all(&base).unwrap();
             let root = qb_testkit::fixture::tempdir_in(base).unwrap();
@@ -1235,6 +1261,16 @@ mod tests {
         let mut a = f.account(0);
         assert!(poller.scheduled(&a));
         a.user_state = UserState::Paused;
+        assert!(poller.scheduled(&a));
+        assert!(!a.eligible(None));
+        a.payment_until = Some(Utc::now() + chrono::Duration::hours(1));
+        assert!(!poller.scheduled(&a));
+        a.payment_until = None;
+        a.health = Health::Cooling {
+            reason: HealthReason::Auth,
+            until: Utc::now() + chrono::Duration::minutes(5),
+            scope: "account".into(),
+        };
         assert!(!poller.scheduled(&a));
         poller.mark_tray_open();
         assert!(poller.scheduled(&a));
@@ -1277,6 +1313,140 @@ mod tests {
             since: Utc::now(),
         };
         assert!(!poller.scheduled(&a));
+    }
+
+    #[tokio::test]
+    async fn paused_usage_tracks_external_changes_without_resuming_or_polling_disabled_accounts() {
+        let f = Fixture::new(2).await;
+        let poller = &f.relay.quota;
+        let id = &f.ids[0];
+        let disabled = &f.ids[1];
+        poller
+            .store
+            .update_metadata(id, |a| {
+                a.user_state = UserState::Paused;
+                a.drain = true;
+            })
+            .unwrap();
+        poller
+            .store
+            .update_metadata(disabled, |a| a.user_state = UserState::Disabled)
+            .unwrap();
+        assert!(!poller.tray_open());
+        f.fake.state.push(Fixture::usage());
+        poller.tick().await;
+        assert_eq!(
+            poller.obs.quota_snapshot(id).unwrap()["windows"][0]["used_pct"],
+            10.0
+        );
+        poller.tick().await;
+        assert_eq!(f.fake.state.requests().len(), 1);
+
+        // 최근 관측값이 있어도 정기 조회 시각에는 외부에서 더 쓴 양을 반영한다.
+        {
+            let mut clocks = poller.clocks.lock().unwrap();
+            let clock = clocks.get_mut(id).unwrap();
+            clock.last = Some(Instant::now() - Duration::from_secs(330));
+            clock.next = Some(Instant::now());
+        }
+        f.fake.state.push(ScriptedResponse::json(
+            reqwest::StatusCode::OK,
+            r#"{"rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":18000,"reset_after_seconds":3600}}}"#,
+        ));
+        poller.tick().await;
+        assert_eq!(
+            poller.obs.quota_snapshot(id).unwrap()["windows"][0]["used_pct"],
+            40.0
+        );
+        let requests = f.fake.state.requests();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request.method, reqwest::Method::GET);
+            assert_eq!(request.path_and_query, "/backend-api/wham/usage");
+            assert_eq!(request.headers["chatgpt-account-id"], "synthetic-usage-0");
+        }
+        let paused = f.account(0);
+        assert_eq!(paused.user_state, UserState::Paused);
+        assert!(paused.drain);
+        assert!(!paused.eligible(None));
+        assert!(!f.relay.accounts.eligible(id, None).await);
+        assert!(poller.obs.quota_snapshot(disabled).is_none());
+        assert_eq!(f.account(1).user_state, UserState::Disabled);
+    }
+
+    #[tokio::test]
+    async fn usage_exhaustion_on_paused_or_draining_accounts_does_not_queue_quota_notices() {
+        let f = Fixture::new(3).await;
+        let poller = &f.relay.quota;
+        poller
+            .store
+            .update_metadata(&f.ids[1], |a| a.user_state = UserState::Paused)
+            .unwrap();
+        poller
+            .store
+            .update_metadata(&f.ids[2], |a| a.drain = true)
+            .unwrap();
+        for _ in &f.ids {
+            f.fake.state.push(ScriptedResponse::json(
+                reqwest::StatusCode::OK,
+                r#"{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_after_seconds":3600}}}"#,
+            ));
+        }
+        poller.tick().await;
+        assert_eq!(f.fake.state.requests().len(), 3);
+        for n in 0..3 {
+            assert!(matches!(
+                f.account(n).health,
+                Health::Cooling {
+                    reason: HealthReason::Quota,
+                    ..
+                }
+            ));
+        }
+        let notices = f.relay.accounts.quota_observations(Provider::Codex, None);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, f.ids[0]);
+        assert_eq!(f.account(1).user_state, UserState::Paused);
+        assert!(f.account(2).drain);
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn paused_usage_revocation_requires_relogin_without_refresh_or_retry() {
+        let f = Fixture::new(1).await;
+        let poller = &f.relay.quota;
+        let id = &f.ids[0];
+        let account = poller
+            .store
+            .update_metadata(id, |a| a.user_state = UserState::Paused)
+            .unwrap();
+        let gates = TokenGates::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            f.relay.accounts.clone(),
+        )
+        .with_token_endpoint(Provider::Codex, format!("{}/synthetic-token", f.fake.url));
+        poller.set_tokens(gates);
+        f.fake.state.push(ScriptedResponse::json(
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"error":{"code":"token_revoked"}}"#,
+        ));
+        poller.tick().await;
+        let current = f.account(0);
+        assert_eq!(current.user_state, UserState::Paused);
+        assert_eq!(current.token_meta, account.token_meta);
+        assert!(
+            matches!(&current.health, Health::NeedsRelogin { reason, .. } if reason == "token_revoked")
+        );
+        assert!(matches!(
+            poller.poll_manual(id).await,
+            Err(PollError::Excluded)
+        ));
+        poller.clocks.lock().unwrap().remove(id);
+        poller.mark_tray_open();
+        poller.tick().await;
+        let requests = f.fake.state.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path_and_query, "/backend-api/wham/usage");
     }
 
     #[tokio::test]
@@ -1381,6 +1551,65 @@ mod tests {
         assert_eq!(f.fake.state.requests().len(), 5);
         f.relay.quota.tick().await;
         assert_eq!(f.fake.state.requests().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn usage_round_shares_confirmation_across_transports_and_preserves_backoff() {
+        let f = Fixture::new(2).await;
+        let poller = &f.relay.quota;
+        let id = &f.ids[0];
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+        h.insert("x-codex-primary-used-percent", "80".parse().unwrap());
+        h.insert(
+            "x-codex-primary-reset-after-seconds",
+            "600".parse().unwrap(),
+        );
+        poller.obs.observe_headers(id, Provider::Codex, &h);
+        poller.obs.observe_headers(&f.ids[1], Provider::Codex, &h);
+        let suspect = json!({"type":"codex.rate_limits","rate_limits":{"primary":{
+            "window_minutes":300,"used_percent":0,"reset_after_seconds":3600
+        }}});
+        poller.obs.observe_codex_event_snapshot(id, &suspect);
+        assert!(poller.scheduled(&f.account(0)));
+        let mut active = poller.reserve_manual(id).unwrap();
+        active.started = true;
+        poller.obs.observe_codex_event_snapshot(id, &suspect);
+        h.insert("x-codex-primary-used-percent", "0".parse().unwrap());
+        h.insert(
+            "x-codex-primary-reset-after-seconds",
+            "3600".parse().unwrap(),
+        );
+        poller.obs.observe_headers(id, Provider::Codex, &h);
+        assert!(!poller.scheduled(&f.account(0)));
+        assert!(poller.reserve(id).is_err());
+        assert!(poller.reserve_manual(id).is_err());
+        assert!(poller.reserve_reason(id, true).is_err());
+        assert!(poller.reserve(&f.ids[1]).is_ok());
+        drop(active);
+        poller.clear_manual_cooldown(id);
+        assert!(poller.reserve_manual(id).is_err());
+        assert!(!poller.scheduled(&f.account(0)));
+        assert_eq!(
+            poller.obs.quota_snapshot(id).unwrap()["windows"][0]["used_pct"],
+            80.
+        );
+        {
+            let mut clocks = poller.clocks.lock().unwrap();
+            let clock = clocks.get_mut(id).unwrap();
+            clock.failure_until = None;
+            assert!(clock.next.unwrap() > Instant::now());
+        }
+        assert!(poller.reserve_manual(id).is_err());
+        poller.clocks.lock().unwrap().get_mut(id).unwrap().next = None;
+        f.fake.state.push(Fixture::usage());
+        poller.tick().await;
+        poller.tick().await;
+        assert_eq!(f.fake.state.requests().len(), 1);
+        let confirmed = poller.obs.quota_snapshot(id).unwrap();
+        assert_eq!(confirmed["windows"][0]["used_pct"], 10.);
+        assert!(confirmed["pending_resets"].is_null());
+        assert!(poller.reserve_manual(id).is_err());
     }
 
     #[tokio::test]

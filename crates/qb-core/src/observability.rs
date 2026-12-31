@@ -7,6 +7,9 @@ pub mod permit_reader;
 mod replay_projection;
 pub mod replay_recorder;
 mod replay_runtime;
+mod usage_round;
+#[cfg(test)]
+mod usage_round_tests;
 mod worker_health;
 pub(crate) use worker_health::{WorkerFailure, WorkerOperation, WorkerState, WorkerStatus};
 pub mod selection_reader;
@@ -253,6 +256,10 @@ struct Window {
 }
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pre_reset_usage: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_resets: BTreeMap<String, DateTime<Utc>>,
     windows: Vec<Window>,
     plan: Option<String>,
     credits: Option<Credits>,
@@ -264,10 +271,15 @@ struct Snapshot {
 
 #[derive(Clone, Copy)]
 enum QuotaMerge<'a> {
+    CodexPassive,
+    CodexPoll {
+        reset_windows: u64,
+        removed: &'a BTreeSet<String>,
+        cause: Option<&'a crate::accounts::QuotaCooling>,
+    },
     ClaudePoll {
         started_at: DateTime<Utc>,
     },
-    Removed(&'a crate::accounts::QuotaCooling),
     Reset {
         cleared: &'a BTreeSet<String>,
         started_at: DateTime<Utc>,
@@ -1158,11 +1170,15 @@ impl Observability {
         headers: &HeaderMap,
     ) -> Option<(serde_json::Value, serde_json::Value)> {
         let snapshot = snapshot(provider, headers, Utc::now())?;
-        let reported = serde_json::to_value(&snapshot).ok()?;
-        let merged = self.remember(account_id, &snapshot, true, None)?;
-        Some((merged, reported))
+        self.remember_reported(
+            account_id,
+            snapshot,
+            true,
+            (provider == Provider::Codex).then_some(QuotaMerge::CodexPassive),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_poll(
         &self,
         id: &str,
@@ -1172,7 +1188,7 @@ impl Observability {
         let next: Snapshot = serde_json::from_value(value).ok()?;
         // Complete poll responses replace the window set. Partial responses
         // retain known windows just like partial response headers.
-        self.remember(id, &next, !replace_windows, None)
+        self.remember(id, next, !replace_windows, None)
     }
 
     pub(crate) fn observe_claude_poll(
@@ -1191,7 +1207,7 @@ impl Observability {
         }
         self.remember(
             id,
-            &next,
+            next,
             !complete,
             Some(QuotaMerge::ClaudePoll { started_at }),
         )
@@ -1261,7 +1277,7 @@ impl Observability {
         let next: Snapshot = serde_json::from_value(value).ok()?;
         self.remember(
             id,
-            &next,
+            next,
             !complete,
             Some(QuotaMerge::ResetFacts {
                 complete,
@@ -1283,7 +1299,7 @@ impl Observability {
         let next: Snapshot = serde_json::from_value(value).ok()?;
         self.remember(
             id,
-            &next,
+            next,
             false,
             Some(QuotaMerge::Reset {
                 cleared,
@@ -1294,6 +1310,7 @@ impl Observability {
 
     /// The runtime has proved complete inventory removal of this durable cause.
     /// The cache owner must still fence any header published since that proof.
+    #[cfg(test)]
     pub(crate) fn observe_poll_after_window_removal(
         &self,
         id: &str,
@@ -1309,7 +1326,16 @@ impl Observability {
         {
             return None;
         }
-        self.remember(id, &next, false, Some(QuotaMerge::Removed(cause)))
+        self.remember(
+            id,
+            next,
+            false,
+            Some(QuotaMerge::CodexPoll {
+                reset_windows: 0,
+                removed: &BTreeSet::from([cause.window.clone()]),
+                cause: Some(cause),
+            }),
+        )
     }
 
     pub(crate) fn capture_poll(&self, provider: Provider, body: &[u8]) {
@@ -1396,9 +1422,12 @@ impl Observability {
         }
         if let Some(mut snapshot) = snapshot(Provider::Codex, &headers, Utc::now()) {
             snapshot.source = "codex.rate_limits".into();
-            let reported = serde_json::to_value(&snapshot).ok()?;
-            let merged = self.remember(account_id, &snapshot, true, None)?;
-            return Some((merged, reported));
+            return self.remember_reported(
+                account_id,
+                snapshot,
+                true,
+                Some(QuotaMerge::CodexPassive),
+            );
         }
         None
     }
@@ -1631,12 +1660,30 @@ impl Observability {
     fn remember(
         &self,
         id: &str,
-        next: &Snapshot,
+        next: Snapshot,
         preserve_missing_windows: bool,
         mode: Option<QuotaMerge<'_>>,
     ) -> Option<serde_json::Value> {
+        self.remember_reported(id, next, preserve_missing_windows, mode)
+            .map(|(merged, _)| merged)
+    }
+
+    fn remember_reported(
+        &self,
+        id: &str,
+        mut next: Snapshot,
+        preserve_missing_windows: bool,
+        mode: Option<QuotaMerge<'_>>,
+    ) -> Option<(serde_json::Value, serde_json::Value)> {
         use crate::dashboard::history::*;
-        let merged = self.merge_snapshot(id, next, preserve_missing_windows, mode)?;
+        // 판정과 이력 발행 순서가 뒤집히지 않도록 같은 잠금 안에서 처리한다.
+        let mut snapshots = self.snapshots.lock().ok()?;
+        if let Some(old) = snapshots.get(id) {
+            usage_round::reduce(old, &mut next, mode)?;
+        }
+        let reported = serde_json::to_value(&next).ok()?;
+        let merged =
+            self.merge_snapshot(&mut snapshots, id, &next, preserve_missing_windows, mode)?;
         if let Some(balance) = next.credits.as_ref().and_then(|c| c.balance) {
             self.dashboard
                 .observe_credit_forecast(id, balance, next.observed_at);
@@ -1675,19 +1722,18 @@ impl Observability {
             }
         }
 
-        Some(merged)
+        Some((merged, reported))
     }
 
     fn merge_snapshot(
         &self,
+        snapshots: &mut BTreeMap<String, serde_json::Value>,
         id: &str,
         next: &Snapshot,
         mut preserve_missing_windows: bool,
         mode: Option<QuotaMerge<'_>>,
     ) -> Option<serde_json::Value> {
-        if let Ok(mut snapshots) = self.snapshots.lock()
-            && let Ok(mut value) = serde_json::to_value(next)
-        {
+        if let Ok(mut value) = serde_json::to_value(next) {
             let now = Utc::now();
             let reset_scopes = match mode {
                 Some(QuotaMerge::Reset {
@@ -1722,8 +1768,8 @@ impl Observability {
                         | QuotaMerge::ResetFacts { started_at, .. },
                     ) => Some(started_at),
                     Some(QuotaMerge::ClaudePoll { started_at }) => Some(started_at),
-                    Some(QuotaMerge::Removed(_)) => Some(next.observed_at),
-                    None => None,
+                    Some(QuotaMerge::CodexPoll { .. }) => Some(next.observed_at),
+                    Some(QuotaMerge::CodexPassive) | None => None,
                 };
                 if fence.is_some_and(|fence| {
                     old["observed_at"]
@@ -1781,7 +1827,8 @@ impl Observability {
                                     updated[key] = window[key].clone();
                                 }
                             }
-                        } else if preserve_missing_windows
+                        } else if (preserve_missing_windows
+                            && !matches!(mode, Some(QuotaMerge::CodexPoll { removed, .. }) if window["name"].as_str().is_some_and(|name| removed.contains(name))))
                             || (matches!(mode, Some(QuotaMerge::ClaudePoll { .. }))
                                 && matches!(window["name"].as_str(), Some("7d_oi" | "7d_sonnet"))
                                 && (window["status"] == "rejected"
@@ -1793,17 +1840,20 @@ impl Observability {
                         }
                     }
                 }
-                let fresh_reset = value["windows"].as_array().is_some_and(|windows| {
-                    windows.iter().any(|window| {
-                        window["used_pct"].as_f64().is_some_and(|used| used < 100.0)
-                            && old["windows"].as_array().is_some_and(|old| {
-                                old.iter().any(|prior| {
-                                    prior["name"] == window["name"]
-                                        && reset_moved(&window["reset_at"], &prior["reset_at"])
+                let fresh_reset = next.pending_resets.is_empty()
+                    && value["windows"].as_array().is_some_and(|windows| {
+                        windows.iter().any(|window| {
+                            window["used_pct"].as_f64().is_some_and(|used| used < 100.0)
+                                && (!matches!(mode, Some(QuotaMerge::CodexPoll { .. }))
+                                    || usage_round::covers_limit(old, window))
+                                && old["windows"].as_array().is_some_and(|old| {
+                                    old.iter().any(|prior| {
+                                        prior["name"] == window["name"]
+                                            && reset_moved(&window["reset_at"], &prior["reset_at"])
+                                    })
                                 })
-                            })
-                    })
-                });
+                        })
+                    });
                 if let (Ok(mut next_signals), Ok(mut prior_signals)) = (
                     serde_json::from_value::<Signals>(value["signals"].clone()),
                     serde_json::from_value::<Signals>(old["signals"].clone()),
@@ -1829,7 +1879,10 @@ impl Observability {
                         prior_signals.serving_from_credits = None;
                         prior_signals.active_limit = None;
                     }
-                    if let Some(QuotaMerge::Removed(cause)) = mode {
+                    if let Some(QuotaMerge::CodexPoll {
+                        cause: Some(cause), ..
+                    }) = mode
+                    {
                         // Retire inherited evidence to unknown, not acceptance.
                         // Explicit incoming fields are merged afterwards.
                         prior_signals.unified_status = None;
@@ -1920,6 +1973,19 @@ impl Observability {
                     && old["paid_serving_observed_at"].as_str().is_some()
                 {
                     value["paid_serving_observed_at"] = old["paid_serving_observed_at"].clone();
+                }
+            }
+            // 잔량 표시는 유지하되 미확인 회차를 새 측정·보호 해제의 근거로 쓰지 않는다.
+            if !next.pending_resets.is_empty()
+                && let Some(windows) = value["windows"].as_array_mut()
+            {
+                for w in windows {
+                    if w["name"]
+                        .as_str()
+                        .is_some_and(|name| next.pending_resets.contains_key(name))
+                    {
+                        w["observed_at"] = serde_json::Value::Null;
+                    }
                 }
             }
             crate::credits::normalize(&mut value["credits"]);
@@ -2464,6 +2530,8 @@ fn snapshot(provider: Provider, h: &HeaderMap, now: DateTime<Utc>) -> Option<Sna
         return None;
     }
     Some(Snapshot {
+        pre_reset_usage: BTreeMap::new(),
+        pending_resets: BTreeMap::new(),
         windows,
         plan,
         credits,
@@ -3161,12 +3229,25 @@ mod tests {
         let pending = obs
             .observe_headers_snapshot(id, Provider::Codex, &h)
             .unwrap();
-        assert!(pending["windows"][0]["used_pct"].is_null());
+        assert_eq!(pending["windows"][0]["used_pct"], 30.);
+        assert!(pending["windows"][0]["observed_at"].is_null());
         assert!(!account.reserve_eligible_at(Some(&pending), Utc::now()));
         assert!(account.reserve_refresh_due(Some(&pending), Utc::now()));
         h.insert("x-codex-primary-used-percent", "1".parse().unwrap());
-        let fresh = obs
-            .observe_headers_snapshot(id, Provider::Codex, &h)
+        obs.observe_headers(id, Provider::Codex, &h);
+        let unconfirmed = obs.quota_snapshot(id).unwrap();
+        assert!(!account.reserve_eligible_at(Some(&unconfirmed), Utc::now()));
+        let sent = Utc::now();
+        let (fresh, _) = obs
+            .observe_codex_poll_reported(
+                id,
+                json!({"windows":[{"name":"5h","used_pct":1.,
+            "observed_at":sent,"reset_at":sent + Duration::hours(5)}],
+            "source":"poll","observed_at":sent}),
+                &BTreeSet::new(),
+                None,
+                0,
+            )
             .unwrap();
         assert!(account.reserve_eligible_at(Some(&fresh), Utc::now()));
     }
@@ -3565,7 +3646,7 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap()
-            .join(".sandbox/observability-tests");
+            .join(".work/observability-tests");
         fs::create_dir_all(&base).unwrap();
         qb_testkit::fixture::tempdir_in(base).unwrap()
     }

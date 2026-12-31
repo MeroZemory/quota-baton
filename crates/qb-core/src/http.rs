@@ -187,7 +187,7 @@ pub(crate) async fn spawn_with_box_registry(
                 }
                 Json(qb_proto::HealthResponse {
                     ok: true,
-                    version: env!("CARGO_PKG_VERSION").into(),
+                    version: crate::BUILD_VERSION.into(),
                     pid: std::process::id(),
                     started_at,
                 })

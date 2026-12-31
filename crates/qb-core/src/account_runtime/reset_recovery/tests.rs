@@ -10,7 +10,7 @@ struct Fixture {
 impl Fixture {
     fn new(provider: Provider) -> Self {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.sandbox/r28-reset-recovery-tests");
+            .join("../../.work/r28-reset-recovery-tests");
         std::fs::create_dir_all(&base).unwrap();
         let home = qb_testkit::fixture::home_in(base).unwrap();
         let store = Arc::new(AccountStore::acquire(home.path()).unwrap());
@@ -263,6 +263,7 @@ async fn r29_same_reset_warning_poll_makes_weekly_held_account_chosen_again() {
                 f.runtime
                     .apply_polled_usage_report(
                         PollUsageReport {
+                            reset_windows: 0,
                             access_token: zeroize::Zeroizing::new(
                                 f.runtime
                                     .store

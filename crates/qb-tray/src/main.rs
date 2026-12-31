@@ -16,7 +16,7 @@ use qb_tray::{parse_state_at, render_png};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "quota-baton-tray", after_long_help = include_str!("../LICENSE-Lucide"))]
+#[command(name = "quota-baton-tray", version = qb_core::BUILD_VERSION, after_long_help = include_str!("../LICENSE-Lucide"))]
 #[command(group(clap::ArgGroup::new("render_mode").args(["render_png", "render_snapshot"])))]
 struct Args {
     /// Render a deterministic review image and exit.

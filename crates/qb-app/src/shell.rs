@@ -62,7 +62,7 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-
 const INSIST: Duration = Duration::from_secs(5);
 
 #[derive(clap::Parser)]
-#[command(name = "quota-baton-app", version)]
+#[command(name = "quota-baton-app", version = qb_core::BUILD_VERSION)]
 struct Args {
     /// Where to open, as the tray writes it.
     #[arg(long, value_parser = |text: &str| Route::parse(text).ok_or("unknown screen"))]
@@ -168,8 +168,17 @@ fn complain(language: UiLanguage, ko: &str, en: &str) {
 }
 
 pub fn main() -> ExitCode {
-    let Ok(args) = <Args as clap::Parser>::try_parse() else {
-        return ExitCode::FAILURE;
+    let args = match <Args as clap::Parser>::try_parse() {
+        Ok(args) => args,
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
+            return if error.print().is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        // 임의의 실행 인자가 진단에 노출되지 않도록 기존 오류 처리를 유지한다.
+        Err(_) => return ExitCode::FAILURE,
     };
     let route = args.route.unwrap_or_else(Route::dashboard);
     let Ok(home) = qb_core::home() else {

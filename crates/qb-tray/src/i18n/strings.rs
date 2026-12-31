@@ -478,7 +478,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("새 대화 받기 켜짐", "Take new conversations: on"),
     ("새 대화 받기", "Take new conversations"),
     ("새 대화 받기 꺼짐", "Take new conversations: off"),
-    ("새 대화 안 받음", "Not accepting new conversations"),
+    ("새 대화 안 받음", "New chats off"),
     (
         "새 대화와 기존 대화의 다음 요청을 이 계정으로 보내지 않습니다. 사용량은 계속 확인합니다.",
         "New conversations and the next requests in existing conversations will skip this account. Usage checks continue.",

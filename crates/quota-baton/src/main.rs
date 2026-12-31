@@ -37,7 +37,7 @@ fn print_stdout(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
 }
 
 #[derive(Parser)]
-#[command(version, about = "로컬 계정 프록시")]
+#[command(version = qb_core::BUILD_VERSION, about = "로컬 계정 프록시")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

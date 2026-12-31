@@ -83,8 +83,10 @@ impl Buffer {
 }
 
 pub(super) struct Prepared {
+    pub(super) original: super::pace::Original,
     tier: &'static str,
     wire: Bytes,
+    alternate: Option<(&'static str, Bytes)>,
 }
 
 // 업로드와 마찬가지로 재전송은 계정과 시한을 다시 확인하는 릴레이에서만 한다.
@@ -104,10 +106,15 @@ pub(super) fn dispatch(
     let Some(tier) = tier else {
         return Ok(original);
     };
-    let ready = prepared.filter(|p| p.tier == tier).ok_or(())?;
-    headers.insert("content-length", ready.wire.len().into());
+    let ready = prepared.ok_or(())?;
+    let wire = if ready.tier == tier {
+        ready.wire
+    } else {
+        ready.alternate.filter(|(t, _)| *t == tier).ok_or(())?.1
+    };
+    headers.insert("content-length", wire.len().into());
     speed::adjust_hint(headers, tier);
-    Ok(send_once(ready.wire))
+    Ok(send_once(wire))
 }
 
 fn rewrite(
@@ -144,6 +151,8 @@ fn rewrite(
     drop(work);
     let reservation = budget.try_reserve(data.capacity())?;
     Some(Prepared {
+        alternate: None,
+        original: super::pace::original(json),
         tier,
         wire: Bytes::from_owner(Buffer {
             data,
@@ -152,11 +161,28 @@ fn rewrite(
     })
 }
 
+impl Prepared {
+    pub(super) fn supports(&self, tier: &str) -> bool {
+        self.tier == tier || self.alternate.as_ref().is_some_and(|(t, _)| *t == tier)
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn prepare(
     body: reqwest::Body,
     encoding: Encoding,
     tier: &'static str,
     budget: Arc<InflightBudget>,
+) -> (reqwest::Body, Option<Prepared>) {
+    prepare_for_dispatch(body, encoding, tier, budget, false).await
+}
+
+pub(super) async fn prepare_for_dispatch(
+    body: reqwest::Body,
+    encoding: Encoding,
+    tier: &'static str,
+    budget: Arc<InflightBudget>,
+    overlap: bool,
 ) -> (reqwest::Body, Option<Prepared>) {
     if matches!(encoding, Encoding::Unsupported) {
         return (body, None);
@@ -177,10 +203,22 @@ pub(super) async fn prepare(
     }
     let original = Bytes::from_owner(original);
     let copy = original.clone();
-    let prepared = crate::boxes::spawn_blocking(move || rewrite(&copy, encoding, tier, &budget))
-        .await
-        .ok()
-        .flatten();
+    let prepared = crate::boxes::spawn_blocking(move || {
+        let mut ready = rewrite(&copy, encoding, tier, &budget)?;
+        // 전송 대기 중 먼저 끝나는 정책이 달라져도 다시 읽거나 전송하지 않는다.
+        if overlap {
+            let other = if tier == "priority" {
+                "default"
+            } else {
+                "priority"
+            };
+            ready.alternate = rewrite(&copy, encoding, other, &budget).map(|p| (other, p.wire));
+        }
+        Some(ready)
+    })
+    .await
+    .ok()
+    .flatten();
     (send_once(original), prepared)
 }
 
@@ -279,6 +317,39 @@ mod tests {
         assert_eq!(budget.used(), fast.len());
         drop(fast);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn speed_http_priority_can_change_before_send() {
+        for (first, last) in [("priority", "default"), ("default", "priority")] {
+            for encoding in [Encoding::Plain, Encoding::Zstd] {
+                let budget = InflightBudget::new(1024 * 1024);
+                let cli = br#"{"model":"m","service_tier":"flex"}"#;
+                let wire = if matches!(encoding, Encoding::Plain) {
+                    cli.to_vec()
+                } else {
+                    zstd::stream::encode_all(&cli[..], 1).unwrap()
+                };
+                let (raw, prepared) =
+                    prepare_for_dispatch(wire.into(), encoding, first, budget.clone(), true).await;
+                let sent =
+                    collect(dispatch(raw, prepared, Some(last), &mut HeaderMap::new()).unwrap())
+                        .await;
+                let decoded = if matches!(encoding, Encoding::Plain) {
+                    sent.to_vec()
+                } else {
+                    zstd::stream::decode_all(&sent[..]).unwrap()
+                };
+                let json = serde_json::from_slice::<serde_json::Value>(&decoded).unwrap();
+                assert_eq!(json["model"], "m");
+                assert_eq!(
+                    json.get("service_tier"),
+                    (last == "priority").then_some(&serde_json::json!("priority"))
+                );
+                drop(sent);
+                assert_eq!(budget.used(), 0);
+            }
+        }
     }
 
     #[tokio::test]

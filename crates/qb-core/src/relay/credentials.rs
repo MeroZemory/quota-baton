@@ -64,7 +64,7 @@ impl ManualRefreshTerminal {
 pub enum ManualRefreshError {
     #[error("CPA가 갱신하는 계정입니다")]
     Linked,
-    #[error("드레인 중인 계정은 갱신할 수 없습니다")]
+    #[error("새 대화 받기를 중단한 계정은 인증을 수동으로 갱신할 수 없습니다")]
     Drain,
     #[error("다시 로그인해야 하는 계정입니다")]
     NeedsRelogin,
@@ -574,7 +574,6 @@ impl TokenGates {
                     for account in accounts {
                         if !is_linked(&account)
                             && !matches!(account.health, Health::NeedsRelogin { .. })
-                            && !account.drain
                         {
                             let _ = this
                                 .refresh_ahead(store.clone(), obs.clone(), account.id)
@@ -805,7 +804,6 @@ impl TokenGates {
                 .map_err(|_| ())?
                 .map_err(|_| ())?;
             if is_linked(&metadata)
-                || metadata.drain
                 || matches!(metadata.health, Health::NeedsRelogin { .. })
                 || !ahead_due(&metadata, chrono::Utc::now())
             {
@@ -867,11 +865,9 @@ impl TokenGates {
         if manual && current.token_meta.refresh_uncertain && trigger != "manual_force" && !due {
             return Err(ManualRefreshError::Uncertain);
         }
-        // Account drain stops proactive/manual work; C6 current-token poll 401
-        // remains allowed. Core lifecycle stop excludes every refresh trigger.
-        if (ahead && (current.drain || !due))
-            || matches!(current.health, Health::NeedsRelogin { .. })
-        {
+        // 새 대화 받기를 중단해도 사전 갱신과 일반 401 처리는 계속한다.
+        // 수동 갱신과 인수는 manual_allowed에서, 코어 종료는 lifecycle에서 막는다.
+        if (ahead && !due) || matches!(current.health, Health::NeedsRelogin { .. }) {
             return Ok(None);
         }
         if clock
@@ -1690,7 +1686,7 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap()
-            .join(".sandbox/r2a-ownership-race");
+            .join(".work/r2a-ownership-race");
         std::fs::create_dir_all(&base).unwrap();
         let root = qb_testkit::fixture::home_in(base).unwrap();
         let store = AccountStore::acquire(root.path()).unwrap();
@@ -1798,7 +1794,7 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap()
-            .join(".sandbox/hardening-fixtures");
+            .join(".work/hardening-fixtures");
         std::fs::create_dir_all(&sandbox).unwrap();
         let root = qb_testkit::fixture::home_in(sandbox).unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);

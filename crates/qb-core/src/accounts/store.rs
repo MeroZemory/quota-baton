@@ -7,7 +7,7 @@ mod takeover_source;
 #[cfg(any(windows, feature = "testkit", test))]
 #[path = "store/takeover_publication.rs"]
 mod takeover_publication;
-use crate::config::{CodexSpeed, CodexSpeedMode};
+use crate::config::{CodexPace, CodexSpeed, CodexSpeedMode};
 pub(crate) use selection::StoreUnavailableEvidence;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +74,32 @@ struct Record {
     takeover_receipt: Option<super::takeover::Receipt>,
 }
 
+#[derive(Default)]
+struct CodexSpeedSettings {
+    manual: BTreeMap<String, CodexSpeed>,
+    pace: CodexPace,
+    // 직전 전송 허가 검사에서 읽은 대상 계정의 메타데이터만 보관한다. 인증 토큰은 포함되지 않는다.
+    admitted: BTreeMap<String, (u64, Account)>,
+}
+
+impl CodexSpeedSettings {
+    fn manual_tier(&self, id: &str, now: i64) -> Option<&'static str> {
+        let speed = self.manual.get(id)?;
+        (now < speed.until).then_some(match speed.mode {
+            CodexSpeedMode::Fast => "priority",
+            CodexSpeedMode::Standard => "default",
+        })
+    }
+
+    fn active_pace(&self, now: i64) -> CodexPace {
+        if now < self.pace.until {
+            self.pace.clone()
+        } else {
+            CodexPace::default()
+        }
+    }
+}
+
 pub struct AccountStore {
     dir: PathBuf,
     protector: crypto::SecretProtector,
@@ -84,7 +110,8 @@ pub struct AccountStore {
     selection: Arc<selection::SelectionOwner>,
     lease: Mutex<Option<Lease>>,
     policies: Mutex<std::collections::BTreeMap<String, crate::config::QuotaPolicy>>,
-    codex_speed: Mutex<BTreeMap<String, CodexSpeed>>,
+    codex_speed: Mutex<CodexSpeedSettings>,
+    pace_revision: AtomicU64,
     writes_stopped: AtomicBool,
 }
 
@@ -147,27 +174,69 @@ impl AccountStore {
         self.dir.parent().expect("account store has a home")
     }
 
+    /// 전송 직전에는 계정 파일을 읽거나 트랜잭션을 기다릴 수 없다.
+    /// 처리 중인 변경의 결과가 불확실하면 이번 요청의 자동 조절을 건너뛴다.
+    pub(crate) fn pace_revision(&self) -> Option<u64> {
+        let _guard = self.gate.try_lock().ok()?;
+        (!self.writes_stopped()).then(|| self.pace_revision.load(Ordering::Acquire))
+    }
+
+    fn invalidate_pace(&self) {
+        self.pace_revision.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn initialize_codex_speed(&self, speeds: &BTreeMap<String, CodexSpeed>) {
+        let mut settings = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
+        self.invalidate_pace();
+        settings.manual.clone_from(speeds);
+    }
+
+    pub(crate) fn initialize_codex_pace(&self, pace: &CodexPace) {
+        let mut settings = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
+        self.invalidate_pace();
+        settings.admitted.clear();
+        settings.pace.clone_from(pace);
+    }
+
+    pub(crate) fn codex_pace(&self) -> CodexPace {
         self.codex_speed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone_from(speeds);
+            .active_pace(chrono::Utc::now().timestamp())
     }
 
-    /// 연결이 유지되는 동안에도 매 요청의 전송 시각으로 만료를 판정한다.
-    pub(crate) fn codex_tier(&self, id: &str, now: i64) -> Option<&'static str> {
+    /// 같은 PATCH의 수동 고정과 전역 정책을 한 번에 읽고 전송 시각으로 만료를 판정한다.
+    pub(crate) fn codex_tier_and_pace(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> (Option<&'static str>, CodexPace) {
         let speeds = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
-        let speed = speeds.get(id)?;
-        (now < speed.until).then_some(match speed.mode {
-            CodexSpeedMode::Fast => "priority",
-            CodexSpeedMode::Standard => "default",
-        })
+        let plan = speeds.active_pace(now);
+        if let Some(tier) = speeds.manual_tier(id, now)
+            && (plan.account_first || !plan.accounts.iter().any(|key| key == id))
+        {
+            return (Some(tier), CodexPace::default());
+        }
+        (None, plan)
+    }
+
+    pub(crate) fn codex_tier(&self, id: &str, now: i64) -> Option<&'static str> {
+        self.codex_tier_and_pace(id, now).0
+    }
+
+    pub(crate) fn fixed_tier(&self, id: &str, now: i64) -> Option<&'static str> {
+        self.codex_speed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .manual_tier(id, now)
     }
 
     pub(crate) fn active_codex_speed(&self, now: i64) -> BTreeMap<String, CodexSpeed> {
         self.codex_speed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .manual
             .iter()
             .filter(|(_, speed)| now < speed.until)
             .map(|(id, speed)| (id.clone(), *speed))
@@ -176,7 +245,8 @@ impl AccountStore {
 
     #[cfg(test)]
     pub(crate) fn set_codex_speed_for_test(&self, id: &str, mode: &str, until: i64) {
-        let mut speeds = self.codex_speed.lock().unwrap();
+        let speeds = &mut self.codex_speed.lock().unwrap().manual;
+        self.invalidate_pace();
         let mode = match mode {
             "fast" => CodexSpeedMode::Fast,
             "standard" => CodexSpeedMode::Standard,
@@ -190,10 +260,9 @@ impl AccountStore {
     }
 
     pub(crate) fn set_quota_policy(&self, id: &str, policy: crate::config::QuotaPolicy) {
-        self.policies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.into(), policy);
+        let mut policies = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        self.invalidate_pace();
+        policies.insert(id.into(), policy);
     }
 
     pub(crate) fn flexible_accounts(&self) -> Vec<String> {
@@ -319,10 +388,10 @@ impl AccountStore {
             .map(|account| account.id.clone())
             .collect::<Vec<_>>();
         let account_defaults = accounts
-            .into_iter()
+            .iter()
             .map(|account| {
                 (
-                    account.id,
+                    account.id.clone(),
                     crate::config::AccountConfig {
                         drain: account.drain,
                         allow_credits: account.allow_credits,
@@ -348,18 +417,31 @@ impl AccountStore {
             if original.as_deref().unwrap_or_default() != updated {
                 self.atomic_write(&self.home().join("config.toml"), updated.as_bytes())?;
             } else {
+                // 디스크와 같은 정책을 다시 적용해도 실행 중인 값은 바뀔 수 있다.
+                self.invalidate_pace();
                 snapshot.revision = settings_live::revision(original.as_deref());
             }
-            // 저장에 성공한 계정만 반영한다. 외부에서 바꾼 다른 설정은 재시작 전까지 유지한다.
-            if !patch.codex_speed.is_empty() {
+            // 이번에 저장한 항목만 바꾼다. 다른 항목의 외부 편집은 재시작 전까지 반영하지 않는다.
+            if !patch.codex_speed.is_empty() || patch.codex_pace.is_some() {
                 let mut speeds = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
                 for (id, change) in &patch.codex_speed {
                     if let Some(speed) = change {
-                        speeds.insert(id.clone(), *speed);
+                        speeds.manual.insert(id.clone(), *speed);
                     } else {
-                        speeds.remove(id);
+                        speeds.manual.remove(id);
                     }
                 }
+                if let Some(pace) = &patch.codex_pace {
+                    speeds.pace.clone_from(pace);
+                }
+                // 속도 변경 직전에 같은 트랜잭션에서 읽은 계정 정보만 사용한다.
+                // 대기 중인 WebSocket의 전송 허가 뒤에는 디스크를 읽지 않는다.
+                let revision = self.pace_revision.load(Ordering::Acquire);
+                speeds.admitted = accounts
+                    .into_iter()
+                    .filter(|a| speeds.pace.accounts.contains(&a.id))
+                    .map(|a| (a.id.clone(), (revision, a)))
+                    .collect();
             }
         }
         apply(&mut snapshot);
@@ -388,6 +470,7 @@ impl AccountStore {
             lease: Mutex::new(Some(lease)),
             policies: Mutex::new(Default::default()),
             codex_speed: Mutex::new(Default::default()),
+            pace_revision: AtomicU64::new(0),
             writes_stopped: AtomicBool::new(false),
         };
         // Validate durable fences before any runtime job can read credentials.
@@ -470,6 +553,10 @@ impl AccountStore {
         if id.is_some_and(|id| self.path(id).is_err()) {
             return;
         }
+        // 계정 삭제와 인수는 파일 교체를 거치지 않는 경로도 있다.
+        if matches!(mutation, BeforeAccountMutation::Retire { .. }) {
+            self.invalidate_pace();
+        }
         self.selection.revoke(id);
         let hook = self
             .pre_mutation
@@ -535,7 +622,23 @@ impl AccountStore {
 
     pub fn load(&self, id: &str) -> Result<Account, StoreError> {
         let _guard = self.transaction()?;
-        self.load_unlocked(id)
+        let account = self.load_unlocked(id)?;
+        let mut speeds = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
+        if chrono::Utc::now().timestamp() < speeds.pace.until
+            && speeds.pace.accounts.iter().any(|key| key == id)
+        {
+            speeds.admitted.insert(
+                id.to_owned(),
+                (self.pace_revision.load(Ordering::Acquire), account.clone()),
+            );
+        }
+        Ok(account)
+    }
+
+    pub(crate) fn pace_account(&self, id: &str, revision: u64) -> Option<Account> {
+        let speeds = self.codex_speed.try_lock().ok()?;
+        let (current, account) = speeds.admitted.get(id)?;
+        (*current == revision).then(|| account.clone())
     }
 
     // Caller holds transaction(); adoption validates before any expiry mutation.
@@ -1731,6 +1834,8 @@ impl AccountStore {
         if self.writes_stopped() {
             return Err(StoreError::LeaseUnavailable);
         }
+        // 상태가 그대로인 계정·토큰 조회와 달리 사용량 보고에 따른 저장도 포함한다.
+        self.invalidate_pace();
         crate::platform::atomic_write_account(&self.dir, destination, bytes)
     }
 }
@@ -2311,6 +2416,7 @@ mod tests {
             lease: Mutex::new(None),
             policies: Mutex::new(Default::default()),
             codex_speed: Mutex::new(Default::default()),
+            pace_revision: AtomicU64::new(0),
             writes_stopped: AtomicBool::new(false),
         };
         // Keep the no-config settings fixtures after native protector setup.
@@ -2500,11 +2606,7 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn codex_speed_live_is_scoped_expires_and_survives_restart() {
-        use crate::settings_live::{SettingsError, SettingsPatch};
-        use serde_json::json;
-
+    fn codex_speed_fixture() -> (tempfile::TempDir, AccountStore, Account, Account, Account) {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/codex-speed-tests");
         fs::create_dir_all(&base).unwrap();
         let home = qb_testkit::fixture::home_in(base).unwrap();
@@ -2522,6 +2624,229 @@ mod tests {
         for account in [&first, &second, &claude] {
             n5a_seed_metadata(&store, account);
         }
+        (home, store, first, second, claude)
+    }
+
+    #[test]
+    fn codex_pace_revision_never_waits_and_distinguishes_reads_from_account_writes() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/codex-speed-tests");
+        fs::create_dir_all(&base).unwrap();
+        let home = qb_testkit::fixture::home_in(base).unwrap();
+        let store = AccountStore::acquire(home.path()).unwrap();
+        let initial = store.pace_revision().unwrap();
+        let account = store
+            .save(
+                &r18_codex_account(),
+                &r18_tokens(serde_json::json!({})),
+                None,
+            )
+            .unwrap();
+        let id = account.id.as_str();
+        let saved = store.pace_revision().unwrap();
+        assert_ne!(saved, initial);
+        {
+            let _guard = store.transaction().unwrap();
+            assert_eq!(store.pace_revision(), None);
+        }
+        store.list().unwrap();
+        store.load(id).unwrap();
+        store.tokens(&account).unwrap();
+        store.live_settings(None, |_| {}).unwrap();
+        store.update_metadata(id, |_| {}).unwrap();
+        assert_eq!(store.pace_revision(), Some(saved));
+
+        store.update_metadata(id, |a| a.drain = true).unwrap();
+        let drained = store.pace_revision().unwrap();
+        assert_ne!(drained, saved);
+        store
+            .update_reserve_settings(id, None, Some(true), Some(20), None, |a| {
+                assert_eq!(store.pace_revision(), None);
+                a.allow_credits = true;
+                a.reserve_5h = 20;
+            })
+            .unwrap();
+        let protected = store.pace_revision().unwrap();
+        assert_ne!(protected, drained);
+        store.delete_account(id).unwrap();
+        assert_ne!(store.pace_revision().unwrap(), protected);
+        store.stop_writes();
+        assert_eq!(store.pace_revision(), None);
+    }
+
+    #[test]
+    fn codex_pace_revision_invalidates_a_live_reapply_even_if_file_bytes_match() {
+        let (_home, store, first, _, _) = codex_speed_fixture();
+        let original = store.live_settings(None, |_| {}).unwrap();
+        let mut patch: crate::settings_live::SettingsPatch = serde_json::from_value(serde_json::json!({
+            "revision":original.revision,
+            "codex_pace":{"mode":"boost","until":Utc::now().timestamp()+600,"slow_fast":false,"accounts":[first.id]}
+        }))
+        .unwrap();
+        let start = store.pace_revision().unwrap();
+        let saved = store.live_settings(Some(&patch), |_| {}).unwrap();
+        assert_ne!(store.pace_revision().unwrap(), start);
+        store.initialize_codex_pace(&CodexPace::default());
+        let before = store.pace_revision().unwrap();
+        patch.revision.clone_from(&saved.revision);
+        let reapplied = store
+            .live_settings(Some(&patch), |_| {
+                assert_eq!(store.pace_revision(), None);
+            })
+            .unwrap();
+        assert_eq!(reapplied.revision, saved.revision);
+        assert_eq!(store.codex_pace(), saved.codex_pace);
+        assert_ne!(store.pace_revision().unwrap(), before);
+    }
+
+    #[test]
+    fn codex_pace_invalid_account_or_deadline_keeps_both_live_and_disk_settings() {
+        use crate::settings_live::{SettingsError, SettingsPatch};
+        use serde_json::json;
+
+        let (_home, store, first, _second, claude) = codex_speed_fixture();
+        let now = Utc::now().timestamp();
+        let until = now + 600;
+        let id = first.id.as_str();
+        let initial = store.live_settings(None, |_| {}).unwrap();
+        for (accounts, end) in [
+            (json!([]), until),
+            (json!([id, id]), until),
+            (json!([id, claude.id]), until),
+            (json!([id, "cx-000000"]), until),
+            (json!([id]), now),
+            (json!([id]), i64::MAX),
+        ] {
+            let patch: SettingsPatch = serde_json::from_value(json!({
+                "revision":initial.revision,
+                "codex_pace":{"mode":"balance","until":end,"slow_fast":true,"accounts":accounts},
+                "codex_speed":{(id):{"mode":"fast","until":until}}
+            }))
+            .unwrap();
+            assert!(matches!(
+                store.live_settings(Some(&patch), |_| panic!()),
+                Err(SettingsError::Invalid)
+            ));
+            assert_eq!(store.codex_pace(), CodexPace::default());
+            assert_eq!(store.codex_tier(id, now), None);
+            assert_eq!(
+                store.live_settings(None, |_| {}).unwrap().revision,
+                initial.revision
+            );
+        }
+    }
+
+    #[test]
+    fn codex_pace_live_preserves_manual_priority_scope_expiry_and_restart() {
+        use crate::{
+            config::{CodexPaceMode, Config},
+            settings_live::{SettingsError, SettingsPatch},
+        };
+        use serde_json::json;
+
+        let (home, store, first, second, _claude) = codex_speed_fixture();
+        let now = Utc::now().timestamp();
+        let id = first.id.as_str();
+        let initial = store.live_settings(None, |_| {}).unwrap();
+        assert_eq!(initial.codex_pace, CodexPace::default());
+        let balance = CodexPace {
+            mode: CodexPaceMode::Balance,
+            until: now + 600,
+            slow_fast: true,
+            account_first: true,
+            accounts: vec![first.id.clone()],
+        };
+        let manual_until = now + 300;
+        let enable: SettingsPatch = serde_json::from_value(json!({
+            "revision":initial.revision, "codex_pace":balance,
+            "codex_speed":{(id):{"mode":"standard","until":manual_until}}
+        }))
+        .unwrap();
+        let saved = store
+            .live_settings(Some(&enable), |snapshot| {
+                assert_eq!(snapshot.codex_pace, balance);
+                assert_eq!(store.codex_pace(), balance);
+                assert_eq!(Config::load(home.path()).unwrap().codex_pace, balance);
+            })
+            .unwrap();
+        assert_eq!(
+            store.codex_tier_and_pace(id, manual_until - 1),
+            (Some("default"), CodexPace::default())
+        );
+        assert_eq!(
+            store.codex_tier_and_pace(id, manual_until),
+            (None, balance.clone())
+        );
+        assert_eq!(
+            store.codex_tier_and_pace(id, balance.until),
+            (None, CodexPace::default())
+        );
+        let unrelated = serde_json::from_value(json!({
+            "revision":saved.revision, "codex_reset_at":now+60, "theme":"dark"
+        }))
+        .unwrap();
+        let changed = store.live_settings(Some(&unrelated), |_| {}).unwrap();
+        assert_eq!(changed.codex_pace, balance);
+        assert_eq!(store.codex_pace(), balance);
+        drop(store);
+
+        let config = Config::load(home.path()).unwrap();
+        let store = AccountStore::acquire(home.path()).unwrap();
+        store.initialize_codex_speed(&config.codex_speed);
+        // 코어가 재시작한 뒤에는 명시적으로 다시 적용할 때까지 저장값만 남는다.
+        assert_eq!(config.codex_pace, balance);
+        assert_eq!(
+            store.live_settings(None, |_| {}).unwrap().codex_pace,
+            balance
+        );
+        assert_eq!(store.codex_pace(), CodexPace::default());
+        assert_eq!(store.codex_tier(id, now), Some("default"));
+        let boost = CodexPace {
+            mode: CodexPaceMode::Boost,
+            until: now + 900,
+            slow_fast: false,
+            account_first: false,
+            accounts: vec![second.id.clone(), first.id.clone()],
+        };
+        let edit = serde_json::from_value(json!({
+            "revision":changed.revision, "codex_pace":boost
+        }))
+        .unwrap();
+        let boosted = store.live_settings(Some(&edit), |_| {}).unwrap();
+        assert_eq!(boosted.codex_pace, boost);
+        assert_eq!(store.codex_pace(), boost);
+        assert_eq!(store.codex_tier(id, now), None);
+        assert_eq!(store.fixed_tier(id, now), Some("default"));
+        assert!(matches!(
+            store.live_settings(Some(&enable), |_| panic!()),
+            Err(SettingsError::Conflict)
+        ));
+        assert_eq!(store.codex_pace(), boost);
+        let clear = serde_json::from_value(json!({
+            "revision":boosted.revision, "codex_pace":CodexPace::default()
+        }))
+        .unwrap();
+        let cleared = store.live_settings(Some(&clear), |_| {}).unwrap();
+        assert_eq!(cleared.codex_pace, CodexPace::default());
+        assert_eq!(store.codex_pace(), CodexPace::default());
+        assert_eq!(
+            Config::load(home.path()).unwrap().codex_pace,
+            CodexPace::default()
+        );
+        assert_eq!(store.codex_tier(id, now), Some("default"));
+        assert_eq!(cleared.codex_reset_at, now + 60);
+        store.initialize_codex_pace(&CodexPace {
+            until: now,
+            ..balance
+        });
+        assert_eq!(store.codex_pace(), CodexPace::default());
+    }
+
+    #[test]
+    fn codex_speed_live_is_scoped_expires_and_survives_restart() {
+        use crate::settings_live::{SettingsError, SettingsPatch};
+        use serde_json::json;
+
+        let (home, store, first, second, claude) = codex_speed_fixture();
         let id = first.id.as_str();
         let now = Utc::now().timestamp();
         let until = now + 600;

@@ -26,6 +26,7 @@ pub(crate) use launch::catalog_assignable;
 mod native_reset;
 pub(crate) mod notices;
 mod outcome;
+mod pace;
 mod paid_fallback;
 mod quota_wait;
 mod reply_tools;
@@ -177,6 +178,7 @@ pub struct RelayState {
     catalog_changed: Notify,
     codex_catalog_version: Arc<catalog_client_version::CatalogClientVersion>,
     catalog_version_changed: Notify,
+    pace: pace::Controller,
     burst: Mutex<crate::burst::BurstTracker>,
     rate_hold_secs: u64,
     rate_hold_max_retries: u32,
@@ -321,7 +323,37 @@ impl RelayState {
                 let excess = burst.set_threshold(threshold, Instant::now());
                 self.observability.update_burst_threshold_warning(excess);
             }
+            let codex_pace = self.store.codex_pace();
+            let now = chrono::Utc::now();
+            let targets = codex_pace
+                .accounts
+                .iter()
+                .map(|id| (id.clone(), self.pace_target(id, &codex_pace, now)))
+                .collect();
+            if patch.is_some_and(|p| p.codex_pace.is_some()) {
+                self.pace.reset(targets);
+            } else {
+                self.pace.check_targets(targets, now.timestamp());
+            }
+            self.check_pace_cycles(&codex_pace, now);
+            let mut codex_pace_status = self.pace.status(&codex_pace);
+            for id in &codex_pace.accounts {
+                if self
+                    .store
+                    .codex_tier(id, chrono::Utc::now().timestamp())
+                    .is_some()
+                    && codex_pace_status
+                        .get(id)
+                        .is_none_or(|reason| reason != "stopped")
+                {
+                    codex_pace_status.insert(id.clone(), "manual".into());
+                }
+            }
             snapshot.runtime = Some(RuntimeSettings {
+                codex_pace_deadlines: self
+                    .pace_deadlines(snapshot.accounts.keys().cloned(), chrono::Utc::now()),
+                codex_pace_status,
+                codex_pace,
                 codex_speed: self
                     .store
                     .active_codex_speed(chrono::Utc::now().timestamp()),
@@ -930,6 +962,8 @@ impl RelayState {
         config.quota.validate()?;
         config.routing_replay.validate()?;
         store.initialize_codex_speed(&config.codex_speed);
+        // 회차와 직전 가속의 증거는 메모리에만 있다. 재시작하면 저장한 계획을 다시 확인한다.
+        store.initialize_codex_pace(&Default::default());
         let client = upstream_client()?;
         let accounts = crate::account_runtime::AccountRuntime::new(
             store.clone(),
@@ -1002,6 +1036,7 @@ impl RelayState {
             rate_hold_max_retries: config.routing.rate_hold_max_retries,
             ws_upgrade_hold_secs: config.routing.ws_upgrade_hold_secs,
             request_timeout_secs: config.routing.request_timeout_secs,
+            pace: pace::Controller::default(),
             burst: Mutex::new(crate::burst::BurstTracker::new(
                 config.tray.burst_new_sessions,
             )),
@@ -3227,13 +3262,30 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
         let mut forced_send = admission.as_ref().is_none_or(|a| a.forced())
             || rate_hold_deadline.is_some_and(|at| Instant::now() >= at);
         // 본문을 읽는 동안에도 실행 권한과 시한이 바뀔 수 있어 최종 검사 전에 준비한다.
+        let manual = speed_encoding
+            .and_then(|_| state.manual_speed(&account.id, chrono::Utc::now().timestamp()));
+        let overlap = speed_encoding.is_some()
+            && state.speed_can_switch(&account.id, chrono::Utc::now().timestamp());
+        let mut proposal = if speed_encoding.is_some() && manual.is_none() {
+            state
+                .pace_proposal(&account.id, request_model.as_deref())
+                .await
+        } else {
+            None
+        };
         let prepared = if let Some(encoding) = speed_encoding
-            && let Some(tier) = state
-                .store
-                .codex_tier(&account.id, chrono::Utc::now().timestamp())
+            && let Some(tier) = manual
+                .or_else(|| proposal.as_ref().map(|p| p.tier))
+                .or_else(|| overlap.then_some("default"))
         {
-            let (original, prepared) =
-                tier_http::prepare(body_to_send, encoding, tier, state.budget.clone()).await;
+            let (original, prepared) = tier_http::prepare_for_dispatch(
+                body_to_send,
+                encoding,
+                tier,
+                state.budget.clone(),
+                overlap,
+            )
+            .await;
             body_to_send = original;
             prepared
         } else {
@@ -3303,10 +3355,15 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                 "전송 전 전체 시간 한도를 초과했습니다.",
             );
         }
-        let tier = speed_encoding.and_then(|_| {
-            state
-                .store
-                .codex_tier(&account.id, chrono::Utc::now().timestamp())
+        let manual_now = speed_encoding
+            .and_then(|_| state.manual_speed(&account.id, chrono::Utc::now().timestamp()));
+        if overlap && manual.is_some() && manual_now.is_none() {
+            proposal = state.prepared_pace(&account.id, request_model.as_deref());
+        }
+        let tier = manual_now.or_else(|| {
+            let p = proposal.as_ref()?;
+            let ready = prepared.as_ref().filter(|body| body.supports(p.tier))?;
+            state.commit_pace(&account.id, p, ready.original)
         });
         body_to_send = match tier_http::dispatch(
             body_to_send,
@@ -3340,6 +3397,22 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
         if let Some(tier) = tier {
             tracing::info!(account = %account.id, tier, "codex speed override http attempt");
         }
+        // 매 전송마다 실제로 밸런스가 올린 요청만 추적한다. 재시도는 새 계정에서 다시 판정한다.
+        let pace_feedback = if manual_now.is_none()
+            && tier.is_some()
+            && let Some(epoch) = proposal.as_ref().and_then(|p| p.feedback_epoch())
+        {
+            let relay = Arc::downgrade(&state);
+            let id = account.id.clone();
+            Some(response::PaceFeedback::new(move |reported| {
+                if let Some(relay) = relay.upgrade() {
+                    relay.pace.feedback(&id, epoch, reported);
+                    tracing::info!(account = %id, requested = "priority", reported, "codex speed feedback http");
+                }
+            }))
+        } else {
+            None
+        };
         let observation_asof = state.bindings.begin_usage_observation_for(&account.id);
         state.accounts.note_own_usage_send(&account.id);
         let sent_at = Instant::now();
@@ -3440,8 +3513,11 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
             );
         }
         let before_commit = !status.is_success() || held.decision == CommitDecision::FirstError;
-        if !before_commit && let Some(commit) = parts.extensions.get::<CommitSignal>() {
-            commit.0.send_replace(true);
+        if !before_commit {
+            completion.http_pace = pace_feedback;
+            if let Some(commit) = parts.extensions.get::<CommitSignal>() {
+                commit.0.send_replace(true);
+            }
         }
         if state.is_draining() {
             // Once admission closes the old owner only finishes byte relay.

@@ -108,16 +108,24 @@ async fn profile_stale_response_preserves_admin_changes_and_midflight_force() {
 }
 
 #[tokio::test]
-async fn profile_tick_fetches_paused_claude_without_usage_and_excludes_needs_relogin_codex() {
+async fn profile_tick_tracks_paused_claude_usage_and_excludes_needs_relogin_and_codex_profiles() {
     let f = Fixture::with_provider(1, Provider::Claude).await;
     let p = &f.relay.quota;
     p.store.update_metadata(&f.ids[0], |a| a.user_state = UserState::Paused).unwrap();
+    f.fake.state.push(ScriptedResponse::json(reqwest::StatusCode::OK,
+        r#"{"five_hour":{"utilization":10,"resets_at":"2099-01-01T00:00:00Z"}}"#));
     f.fake.state.push(profile_reply("default_claude_max_20x"));
     p.tick().await;
-    assert_eq!(f.fake.state.requests().len(), 1);
+    let requests = f.fake.state.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path_and_query, "/api/oauth/usage");
+    assert_eq!(requests[1].path_and_query, "/api/oauth/profile");
+    assert_eq!(p.obs.quota_snapshot(&f.ids[0]).unwrap()["windows"][0]["used_pct"], 10.0);
     assert_eq!(f.account(0).plan.as_deref(), Some("max_20x"));
+    assert_eq!(f.account(0).user_state, UserState::Paused);
+    assert!(!f.account(0).eligible(None));
     p.tick().await;
-    assert_eq!(f.fake.state.requests().len(), 1);
+    assert_eq!(f.fake.state.requests().len(), 2);
     let mut account = f.account(0);
     account.health = Health::NeedsRelogin { reason:"synthetic".into(), since:Utc::now() };
     p.queue_profile(&account);

@@ -131,6 +131,9 @@ pub fn remaining_text(window: &v2::WindowMetric) -> String {
 }
 
 pub(crate) fn reset_time(row: &v2::AccountRow, window: &v2::WindowMetric) -> Option<String> {
+    if window.reset_pending() {
+        return window.reset_text.clone();
+    }
     match window.reset {
         Some(at) if at > row.projected_at => Some(v2::calendar_time(
             at.with_timezone(&chrono::Local),
@@ -1173,11 +1176,14 @@ pub fn row_height(row: &v2::AccountRow, disabled_slot: bool) -> f32 {
         }
 }
 fn subscription_height(row: &v2::AccountRow, p: &Presentation) -> f32 {
-    visible_notes(row)
-        .iter()
+    row_notes(row)
         .map(|text| 6. + paragraph_height(p, text, 328.))
         .sum()
 }
+pub(crate) fn row_notes(row: &v2::AccountRow) -> impl Iterator<Item = &String> {
+    row.intake_note.iter().chain(visible_notes(row))
+}
+
 /// 구독 기간만 알려 주는 날짜는 계정 메뉴에 둔다. 주의 문구가 함께 있으면
 /// 원래 날짜도 표시한다. 남겨 둘 양은 구독 정보 뒤에 붙는 별개 항목이다.
 pub(crate) fn visible_notes(row: &v2::AccountRow) -> &[String] {
@@ -1451,8 +1457,7 @@ fn row_box_with_columns(
         )
     });
     let mut next = line1.bottom;
-    let subscription = visible_notes(row)
-        .iter()
+    let subscription = row_notes(row)
         .map(|text| {
             next += 6.;
             let height = paragraph_height(p, text, 328.);

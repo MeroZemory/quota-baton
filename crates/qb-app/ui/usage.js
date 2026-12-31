@@ -586,7 +586,7 @@
             h("div.provider-now", null, head, providerPaceIndicator(p, history),
                 providerFacts(p, first, usage, quiet && continuity), !quiet && !usage && continuity),
             plot,
-            h("div.provider-guide", null, guide, !quiet && usage && continuity)
+            h("div.provider-guide", null, guide, p.provider === "codex" && QB.codexPace.link(), !quiet && usage && continuity)
         ];
     };
 

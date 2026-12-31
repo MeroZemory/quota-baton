@@ -78,6 +78,7 @@ impl Fixture {
             .accounts
             .apply_polled_usage_report(
                 PollUsageReport {
+                    reset_windows: 0,
                     access_token: zeroize::Zeroizing::new(
                         self.relay
                             .accounts
@@ -120,6 +121,49 @@ fn has_five_hour(snapshot: &Value) -> bool {
         .unwrap()
         .iter()
         .any(|window| window["name"] == "5h")
+}
+
+#[tokio::test]
+async fn usage_round_keeps_native_hold_until_direct_confirmation_and_ignores_late_denial() {
+    let f = Fixture::new().await;
+    let (before, initial) = f.apply(usage("plus", true, true)).await;
+    assert!(before.quota_cooling.is_some());
+    let accounts = &f.relay.accounts;
+    let first_reset = initial["windows"][0]["reset_at"]
+        .as_str()
+        .unwrap()
+        .parse::<DateTime<Utc>>()
+        .unwrap()
+        .timestamp();
+    let report = |used: u32, reset: i64, reached: bool| {
+        json!({
+            "type":"codex.rate_limits","rate_limits":{
+                "primary":{"used_percent":used,"window_minutes":300,"reset_at":reset},
+                "limit_reached":reached, "serving_from_credits":reached
+            }
+        })
+    };
+    accounts
+        .observe_codex_event(&f.id, &report(0, first_reset + 18000, false))
+        .await;
+    let pending = accounts.obs.quota_snapshot(&f.id).unwrap();
+    assert_eq!(pending["signals"]["limit_reached"], true);
+    assert_eq!(pending["windows"][0]["used_pct"], 100.);
+    assert!(pending["windows"][0]["observed_at"].is_null());
+    assert!(f.account().quota_cooling.is_some());
+    assert!(accounts.quota_notices.lock().unwrap().contains_key(&f.id));
+    let mut next = usage("plus", false, true);
+    next["rate_limit"]["primary_window"] = json!({
+        "used_percent":1,"limit_window_seconds":18000,"reset_at":first_reset + 18000
+    });
+    let (ready, confirmed) = f.apply(next).await;
+    assert_eq!(ready.health, Health::Ready);
+    assert!(confirmed["pending_resets"].is_null());
+    accounts
+        .observe_codex_event(&f.id, &report(100, first_reset, true))
+        .await;
+    assert_eq!(accounts.obs.quota_snapshot(&f.id).unwrap(), confirmed);
+    assert_eq!(f.account().health, Health::Ready);
 }
 
 #[tokio::test]
@@ -263,6 +307,7 @@ async fn late_old_request_cannot_override_new_plan_or_ack_end_or_remove_windows(
         .accounts
         .apply_polled_usage_report(
             PollUsageReport {
+                reset_windows: 0,
                 access_token: zeroize::Zeroizing::new("synthetic-r18-usage-old".into()),
                 account,
                 started_at,
@@ -312,6 +357,7 @@ async fn rotated_token_fences_late_usage_even_without_new_plan_timestamp() {
             .accounts
             .apply_polled_usage_report(
                 PollUsageReport {
+                    reset_windows: 0,
                     access_token: zeroize::Zeroizing::new("synthetic-r18-usage-old".into()),
                     account,
                     started_at,
@@ -354,6 +400,7 @@ async fn pre_end_request_completed_after_end_does_not_ack_post_end_check() {
         .accounts
         .apply_polled_usage_report(
             PollUsageReport {
+                reset_windows: 0,
                 access_token: zeroize::Zeroizing::new("synthetic-r18-usage-old".into()),
                 account: f.account(),
                 started_at,
@@ -413,6 +460,7 @@ async fn failed_native_save_then_retry_uses_durable_window_cause_and_preserves_p
             .accounts
             .apply_polled_usage_report(
                 PollUsageReport {
+                    reset_windows: 0,
                     account,
                     access_token: zeroize::Zeroizing::new("synthetic-r18-usage-old".into()),
                     started_at,

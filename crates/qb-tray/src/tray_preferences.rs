@@ -1,7 +1,7 @@
 //! Worker-only, per-home tray preferences and notice memory. No account data is
 //! persisted here: notice memory holds only provider names, opaque digests and
 //! observation and reset times.
-use crate::notices::ExhaustedMemory;
+use crate::notices::{ExhaustedMemory, ReloginMemory};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -133,6 +133,37 @@ fn write_state_file(
     result
 }
 
+// 구버전은 알 수 없는 필드가 있으면 한도 알림 파일 전체를 버린다. 별도 파일을 쓴다.
+const RELOGIN_FILE: &str = "tray-relogin-v1.json";
+
+fn valid_relogin(memory: &ReloginMemory) -> bool {
+    memory.len() <= crate::notices::MAX_ACCOUNT_LIMITS
+        && memory
+            .keys()
+            .all(|key| key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub(crate) fn load_relogin(home: &Path) -> ReloginMemory {
+    read_state_file(home, RELOGIN_FILE, 64 * crate::notices::MAX_ACCOUNT_LIMITS)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(valid_relogin)
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_relogin(home: &Path, memory: &ReloginMemory) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if !valid_relogin(memory) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    write_state_file(
+        home,
+        RELOGIN_FILE,
+        "tray-relogin",
+        &serde_json::to_vec(memory)?,
+        &NEXT,
+    )
+}
+
 const NOTICE_MEMORY: &str = "tray-notices.json";
 
 /// Last announced limit states for providers and accounts, as
@@ -244,6 +275,31 @@ mod tests {
             assert!(!load(home.path()).excluded_expanded);
             assert_eq!(fs::read(&path)?, bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn relogin_file_is_bounded_private_and_independent_of_quota_alerts() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        let mut limits = ExhaustedMemory::default();
+        limits.digests.insert("codex".into(), "c".repeat(32));
+        save_notice_memory(home, limits.clone())?;
+        let path = home.join("state").join(RELOGIN_FILE);
+        assert!(load_relogin(home).is_empty());
+        let memory = ReloginMemory::from([("a".repeat(32), None), ("f".repeat(32), Some(123))]);
+        save_relogin(home, &memory)?;
+        assert_eq!(load_relogin(home), memory);
+        assert!(save_relogin(home, &ReloginMemory::from([("not-an-id".into(), None)])).is_err());
+        assert_eq!(load_relogin(home), memory);
+        for invalid in ["{", r#"{"not-an-id":0}"#] {
+            fs::write(&path, invalid)?;
+            assert!(load_relogin(home).is_empty());
+            assert_eq!(load_notice_memory(home), limits);
+        }
+        save_relogin(home, &ReloginMemory::new())?;
+        assert!(load_relogin(home).is_empty());
+        assert_eq!(load_notice_memory(home), limits);
         Ok(())
     }
 

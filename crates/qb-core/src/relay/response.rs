@@ -19,6 +19,43 @@ use crate::relay::{
     sse_shape,
 };
 
+// 전송 실패, 본문 중단, 관측 한도 초과에도 미확인으로 딱 한 번 마친다.
+pub(super) struct PaceFeedback(Option<Box<dyn FnOnce(&'static str) + Send + Sync>>);
+
+impl PaceFeedback {
+    pub(super) fn new(publish: impl FnOnce(&'static str) + Send + Sync + 'static) -> Self {
+        Self(Some(Box::new(publish)))
+    }
+
+    pub(super) fn report(&mut self, tier: &'static str) {
+        if let Some(publish) = self.0.take() {
+            publish(tier);
+        }
+    }
+}
+
+impl Drop for PaceFeedback {
+    fn drop(&mut self) {
+        self.report("unknown");
+    }
+}
+
+pub(super) fn completed_tier(response: &serde_json::Value, completed_event: bool) -> &'static str {
+    if !response["error"].is_null()
+        || !(response["status"] == "completed"
+            || (completed_event && response.get("status").is_none()))
+    {
+        return "unknown";
+    }
+    match response["service_tier"].as_str() {
+        Some("priority") => "priority",
+        Some("default") => "default",
+        Some("auto") => "auto",
+        Some(_) => "other",
+        None => "unknown",
+    }
+}
+
 struct Chunk {
     bytes: Result<Bytes, io::Error>,
     terminal: Option<(Completion, String)>,
@@ -232,6 +269,12 @@ pub(in crate::relay) fn body(
             }
             let terminal = if observer.terminal() {
                 completion.take().map(|mut completion| {
+                    if let Some(mut feedback) = completion.http_pace.take()
+                        && let Some(tier) =
+                            observer.decoder.as_ref().and_then(|d| d.sink().pace_tier)
+                    {
+                        feedback.report(tier);
+                    }
                     if !observer.accounting_success() {
                         completion.accounting_cancel();
                     }
@@ -271,6 +314,10 @@ fn json_cache_usage(completion: &mut Completion, headers: &HeaderMap, body: Opti
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&decoded)
     {
         observe_json(completion, &value);
+        // JSON은 원래 관측하는 전체 본문이 끝났을 때만 확인한다. 접두부만으로는 부족하다.
+        if let Some(mut feedback) = completion.http_pace.take() {
+            feedback.report(completed_tier(&value, false));
+        }
     }
 }
 
@@ -465,6 +512,7 @@ struct EventSink {
     error_event: Option<Vec<u8>>,
     error_sequence: u64,
     cache_usage: Option<crate::observability::CacheUsage>,
+    pace_tier: Option<&'static str>,
     tools: ReplyTools,
 }
 
@@ -529,6 +577,17 @@ impl EventSink {
                 }
                 self.tools.event(&event);
                 if let Some(kind) = event.get("type").and_then(serde_json::Value::as_str) {
+                    // 같은 청크에 [DONE]까지 와도 첫 완료 이벤트의 판정은 바뀌지 않는다.
+                    if !terminal_before
+                        && !self.failed
+                        && !self.accounting_failed
+                        && matches!(kind, "response.completed" | "response.done")
+                    {
+                        self.pace_tier = Some(completed_tier(
+                            &event["response"],
+                            kind == "response.completed",
+                        ));
+                    }
                     self.terminal |= terminal_kind(kind.as_bytes());
                     self.failed |= kind == "response.failed";
                 }
@@ -727,6 +786,7 @@ impl Decoder {
                     error_event: None,
                     error_sequence: 0,
                     cache_usage: None,
+                    pace_tier: None,
                     tools: ReplyTools::new(),
                 };
                 &EMPTY
@@ -1090,6 +1150,101 @@ mod tests {
                 output
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pace_http_feedback_uses_only_the_completed_response_and_preserves_wire() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/pace-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = qb_testkit::fixture::tempdir_in(base).unwrap();
+        let obs = Arc::new(Observability::new(dir.path(), None).unwrap());
+        for (media, encoding, text, expected) in [
+            (
+                "text/event-stream",
+                "identity",
+                concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"service_tier\":\"priority\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"default\"}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                "default",
+            ),
+            (
+                "text/event-stream",
+                "zstd",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"service_tier\":\"priority\"}}\n\n",
+                "priority",
+            ),
+            (
+                "text/event-stream",
+                "identity",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"incomplete\",\"service_tier\":\"priority\"}}\n\n",
+                "unknown",
+            ),
+            (
+                "text/event-stream",
+                "identity",
+                "data: {\"type\":\"response.created\",\"response\":{\"service_tier\":\"priority\"}}\n\n",
+                "unknown",
+            ),
+            (
+                "application/json",
+                "identity",
+                r#"{"status":"completed","service_tier":"priority"}"#,
+                "priority",
+            ),
+            (
+                "application/json",
+                "gzip",
+                r#"{"status":"completed","service_tier":"default"}"#,
+                "default",
+            ),
+            (
+                "application/json",
+                "identity",
+                r#"{"status":"completed"}"#,
+                "unknown",
+            ),
+            (
+                "application/json",
+                "identity",
+                r#"{"status":"completed","service_tier":"priority"}!"#,
+                "unknown",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", media.parse().unwrap());
+            headers.insert("content-encoding", encoding.parse().unwrap());
+            let wire = Bytes::from(compress(text.as_bytes(), encoding));
+            let cut = wire.len() - 1;
+            let held = HeldResponse {
+                prefix: wire.slice(..cut),
+                remainder: None,
+                stream: Box::pin(futures_util::stream::iter([Ok(wire.slice(cut..))])),
+                terminal: None,
+                decision: CommitDecision::NormalData,
+                complete: false,
+            };
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let mut completion = Completion::new(
+                obs.clone(),
+                &Method::POST,
+                "/v1/responses",
+                Provider::Codex,
+                &HeaderMap::new(),
+            );
+            completion.http_pace = Some(PaceFeedback::new(move |tier| send.send(tier).unwrap()));
+            let output = body(completion, held, StatusCode::OK, &headers, "ok");
+            assert_eq!(
+                axum::body::to_bytes(output, HOLD_LIMIT).await.unwrap(),
+                wire
+            );
+            assert_eq!(
+                receive.await.unwrap(),
+                expected,
+                "{media} {encoding} {text}"
+            );
         }
     }
 

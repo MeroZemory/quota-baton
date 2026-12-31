@@ -115,6 +115,32 @@ pub struct AutomationNotice {
     pub forced: bool,
 }
 
+// 마지막 인증 갱신이 같으면 반복된 무효화 보고와 since 변경은 같은 사건이다.
+pub(crate) type ReloginMemory = BTreeMap<String, Option<i64>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Relogin {
+    key: String,
+    refreshed: Option<i64>,
+}
+
+impl Relogin {
+    fn from_account(a: &crate::client::PresentationAccount) -> Self {
+        Self {
+            key: account_digest(&a.provider, &a.id),
+            refreshed: a
+                .last_refresh_at
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.timestamp_millis()),
+        }
+    }
+
+    fn newer_than(&self, previous: Option<i64>) -> bool {
+        matches!((self.refreshed, previous), (Some(new), Some(old)) if new > old)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Notice {
     pub target: Target,
@@ -123,6 +149,7 @@ pub struct Notice {
     pub text: String,
     queued_at: Duration,
     limit: Option<AccountLimit>,
+    relogin: Option<Relogin>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +176,9 @@ pub struct Controller {
     // 마지막으로 저장에 성공했거나 복원한 기억. 지금 기억과 다르면 저장할 때가 된 것이다.
     exhausted_saved: ExhaustedMemory,
     account_shown: BTreeMap<String, LimitPeriod>,
+    relogin_shown: ReloginMemory,
+    relogin_saved: ReloginMemory,
+    relogin_dispatching: Option<Relogin>,
 }
 
 /// NUL-terminated shell text with no split UTF-16 surrogate pair.
@@ -180,6 +210,9 @@ impl Default for Controller {
             exhausted_dispatching: None,
             exhausted_saved: ExhaustedMemory::default(),
             account_shown: BTreeMap::new(),
+            relogin_shown: ReloginMemory::new(),
+            relogin_saved: ReloginMemory::new(),
+            relogin_dispatching: None,
         }
     }
 }
@@ -265,6 +298,43 @@ impl Controller {
         self.presentation = presentation(Badge::Error, account_count);
     }
 
+    pub fn restore_relogin(&mut self, saved: ReloginMemory) {
+        self.relogin_shown.clone_from(&saved);
+        self.relogin_saved = saved;
+    }
+
+    pub fn relogin_to_save(&self) -> Option<ReloginMemory> {
+        (self.relogin_shown != self.relogin_saved).then(|| self.relogin_shown.clone())
+    }
+
+    pub fn relogin_saved(&mut self, saved: ReloginMemory) {
+        self.relogin_saved = saved;
+    }
+
+    fn reconcile_relogin(&mut self, snapshot: &TraySnapshot) {
+        if self.relogin_shown.is_empty() && self.relogin_dispatching.is_none() {
+            return;
+        }
+        for account in &snapshot.accounts {
+            let current = Relogin::from_account(account);
+            // 누락, 중지, 불명확한 상태는 복구 근거가 아니다.
+            let recovered = account.health["kind"] == "ready";
+            if let Some(previous) = self.relogin_shown.get_mut(&current.key) {
+                if recovered || current.newer_than(*previous) {
+                    self.relogin_shown.remove(&current.key);
+                } else if previous.is_none() {
+                    *previous = current.refreshed;
+                }
+            }
+            // 셸 응답을 기다리는 사이에 복구됐다면 늦은 성공 통지가 새 알림을 막지 않게 한다.
+            if self.relogin_dispatching.as_ref().is_some_and(|old| {
+                old.key == current.key && (recovered || current.newer_than(old.refreshed))
+            }) {
+                self.relogin_dispatching = None;
+            }
+        }
+    }
+
     fn reconcile_limits(&mut self, snapshot: &TraySnapshot, wall: SystemTime) {
         let now = chrono::DateTime::<chrono::Utc>::from(wall).timestamp();
         self.account_shown
@@ -343,6 +413,7 @@ impl Controller {
             self.unavailable(account_count);
             return;
         };
+        self.reconcile_relogin(snapshot);
         self.reconcile_limits(snapshot, wall);
         let mut found = Vec::new();
         let mut exhausted_providers = HashSet::new();
@@ -622,6 +693,24 @@ impl Controller {
             }
         }
         for (signal, message) in found {
+            if signal.kind == Kind::Relogin
+                && let Subject::Account { provider, id } = signal.subject
+                && let Some(account) = snapshot
+                    .accounts
+                    .iter()
+                    .find(|a| a.provider == provider && a.id == id)
+            {
+                let event = Relogin::from_account(account);
+                if !self.relogin_shown.contains_key(&event.key)
+                    && self
+                        .relogin_dispatching
+                        .as_ref()
+                        .is_none_or(|e| e.key != event.key)
+                {
+                    self.enqueue_message(signal, message, elapsed, false, None, Some(event));
+                }
+                continue;
+            }
             if signal.kind == Kind::QuotaExhausted
                 && let Subject::Account { provider, .. } = signal.subject
                 && let Some(state) = exhausted_state.get(provider)
@@ -636,7 +725,7 @@ impl Controller {
                     // 아직 보이지 않은 알림은 최신 내용으로만 바꾼다. 셸에 넘긴 알림은
                     // 다시 넣지 않는다. 셸이 거절하면 다음 읽기에서 다시 넣는다.
                     if queued {
-                        self.enqueue_message(signal, message, elapsed, false, None);
+                        self.enqueue_message(signal, message, elapsed, false, None, None);
                     }
                     self.exhausted_queued
                         .insert(provider.to_owned(), state.clone());
@@ -654,7 +743,7 @@ impl Controller {
                 };
                 // '알렸다'는 실제로 표시할 때(`dispatch`) 확정한다. 표시 전에 버려진
                 // 알림은 다음 읽기에서 다시 대기열에 들어간다.
-                if due && self.enqueue_message(signal, message, elapsed, false, None) {
+                if due && self.enqueue_message(signal, message, elapsed, false, None, None) {
                     self.exhausted_queued
                         .insert(provider.to_owned(), state.clone());
                 }
@@ -701,10 +790,11 @@ impl Controller {
                     elapsed,
                     false,
                     Some(AccountLimit { key, period }),
+                    None,
                 );
                 continue;
             }
-            self.enqueue_message(signal, message, elapsed, true, None);
+            self.enqueue_message(signal, message, elapsed, true, None, None);
         }
     }
 
@@ -730,7 +820,7 @@ impl Controller {
             i18n::text(title).into_owned(),
             i18n::text(text).into_owned(),
         );
-        self.enqueue_message(signal, (title, text), elapsed, true, None);
+        self.enqueue_message(signal, (title, text), elapsed, true, None, None);
     }
 
     /// 트레이를 다시 띄워도 같은 한도 도달을 또 알리지 않도록 이전 기억을 넣는다.
@@ -791,6 +881,7 @@ impl Controller {
         elapsed: Duration,
         throttled: bool,
         limit: Option<AccountLimit>,
+        relogin: Option<Relogin>,
     ) -> bool {
         let notice_target = target(signal);
         if let Some(pending) = self
@@ -799,6 +890,7 @@ impl Controller {
             .find(|pending| pending.target == notice_target && pending.kind == signal.kind)
         {
             pending.limit = limit;
+            pending.relogin = relogin;
             // Debounce governs delivery, not the truth of a still-queued message.
             if pending.title != title || pending.text != text {
                 pending.title = title;
@@ -818,6 +910,7 @@ impl Controller {
             text,
             queued_at: elapsed,
             limit,
+            relogin,
         });
         true
     }
@@ -849,6 +942,7 @@ impl Controller {
                 text: automation.text,
                 queued_at: elapsed,
                 limit: None,
+                relogin: None,
             }
         } else {
             // The independent automation monitor can still report a safety stop
@@ -869,6 +963,7 @@ impl Controller {
             }
             _ => None,
         };
+        self.relogin_dispatching.clone_from(&notice.relogin);
         self.active = Some(notice.clone());
         self.shown_at = Some(elapsed);
         Some(notice)
@@ -878,6 +973,14 @@ impl Controller {
     /// 확정한다. 셸이 거절하면 `finish`만 부르므로 대기 상태가 남아 다음 읽기에서 다시 넣는다.
     pub fn shown(&mut self, notice: &Notice, elapsed: Duration) {
         self.exhausted_dispatching = None;
+        if let Some(event) = self.relogin_dispatching.take()
+            && notice.relogin.as_ref() == Some(&event)
+        {
+            if self.relogin_shown.len() >= MAX_ACCOUNT_LIMITS {
+                self.relogin_shown.pop_first();
+            }
+            self.relogin_shown.insert(event.key, event.refreshed);
+        }
         if let Some(limit) = &notice.limit {
             if self.account_shown.len() >= MAX_ACCOUNT_LIMITS
                 && !self.account_shown.contains_key(&limit.key)
@@ -913,6 +1016,7 @@ impl Controller {
 
     pub fn finish(&mut self) -> Option<Target> {
         self.exhausted_dispatching = None;
+        self.relogin_dispatching = None;
         self.shown_at = None;
         self.active.take().map(|n| n.target)
     }
@@ -1851,6 +1955,121 @@ mod tests {
         );
     }
     #[test]
+    fn relogin_once_until_recovered_even_after_restart() {
+        let stale = snapshot(json!({"kind":"needs_relogin"}), "active", Some(1));
+        let ready = snapshot(json!({"kind":"ready"}), "active", Some(1));
+        let mut c = Controller::default();
+        observe(&mut c, &stale, 0);
+        assert_eq!(c.next(Duration::ZERO).unwrap().kind, Kind::Relogin);
+        c.finish();
+        for t in [1, 1799, 1800, 3600, 86400] {
+            observe(&mut c, &stale, t);
+            assert!(c.next(Duration::from_secs(t)).is_none(), "duplicate at {t}");
+        }
+        let home = tempfile::tempdir().unwrap();
+        crate::tray_preferences::save_relogin(home.path(), &c.relogin_to_save().unwrap()).unwrap();
+        let mut c = Controller::default();
+        c.restore_relogin(crate::tray_preferences::load_relogin(home.path()));
+        observe(&mut c, &stale, 0);
+        assert!(c.next(Duration::ZERO).is_none());
+        observe(&mut c, &ready, 1);
+        observe(&mut c, &stale, 2);
+        assert_eq!(c.next(Duration::from_secs(2)).unwrap().kind, Kind::Relogin);
+        c.finish();
+        observe(&mut c, &ready, 3);
+        observe(&mut c, &stale, 4);
+        assert_eq!(c.next(Duration::from_secs(4)).unwrap().kind, Kind::Relogin);
+    }
+
+    #[test]
+    fn relogin_retry_delivery_and_recovery_during_shell_call() {
+        let stale = snapshot(json!({"kind":"needs_relogin"}), "active", Some(1));
+        let ready = snapshot(json!({"kind":"ready"}), "active", Some(1));
+        let mut c = Controller::default();
+        observe(&mut c, &stale, 0);
+        let first = c.dispatch(Duration::ZERO, || None).unwrap();
+        assert_eq!(first.kind, Kind::Relogin);
+        observe(&mut c, &stale, 1);
+        assert!(c.pending.is_empty());
+        c.finish(); // 셸이 거절했다.
+        assert!(c.relogin_to_save().is_none());
+        observe(&mut c, &stale, 2);
+        let second = c.dispatch(Duration::from_secs(2), || None).unwrap();
+        observe(&mut c, &ready, 3);
+        observe(&mut c, &stale, 4);
+        c.shown(&second, Duration::from_secs(5));
+        c.finish();
+        assert!(c.relogin_to_save().is_none());
+        assert_eq!(c.next(Duration::from_secs(6)).unwrap().kind, Kind::Relogin);
+        assert!(c.relogin_to_save().is_some());
+    }
+
+    #[test]
+    fn relogin_memory_ignores_gaps_and_distinguishes_accounts_and_renewed_login() {
+        let mut stale = snapshot(json!({"kind":"needs_relogin"}), "active", Some(1));
+        stale.accounts[0].last_refresh_at = Some("2026-12-01T00:00:00Z".into());
+        let mut c = Controller::default();
+        observe(&mut c, &stale, 0);
+        assert_eq!(c.next(Duration::ZERO).unwrap().kind, Kind::Relogin);
+        c.finish();
+        let saved = c.relogin_to_save().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("cx-synthetic")
+        );
+        assert_eq!(c.relogin_to_save().as_ref(), Some(&saved));
+        c.relogin_saved(saved);
+        assert!(c.relogin_to_save().is_none());
+        let mut gap = stale.clone();
+        gap.accounts.clear();
+        observe(&mut c, &gap, 2);
+        c.unavailable(0);
+        stale.accounts[0].health["since"] = json!("2026-12-20T00:00:00Z");
+        observe(&mut c, &stale, 3600);
+        assert!(c.next(Duration::from_secs(3600)).is_none());
+        assert_ne!(c.presentation().badge, Badge::Normal);
+        let mut other = stale.accounts[0].clone();
+        other.id = "cx-second".into();
+        stale.accounts.push(other);
+        observe(&mut c, &stale, 3601);
+        assert_eq!(
+            c.next(Duration::from_secs(3601)).unwrap().target,
+            Target::Account("cx-second".into())
+        );
+        c.finish();
+        let mut restarted = Controller::default();
+        restarted.restore_relogin(c.relogin_to_save().unwrap());
+        stale.accounts[0].last_refresh_at = Some("2026-12-21T00:00:00Z".into());
+        observe(&mut restarted, &stale, 0);
+        assert_eq!(
+            restarted.next(Duration::ZERO).unwrap().target,
+            Target::Account("cx-synthetic".into())
+        );
+        restarted.finish();
+        observe(&mut restarted, &stale, 1);
+        assert!(restarted.next(Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn relogin_first_seen_while_muted_is_announced_only_on_first_resume() {
+        let mut s = snapshot(json!({"kind":"needs_relogin"}), "paused", Some(1));
+        let mut c = Controller::default();
+        for (t, state, show) in [
+            (0, "paused", false),
+            (1, "active", true),
+            (2, "disabled", false),
+            (3, "active", false),
+        ] {
+            s.accounts[0].user_state = state.into();
+            observe(&mut c, &s, t);
+            assert_eq!(c.next(Duration::from_secs(t)).is_some(), show);
+            c.finish();
+        }
+    }
+
+    #[test]
     fn hidden_tray_recovers_recent_burst_from_snapshot_once_without_badge_change() {
         let mut c = Controller::default();
         let mut s = snapshot(json!({"kind":"ready"}), "active", Some(1));
@@ -2008,7 +2227,11 @@ mod tests {
                 assert_eq!(c.finish(), None);
             }
             observe(&mut c, &active, 3);
-            assert_eq!(c.next(Duration::from_secs(3)).unwrap().kind, Kind::Relogin);
+            // 알림 제외만으로는 이전 로그인 문제가 해결되지 않는다.
+            assert_eq!(
+                c.next(Duration::from_secs(3)).map(|n| n.kind),
+                (health == "ready").then_some(Kind::Relogin)
+            );
             c.finish();
             observe(&mut c, &active, 4);
             assert!(c.next(Duration::from_secs(4)).is_none());
@@ -2099,7 +2322,8 @@ mod tests {
                 assert!(c.pending.is_empty(), "{expected:?}/{state}");
                 assert!(c.next(Duration::from_secs(1)).is_none());
                 observe(&mut c, &active, 2);
-                assert_eq!(c.next(Duration::from_secs(2)).unwrap().kind, expected);
+                let again = c.next(Duration::from_secs(2)).map(|n| n.kind);
+                assert_eq!(again, (expected != Kind::Relogin).then_some(expected));
                 c.finish();
                 observe(&mut c, &active, 3);
                 assert!(c.next(Duration::from_secs(3)).is_none());

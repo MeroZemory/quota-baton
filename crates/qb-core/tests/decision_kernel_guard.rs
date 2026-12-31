@@ -1571,6 +1571,11 @@ impl Readset {
             ("eligible_at", Object("Account"), [Shape::Optional(s), Scalar]) if **s == Scalar => {
                 Scalar
             }
+            ("health_eligible_at", Object("Account"), [Shape::Optional(s), Scalar])
+                if self.native && **s == Scalar =>
+            {
+                Scalar
+            }
             ("reserve_eligible_at", Object("Account"), [Shape::Optional(s), Scalar])
                 if **s == Object("Quota") =>
             {
@@ -1717,6 +1722,11 @@ const HEALTH_ROOTS: &[(&str, &str, &str)] = &[
     ),
     (
         "Account",
+        "health_eligible_at",
+        "fn health_eligible_at(&self, model: Option<&str>, now: DateTime<Utc>) -> bool",
+    ),
+    (
+        "Account",
         "claude_free_plan",
         "fn claude_free_plan(&self) -> bool",
     ),
@@ -1825,7 +1835,7 @@ fn native_bindings(owner: &'static str, name: &str) -> Vec<(&'static str, Shape)
         "claude_window_applies_to_model" => {
             vec![("window", Scalar.optional()), ("model", Scalar.optional())]
         }
-        "eligible_at" => vec![("model", Scalar.optional()), ("now", Scalar)],
+        "eligible_at" | "health_eligible_at" => vec![("model", Scalar.optional()), ("now", Scalar)],
         "claude_free_plan" => vec![],
         "expire" | "expire_health" => vec![("now", Scalar)],
         "apply_health_signal" => vec![("signal", Object("UsageSnapshot")), ("now", Scalar)],
@@ -2688,6 +2698,10 @@ fn planted_native_fields_patterns_helpers_and_escapes_fail_readset() {
             "if self.label.as_str() == \"unrecorded\" { return false; }",
         ),
         (
+            "pub(crate) fn health_eligible_at(&self, model: Option<&str>, now: DateTime<Utc>) -> bool {",
+            "let _omitted = &self.token_meta;",
+        ),
+        (
             "fn claude_free_plan(&self) -> bool {",
             "let a = self; let _email = &a.email;",
         ),
@@ -2851,12 +2865,16 @@ fn model_window_scalar_behavior_mutation_remains_an_allowed_readset() {
 
 #[test]
 fn free_rule_behavior_fault_remains_an_allowed_readset_mutation() {
-    let needle = "&& !self.claude_free_plan()";
+    let needle = "!self.claude_free_plan()";
+    let (prefix, check) = HEALTH_SOURCE.split_once("fn health_eligible_at(").unwrap();
     assert!(
-        HEALTH_SOURCE.contains(needle),
+        check.split_once('}').unwrap().0.contains(needle),
         "stale Free-rule fault fixture"
     );
-    let fault = HEALTH_SOURCE.replacen(needle, "", 1);
+    let fault = format!(
+        "{prefix}fn health_eligible_at({}",
+        check.replacen(needle, "true", 1)
+    );
     assert_ne!(fault, HEALTH_SOURCE);
     assert_eq!(
         native_readset(&fault, CREDITS_SOURCE, HISTORY_SOURCE),

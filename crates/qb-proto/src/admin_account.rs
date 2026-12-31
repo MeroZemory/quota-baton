@@ -331,6 +331,8 @@ pub struct AdminQuotaCooling {
 #[cfg_attr(any(test, feature = "contract-tests"), serde(deny_unknown_fields))]
 pub struct AdminWindow {
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_pending: bool,
     #[serde(deserialize_with = "required_nullable")]
     pub used_pct: Option<f64>,
     #[serde(deserialize_with = "required_nullable")]

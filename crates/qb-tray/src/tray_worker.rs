@@ -187,6 +187,8 @@ impl Worker {
                 // reached their limit" state is not announced again.
                 let memory = crate::tray_preferences::load_notice_memory(&home);
                 super::notices().lock().unwrap_or_else(|e| e.into_inner()).restore_exhausted(memory);
+                let relogin = crate::tray_preferences::load_relogin(&home);
+                super::notices().lock().unwrap_or_else(|e| e.into_inner()).restore_relogin(relogin);
                 let preferences = crate::tray_preferences::load(&home);
                 let mut session = super::session().lock().unwrap_or_else(|e| e.into_inner());
                 // A late startup read must never replace a choice already made
@@ -247,6 +249,7 @@ impl Worker {
                 }).await;
                 tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
+                super::save_relogin_if_changed();
             });
         })?;
         Ok(Self {

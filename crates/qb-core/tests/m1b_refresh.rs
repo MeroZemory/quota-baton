@@ -32,10 +32,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(linked: bool, expiry_minutes: i64, provider: Provider) -> Self {
-        let sandbox =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.sandbox/m1b-refresh-fixtures");
-        fs::create_dir_all(&sandbox).unwrap();
-        let root = qb_testkit::fixture::tempdir_in(sandbox).unwrap();
+        let base =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.work/m1b-refresh-fixtures");
+        fs::create_dir_all(&base).unwrap();
+        let root = qb_testkit::fixture::tempdir_in(base).unwrap();
         let cpa = root.path().join("synthetic-cpa");
         fs::create_dir(&cpa).unwrap();
         let file = json!({"type":provider.as_str(),"account_id":"synthetic-credential","account_uuid":"synthetic-credential","organization_uuid":"synthetic-org","email":"credential@example.invalid","access_token":"synthetic-access-old","refresh_token":"synthetic-refresh-old","last_refresh":Utc::now()-ChronoDuration::hours(1),"expired":Utc::now()+ChronoDuration::minutes(expiry_minutes)});
@@ -851,10 +851,10 @@ async fn shutdown_retains_lease_on_store_failure_and_persists_on_retry() {
 }
 
 #[tokio::test]
-async fn account_drain_skips_ahead_but_current_poll_401_still_refreshes() {
+async fn account_drain_keeps_the_ahead_deadline_but_current_poll_401_can_refresh_earlier() {
     let _serial = SERIAL.lock().await;
     let f = Fixture::new(false, 60, Provider::Codex);
-    set_lifetime(&f, 100, false);
+    set_lifetime(&f, 250, false);
     let current = f
         .store
         .update_metadata(&f.account.id, |a| a.drain = true)
@@ -882,6 +882,7 @@ async fn account_drain_skips_ahead_but_current_poll_401_still_refreshes() {
     );
     assert_eq!(fake.state.requests().len(), 1);
     gates.shutdown_refreshes().await.unwrap();
+    assert!(f.store.load(&f.account.id).unwrap().drain);
 }
 
 #[tokio::test]
@@ -1410,11 +1411,13 @@ async fn wait_for_refresh_request(fake: &ScriptedUpstream) {
 }
 
 #[tokio::test]
-async fn scheduler_refreshes_disabled_and_paused_owned_accounts_but_not_drain_or_needs_relogin() {
+async fn scheduler_refreshes_owned_and_adopted_accounts_across_user_state_and_drain() {
     let _serial = SERIAL.lock().await;
     for adopted in [false, true] {
-        for state in [UserState::Paused, UserState::Disabled] {
-            for blocked in [0, 1, 2] {
+        for state in [UserState::Active, UserState::Paused, UserState::Disabled] {
+            for (drain, needs_relogin) in
+                [(false, false), (true, false), (true, true), (false, true)]
+            {
                 let f = Fixture::new(adopted, 60, Provider::Codex);
                 set_lifetime(&f, 100, false);
                 if adopted {
@@ -1423,8 +1426,8 @@ async fn scheduler_refreshes_disabled_and_paused_owned_accounts_but_not_drain_or
                 f.store
                     .update_metadata(&f.account.id, |a| {
                         a.user_state = state;
-                        a.drain = blocked == 1;
-                        if blocked == 2 {
+                        a.drain = drain;
+                        if needs_relogin {
                             a.apply_health_signal(
                                 accounts::HealthSignal::TerminalRefresh {
                                     reason: "invalid_grant".into(),
@@ -1440,7 +1443,7 @@ async fn scheduler_refreshes_disabled_and_paused_owned_accounts_but_not_drain_or
                     .gates()
                     .with_token_endpoint(Provider::Codex, fake.url.clone());
                 let task = gates.start_refresh_scheduler(f.store.clone(), f.obs.clone());
-                if blocked == 0 {
+                if !needs_relogin {
                     wait_for_refresh_request(&fake).await;
                 } else {
                     assert!(
@@ -1454,15 +1457,20 @@ async fn scheduler_refreshes_disabled_and_paused_owned_accounts_but_not_drain_or
                 }
                 gates.shutdown_refreshes().await.unwrap();
                 task.await.unwrap();
-                assert_eq!(fake.state.requests().len(), usize::from(blocked == 0));
+                assert_eq!(fake.state.requests().len(), usize::from(!needs_relogin));
                 let current = f.store.load(&f.account.id).unwrap();
                 assert_eq!(current.user_state, state);
+                assert_eq!(current.drain, drain);
+                assert_eq!(
+                    matches!(current.health, Health::NeedsRelogin { .. }),
+                    needs_relogin
+                );
                 assert_eq!(
                     f.store.tokens(&current).unwrap().access_token,
-                    if blocked == 0 {
-                        "synthetic-access-new"
-                    } else {
+                    if needs_relogin {
                         "synthetic-access-old"
+                    } else {
+                        "synthetic-access-new"
                     }
                 );
             }

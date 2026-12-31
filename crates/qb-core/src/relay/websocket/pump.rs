@@ -36,6 +36,7 @@ use crate::{
     observability::{Observability, safe_error_code, safe_identifier},
     relay::launch::DataLaunchError,
     relay::ledger::Completion,
+    relay::response::{PaceFeedback, completed_tier},
     session::Session,
 };
 
@@ -1648,11 +1649,14 @@ fn admit_create(
 struct PhysicalLeg {
     witness: Leg,
     sent: Mutex<Option<PhysicalSent>>,
+    // 쓰기 도중에 이미 종료 이벤트가 왔다면 다음 응답과 연결할 수 없다.
+    pace_interrupted: std::sync::atomic::AtomicBool,
     speed: Option<SpeedSource>,
 }
 
 // 연결에서는 설정을 읽을 곳만 보관한다. 재시도도 CLI 원문과 전송 시점의 설정을 쓴다.
 struct SpeedSource {
+    relay: Option<Arc<crate::relay::RelayState>>,
     store: Arc<crate::accounts::AccountStore>,
     budget: Arc<InflightBudget>,
 }
@@ -1685,8 +1689,11 @@ fn speed_error() -> Message {
 
 impl SpeedSource {
     fn tier(&self, account: &str) -> Option<&'static str> {
-        self.store
-            .codex_tier(account, chrono::Utc::now().timestamp())
+        let now = chrono::Utc::now().timestamp();
+        match &self.relay {
+            Some(relay) => relay.manual_speed(account, now),
+            None => self.store.codex_tier(account, now),
+        }
     }
 
     fn rewrite_create(
@@ -1707,6 +1714,7 @@ impl SpeedSource {
     }
 }
 struct PhysicalSent {
+    pace_feedback: Option<PaceFeedback>,
     requested_tier: Option<&'static str>,
     request: Option<u64>,
     sent: Sent,
@@ -1761,15 +1769,28 @@ impl PhysicalLeg {
         Arc::new(Self {
             witness: Leg::new(&context.account),
             sent: Mutex::new(None),
+            pace_interrupted: Default::default(),
             speed: context
                 .relay
                 .as_ref()
                 .filter(|_| !crate::relay::speed::is_reviewer(&context.headers))
                 .map(|relay| SpeedSource {
+                    relay: Some(relay.clone()),
                     store: relay.store.clone(),
                     budget: context.budget.clone(),
                 }),
         })
+    }
+    // 속도 확인만 끝낸다. 한도 오류의 전송 증거와 원장 귀속은 그대로 둔다.
+    fn unconfirmed_pace(&self) {
+        self.pace_interrupted.store(true, Ordering::Relaxed);
+        let feedback = self
+            .sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|s| s.pace_feedback.take());
+        drop(feedback);
     }
     // created may BIND an ID to an already physically sent write, never retire
     // it. A frame seen before whole-write finish is conservatively unwitnessed:
@@ -1781,6 +1802,7 @@ impl PhysicalLeg {
             return;
         }
         let Ok(Some(id)) = physical_response_id(event) else {
+            self.unconfirmed_pace();
             return;
         };
         let mut slot = self.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -1793,7 +1815,11 @@ impl PhysicalLeg {
         {
             match physical.response_id.as_deref() {
                 None => physical.response_id = Some(id.to_owned()),
-                Some(previous) if previous != id => self.witness.ambiguous(),
+                Some(previous) if previous != id => {
+                    self.witness.ambiguous();
+                    drop(slot);
+                    self.unconfirmed_pace();
+                }
                 _ => {}
             }
         }
@@ -1801,6 +1827,18 @@ impl PhysicalLeg {
     // This uses ONLY an explicit response ID already bound to this physical
     // completion AND its actual physical Sent. No first-sent terminal fallback.
     fn terminal(&self, event: &Value, current: &BTreeMap<u64, CurrentCompletion>) {
+        if matches!(
+            event["type"].as_str(),
+            Some(
+                "response.error"
+                    | "response.incomplete"
+                    | "response.cancelled"
+                    | "response.canceled"
+            )
+        ) {
+            self.unconfirmed_pace();
+            return;
+        }
         if !matches!(
             event["type"].as_str(),
             Some("error" | "response.failed" | "response.done" | "response.completed")
@@ -1808,6 +1846,7 @@ impl PhysicalLeg {
             return;
         }
         let Ok(Some(id)) = physical_response_id(event) else {
+            self.unconfirmed_pace();
             return;
         };
         let mut slot = self.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -1819,22 +1858,29 @@ impl PhysicalLeg {
                         .is_some_and(|active| active.response_id.as_deref() == Some(id))
                 })
         }) {
-            let physical = slot.take().expect("matched physical send");
+            let mut physical = slot.take().expect("matched physical send");
             self.witness.retire(&physical.sent);
             drop(slot);
             if let Some(requested) = physical.requested_tier
-                && event["type"] == "response.completed"
+                && matches!(
+                    event["type"].as_str(),
+                    Some("response.completed" | "response.done")
+                )
             {
                 // 요청과 일치하는 완료 응답에서 확인한 등급만 기록한다.
-                let reported = match event["response"]["service_tier"].as_str() {
-                    Some("priority") => "priority",
-                    Some("default") => "default",
-                    Some("auto") => "auto",
-                    Some(_) => "other",
-                    None => "unknown",
+                let reported = if event["error"].is_null() {
+                    completed_tier(&event["response"], event["type"] == "response.completed")
+                } else {
+                    "unknown"
                 };
+                if let Some(mut feedback) = physical.pace_feedback.take() {
+                    feedback.report(reported);
+                }
                 tracing::info!(account = %physical.snapshot.account, requested, reported, "codex speed completed ws");
             }
+        } else {
+            drop(slot);
+            self.unconfirmed_pace();
         }
     }
     fn quota_candidate(
@@ -1909,7 +1955,7 @@ fn physical_response_id(event: &Value) -> Result<Option<&str>, ()> {
 // while queued at poll_ready. Controls use the original write path directly.
 struct OpaqueSink<S> {
     inner: S,
-    witness: Leg,
+    physical: Arc<PhysicalLeg>,
 }
 impl<S: Sink<Message> + Unpin> Sink<Message> for OpaqueSink<S> {
     type Error = S::Error;
@@ -1920,7 +1966,8 @@ impl<S: Sink<Message> + Unpin> Sink<Message> for OpaqueSink<S> {
         std::pin::Pin::new(&mut self.inner).poll_ready(cx)
     }
     fn start_send(mut self: std::pin::Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
-        self.witness.ambiguous();
+        self.physical.witness.ambiguous();
+        self.physical.unconfirmed_pace();
         std::pin::Pin::new(&mut self.inner).start_send(message)
     }
     fn poll_flush(
@@ -1933,7 +1980,7 @@ impl<S: Sink<Message> + Unpin> Sink<Message> for OpaqueSink<S> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        self.witness.close();
+        self.physical.witness.close();
         std::pin::Pin::new(&mut self.inner).poll_close(cx)
     }
 }
@@ -1953,17 +2000,33 @@ where
     Box::pin(async move {
         if let Some(snapshot) = dispatch {
             let request = delivered.request;
-            let prepared = if let Some(speed) = &physical.speed
-                && let Some(tier) = speed.tier(&snapshot.account)
+            let manual = physical
+                .speed
+                .as_ref()
+                .and_then(|s| s.tier(&snapshot.account));
+            let relay = physical.speed.as_ref().and_then(|s| s.relay.as_ref());
+            let overlap = relay.is_some_and(|r| {
+                r.speed_can_switch(&snapshot.account, chrono::Utc::now().timestamp())
+            });
+            let mut proposal = if manual.is_none()
+                && let Some(relay) = relay
             {
-                let Some(copy) = speed.rewrite_create(tier, &message) else {
+                relay.prepared_pace(&snapshot.account, snapshot.model.as_deref())
+            } else {
+                None
+            };
+            let mut prepared = if let Some(speed) = &physical.speed
+                && let Some(tier) = manual.or_else(|| proposal.as_ref().map(|p| p.tier))
+            {
+                let copy = speed.rewrite_create(tier, &message);
+                if copy.is_none() && manual.is_some() {
                     return (
                         sink,
                         false,
                         speed_blocked(&snapshot.account, tier, delivered),
                     );
-                };
-                Some(copy)
+                }
+                copy
             } else {
                 None
             };
@@ -1974,10 +2037,36 @@ where
                 return (sink, false, delivered);
             }
             // 복사와 쓰기 대기 중 설정이 바뀔 수 있다. 최초 프레임 전송 직전에 다시 판정한다.
-            let requested_tier = physical
+            let manual_now = physical
                 .speed
                 .as_ref()
                 .and_then(|speed| speed.tier(&snapshot.account));
+            if overlap {
+                if manual.is_some() && manual_now.is_none() {
+                    proposal = relay.and_then(|r| {
+                        r.prepared_pace(&snapshot.account, snapshot.model.as_deref())
+                    });
+                }
+                if let Some(tier) = manual_now.or_else(|| proposal.as_ref().map(|p| p.tier))
+                    && prepared.as_ref().is_none_or(|(_, _, ready)| *ready != tier)
+                {
+                    drop(prepared);
+                    prepared = physical
+                        .speed
+                        .as_ref()
+                        .and_then(|speed| speed.rewrite_create(tier, &message));
+                }
+            }
+            let requested_tier = manual_now.or_else(|| {
+                let proposal = proposal.as_ref()?;
+                prepared.as_ref()?;
+                let original = crate::relay::pace::original(match &message {
+                    Message::Text(text) => text.as_bytes(),
+                    Message::Binary(bytes) => bytes,
+                    _ => return None,
+                });
+                relay?.commit_pace(&snapshot.account, proposal, original)
+            });
             let (message, reservation) = match (requested_tier, prepared) {
                 (None, _) => (message, reservation),
                 (Some(tier), Some((body, reserved, ready))) if ready == tier => (body, reserved),
@@ -2004,6 +2093,22 @@ where
                 std::num::NonZeroUsize::new(count).expect("at least one fragment"),
             )
             .with_first_ready();
+            let pace_feedback = if manual_now.is_none()
+                && requested_tier.is_some()
+                && let Some(epoch) = proposal.as_ref().and_then(|p| p.feedback_epoch())
+                && let Some(relay) = relay
+            {
+                let relay = Arc::downgrade(relay);
+                let account = snapshot.account.clone();
+                physical.pace_interrupted.store(false, Ordering::Relaxed);
+                Some(PaceFeedback::new(move |reported| {
+                    if let Some(relay) = relay.upgrade() {
+                        relay.pace.feedback(&account, epoch, reported);
+                    }
+                }))
+            } else {
+                None
+            };
             let (sink, success, delivered) = write(sink, message, reservation, delivered).await;
             let (sink, sent) = sink.finish(success);
             if let Some(sent) = sent {
@@ -2011,12 +2116,17 @@ where
                     tracing::info!(account = %snapshot.account, tier, "codex speed override ws");
                 }
                 *physical.sent.lock().unwrap_or_else(|e| e.into_inner()) = Some(PhysicalSent {
+                    pace_feedback: pace_feedback
+                        .filter(|_| success && !physical.pace_interrupted.load(Ordering::Relaxed)),
                     requested_tier,
                     request,
                     sent,
                     response_id: None,
                     snapshot,
                 });
+            } else {
+                // 전송 중첩 등으로 어느 응답이 어느 요청에 속하는지 알 수 없다.
+                physical.unconfirmed_pace();
             }
             (sink, success, delivered)
         } else if matches!(
@@ -2025,7 +2135,7 @@ where
         ) {
             let sink = OpaqueSink {
                 inner: sink,
-                witness: physical.witness.clone(),
+                physical,
             };
             let (sink, success, delivered) = write(sink, message, reservation, delivered).await;
             (sink.inner, success, delivered)
@@ -2648,6 +2758,7 @@ async fn run_with_read_timeout(
             pending_quota = None;
             quota_replay = None;
             physical.witness.close();
+            physical.unconfirmed_pace();
             launch_preparation = None;
             pending_launch_create = None;
             pending_inspection = None;
@@ -3429,7 +3540,12 @@ async fn run_with_read_timeout(
                                 poll: Box::pin(super::poll_reset::register(relay.clone(), snapshot, deadline)) });
                             continue;
                         }
-                        if let Some(event) = event.as_ref() { physical.terminal(event, &current); }
+                        if let Some(event) = event.as_ref() {
+                            physical.terminal(event, &current);
+                        } else if matches!(message, Message::Text(_) | Message::Binary(_)) {
+                            // 관측 한도를 넘거나 해석할 수 없는 응답은 전송한 그대로 전달한다.
+                            physical.unconfirmed_pace();
+                        }
                         let (reservation, request) = if let Some((reservation, request)) = replayed {
                             (reservation, Some(request))
                         } else {

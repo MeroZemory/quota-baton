@@ -1,3 +1,6 @@
+/// 내부판의 로컬 표시용 버전이다. 외부 HTTP 요청에는 패키지 버전만 쓴다.
+pub const BUILD_VERSION: &str = env!("QB_BUILD_VERSION");
+
 pub mod account_runtime;
 pub mod accounts;
 pub mod admin;

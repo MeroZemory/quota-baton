@@ -310,7 +310,8 @@ The design was independently reviewed (`.sandbox/reviews/D17-review.md`); all si
   - It converts the accounts back to linked, un-retires the files, restores the tasks, and starts CPA through its task. Port 10100 must be free.
   - Accounts adopted without a CPA file stay owned.
 - **Retired copies and CPA backups must never be loaded into CPA again** while quota-baton owns the accounts. A rotated refresh token presented twice is a reuse that can revoke the family (R1 §2, R2 §2, the 10-10 incident).
-- **Owned and adopted accounts refresh ahead regardless of `user_state`**, disabled and paused included. Only `drain` and `needs_relogin` stop refresh. CPA kept disabled accounts alive the same way (D5 evidence).
+- **2026-12-28 수정.** 사용자가 대화를 멈춘 동안에도 외부에서 쓴 한도를 확인할 수 있도록 일시정지 계정의 사용량을 정기 조회한다(C9). 비활성 계정은 사용량을 조회하지 않는다.
+- QB가 직접 등록하거나 인수한 계정은 일시정지·비활성 상태에도 인증을 사전 갱신한다는 기존 결정을 유지한다(D5). 새 대화 받기를 중단해도 기존 대화에는 인증이 필요하므로 계정의 `drain`을 사전 갱신 제외 조건에서 뺀다. 수동 갱신 제한과 `needs_relogin` 처리는 유지한다(C5, C11). 공급자가 이미 취소한 인증은 사전 갱신으로 복구할 수 없다.
 - **A manual refresh** (`POST /accounts/{id}/refresh`, `quota-baton accounts refresh <id>`) makes refresh observable. It uses the same gate as refresh-ahead.
 - **Applying `retire-cpa` changes CPA's auth directory and stops CPA**, so it is a user decision under D9, taken once per `--apply`.
 

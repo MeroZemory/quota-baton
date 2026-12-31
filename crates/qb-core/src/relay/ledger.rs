@@ -93,6 +93,8 @@ pub(in crate::relay) struct Completion {
     pub input_bytes: Arc<AtomicU64>,
     pub selection_cost: Option<u64>,
     pub runtime: Option<Arc<crate::account_runtime::AccountRuntime>>,
+    // 실제 HTTP 전송 한 번의 완료 관측에만 쓴다. 원장에는 저장하지 않는다.
+    pub(super) http_pace: Option<super::response::PaceFeedback>,
     pub failed_access: Option<zeroize::Zeroizing<String>>,
     pub binding: Option<crate::bindings::BindingLease>,
     pub reset_hold_used: bool,
@@ -160,6 +162,7 @@ impl Completion {
             input_bytes: Arc::new(AtomicU64::new(0)),
             selection_cost: None,
             runtime: None,
+            http_pace: None,
             failed_access: None,
             binding: None,
             observability,

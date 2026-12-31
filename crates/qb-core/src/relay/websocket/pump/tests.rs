@@ -1303,6 +1303,139 @@ async fn takeover_drain_delivers_current_response_before_1001() {
     }
 }
 
+fn pending_pace_leg() -> (Arc<PhysicalLeg>, std::sync::mpsc::Receiver<&'static str>) {
+    let witness = Leg::new("test");
+    let (sent, ticket) = witness.start(None, None).unwrap();
+    ticket.flush();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let leg = Arc::new(PhysicalLeg {
+        witness,
+        speed: None,
+        pace_interrupted: Default::default(),
+        sent: std::sync::Mutex::new(Some(PhysicalSent {
+            pace_feedback: Some(PaceFeedback::new(move |tier| {
+                let _ = tx.send(tier);
+            })),
+            requested_tier: Some("priority"),
+            request: None,
+            sent,
+            response_id: None,
+            snapshot: DispatchSnapshot {
+                account: "test".into(),
+                key: None,
+                model: None,
+                pin: None,
+                owner: None,
+                deadline: None,
+            },
+        })),
+    });
+    leg.observe_created(
+        &serde_json::json!({"type":"response.created","response":{"id":"sent"}}),
+        &BTreeMap::new(),
+    );
+    (leg, rx)
+}
+
+#[test]
+fn pace_ws_feedback_requires_a_matching_success_and_reports_once() {
+    use serde_json::json;
+    let valid =
+        json!({"type":"response.completed","response":{"id":"sent","service_tier":"priority"}});
+    for (terminal, expected) in [
+        (valid.clone(), "priority"),
+        (
+            json!({"type":"response.done","response":{"id":"sent","status":"completed","service_tier":"default"}}),
+            "default",
+        ),
+        (
+            json!({"type":"response.completed","response":{"id":"sent","status":"incomplete","service_tier":"priority"}}),
+            "unknown",
+        ),
+        (
+            json!({"type":"response.completed","response":{"id":"sent","error":{},"service_tier":"priority"}}),
+            "unknown",
+        ),
+        (
+            json!({"type":"response.completed","response":{"id":"sent"}}),
+            "unknown",
+        ),
+        (
+            json!({"type":"response.failed","response_id":"sent"}),
+            "unknown",
+        ),
+        (
+            json!({"type":"response.cancelled","response_id":"sent"}),
+            "unknown",
+        ),
+        (json!({"type":"error"}), "unknown"),
+        (
+            json!({"type":"response.completed","response":{"service_tier":"priority"}}),
+            "unknown",
+        ),
+        (
+            json!({"type":"response.completed","response":{"id":"other","service_tier":"priority"}}),
+            "unknown",
+        ),
+        (
+            json!({"type":"response.completed","response_id":"other","response":{"id":"sent","service_tier":"priority"}}),
+            "unknown",
+        ),
+    ] {
+        let (leg, rx) = pending_pace_leg();
+        leg.terminal(&terminal, &BTreeMap::new());
+        assert_eq!(rx.try_recv().unwrap(), expected, "{terminal}");
+        leg.terminal(&valid, &BTreeMap::new());
+        drop(leg);
+        assert!(rx.try_recv().is_err());
+    }
+    let (leg, rx) = pending_pace_leg();
+    drop(leg);
+    assert_eq!(rx.try_recv().unwrap(), "unknown");
+}
+
+#[tokio::test]
+async fn pace_ws_overlap_or_cancel_loses_tier_proof_without_losing_the_frame() {
+    for cancel in [false, true] {
+        let (leg, rx) = pending_pace_leg();
+        let dispatch =
+            (!cancel).then(|| leg.sent.lock().unwrap().as_ref().unwrap().snapshot.copy());
+        let message = Message::text(if cancel {
+            r#"{"type":"response.cancel"}"#
+        } else {
+            r#"{"type":"response.create"}"#
+        });
+        let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Box::pin(futures_util::sink::unfold(
+            tx,
+            |tx, frame: Message| async move {
+                tx.send(frame).unwrap();
+                Ok::<_, std::io::Error>(tx)
+            },
+        ));
+        let budget = InflightBudget::new(256);
+        let (_, success, _) = write_physical(
+            sink,
+            message.clone(),
+            budget.reserve_message(message.len()),
+            Delivered {
+                bytes: message.len(),
+                request: None,
+                terminal: None,
+                completed: false,
+            },
+            leg.clone(),
+            dispatch,
+        )
+        .await;
+        assert!(success);
+        assert_eq!(frames.try_recv().unwrap(), message);
+        assert_eq!(rx.try_recv().unwrap(), "unknown");
+        assert!(leg.witness.quota_candidate().is_none());
+        assert_eq!(budget.used(), 0);
+    }
+}
+
 #[tokio::test]
 async fn speed_ws_refuses_without_copy_budget_and_does_not_send_original() {
     let original = Message::text(r#"{"type":"response.create","service_tier":"priority"}"#);
@@ -1377,7 +1510,9 @@ async fn speed_ws_rechecks_after_copy_and_backpressure_before_first_frame() {
             Arc::new(PhysicalLeg {
                 witness: Leg::new("fake-account"),
                 sent: std::sync::Mutex::new(None),
+                pace_interrupted: Default::default(),
                 speed: Some(SpeedSource {
+                    relay: None,
                     store: store.clone(),
                     budget: budget.clone(),
                 }),
@@ -1951,6 +2086,7 @@ async fn n5b_initial_write_keeps_caller_through_backpressure_then_drop() {
         Arc::new(PhysicalLeg {
             witness: Leg::new("sample-source"),
             sent: std::sync::Mutex::new(None),
+            pace_interrupted: Default::default(),
             speed: None,
         }),
         DispatchSnapshot {
@@ -2234,6 +2370,231 @@ async fn n5b_outer_timer_does_not_cancel_admitted_initial_flush() {
     );
     pair.client.close(None).await.unwrap();
     assert!(matches!(next(&mut pair.peer).await, Message::Close(_)));
+}
+
+#[tokio::test]
+async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_after_release() {
+    use crate::accounts::{Identity, Provider, Tokens};
+    use crate::config::{CodexPace, CodexPaceMode};
+    let pair = pair_with_tracking(
+        Duration::from_secs(60),
+        false,
+        PARSE_LIMIT,
+        UPSTREAM_READ_TIMEOUT,
+        true,
+    )
+    .await;
+    let relay = pair.relay.as_ref().unwrap();
+    let mut a = crate::accounts::health::tests::fixture();
+    a.provider = Provider::Codex;
+    a.identity = Identity::Codex {
+        user_id: None,
+        account_id: "synthetic-ws".into(),
+        email: "ws@example.invalid".into(),
+    };
+    a.id = a.identity.id();
+    a.allow_credits = false;
+    a.drain = false;
+    a.reserve_5h = 0;
+    a.reserve_7d = 0;
+    a.token_meta.expires_at = Some(chrono::Utc::now() + chrono::Duration::days(1));
+    let id = relay
+        .store
+        .save(
+            &a,
+            &Tokens {
+                access_token: "synthetic".into(),
+                refresh_token: "synthetic".into(),
+                id_token: None,
+            },
+            None,
+        )
+        .unwrap()
+        .id;
+    let mut headers = axum::http::HeaderMap::new();
+    for (k, v) in [
+        ("x-codex-secondary-used-percent", "42"),
+        ("x-codex-secondary-window-minutes", "10080"),
+        ("x-codex-secondary-reset-after-seconds", "7200"),
+        ("x-codex-credits-has-credits", "false"),
+        ("x-codex-credits-unlimited", "false"),
+        ("x-codex-credits-balance", "0"),
+    ] {
+        headers.insert(k, v.parse().unwrap());
+    }
+    let now = chrono::Utc::now();
+    for i in 0..4 {
+        relay.observability.dashboard().observe_usage_forecast(
+            &id,
+            "7d",
+            38. + i as f64,
+            Some(now + chrono::Duration::hours(2)),
+            now - chrono::Duration::minutes(40 - i * 10),
+        );
+    }
+    relay
+        .observability
+        .observe_headers_snapshot(&id, Provider::Codex, &headers)
+        .unwrap();
+    let original = Message::text(r#"{"type":"response.create","model":"gpt-6.3-astra"}"#);
+    let budget = InflightBudget::new(4096);
+    for scenario in [
+        "boost",
+        "retry-other",
+        "mixed",
+        "off",
+        "global",
+        "account",
+        "resume_manual",
+        "resume_global",
+        "add_manual",
+    ] {
+        if matches!(scenario, "global" | "account") {
+            relay.store.set_codex_speed_for_test(
+                &id,
+                "standard",
+                chrono::Utc::now().timestamp() + 900,
+            );
+        }
+        let enabled = scenario != "off";
+        let plan = if enabled {
+            CodexPace {
+                mode: if scenario == "mixed" {
+                    CodexPaceMode::Balance
+                } else {
+                    CodexPaceMode::Boost
+                },
+                until: chrono::Utc::now().timestamp() + 600,
+                slow_fast: false,
+                account_first: !matches!(scenario, "global" | "resume_manual"),
+                accounts: vec![id.clone()],
+            }
+        } else {
+            CodexPace::default()
+        };
+        let revision = relay.live_settings(None).unwrap().revision;
+        let patch =
+            serde_json::from_value(serde_json::json!({"revision":revision,"codex_pace":plan}))
+                .unwrap();
+        if scenario != "retry-other" {
+            relay.live_settings(Some(&patch)).unwrap();
+        }
+        relay.store.load(&id).unwrap();
+        let original = if matches!(scenario, "account" | "resume_manual" | "add_manual") {
+            Message::text(
+                r#"{"type":"response.create","model":"gpt-6.3-astra","service_tier":"priority"}"#,
+            )
+        } else {
+            original.clone()
+        };
+        let destination = if scenario == "retry-other" {
+            "cx-abc123"
+        } else {
+            id.as_str()
+        };
+        let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let mut sink = Box::pin(futures_util::sink::unfold(
+            (Some(blocked), tx),
+            |(blocked, tx), frame: Message| async move {
+                if let Some(blocked) = blocked {
+                    blocked.await.unwrap();
+                } else {
+                    tx.send(frame).unwrap();
+                }
+                Ok::<_, std::io::Error>((None, tx))
+            },
+        ));
+        sink.feed(Message::text("hold")).await.unwrap();
+        let mut writer = write_physical(
+            sink,
+            original.clone(),
+            budget.reserve_message(original.len()),
+            Delivered {
+                bytes: original.len(),
+                request: None,
+                terminal: None,
+                completed: false,
+            },
+            Arc::new(PhysicalLeg {
+                witness: Leg::new(destination),
+                sent: Default::default(),
+                pace_interrupted: Default::default(),
+                speed: Some(SpeedSource {
+                    relay: Some(relay.clone()),
+                    store: relay.store.clone(),
+                    budget: budget.clone(),
+                }),
+            }),
+            Some(DispatchSnapshot {
+                account: destination.into(),
+                key: None,
+                model: Some("gpt-6.3-astra".into()),
+                pin: None,
+                owner: None,
+                deadline: None,
+            }),
+        );
+        assert!(futures_util::poll!(writer.as_mut()).is_pending());
+        if scenario == "mixed" {
+            // 같은 계정의 WS 쓰기가 보류된 사이 HTTP가 먼저 전송된다.
+            use crate::relay::tier_http::{Encoding, dispatch, prepare};
+            assert!(budget.used() > original.len());
+            let proposal = relay
+                .pace_proposal(&id, Some("gpt-6.3-astra"))
+                .await
+                .unwrap();
+            let (raw, ready) = prepare(
+                reqwest::Body::from("{}"),
+                Encoding::Plain,
+                proposal.tier,
+                relay.budget.clone(),
+            )
+            .await;
+            let tier = relay.commit_pace(&id, &proposal, ready.as_ref().unwrap().original);
+            let sent = dispatch(raw, ready, tier, &mut axum::http::HeaderMap::new()).unwrap();
+            let bytes = axum::body::to_bytes(axum::body::Body::new(sent), 4096)
+                .await
+                .unwrap();
+            assert_eq!(bytes, r#"{"service_tier":"priority"}"#);
+        }
+        if scenario == "resume_manual" {
+            relay.store.initialize_codex_pace(&CodexPace::default());
+        }
+        if matches!(scenario, "resume_global" | "add_manual") {
+            let revision = relay.live_settings(None).unwrap().revision;
+            let speed = (scenario == "add_manual").then(|| {
+                serde_json::json!({
+                    "mode":"standard","until":chrono::Utc::now().timestamp()+900
+                })
+            });
+            let patch = serde_json::from_value(serde_json::json!({
+                "revision":revision, "codex_speed":{(id.clone()):speed}
+            }))
+            .unwrap();
+            relay.live_settings(Some(&patch)).unwrap();
+        }
+        release.send(()).unwrap();
+        let (_, sent, _) = writer.await;
+        assert!(sent);
+        let wire = frames.try_recv().unwrap();
+        if matches!(scenario, "account" | "resume_manual" | "add_manual") {
+            assert_eq!(
+                wire,
+                Message::text(r#"{"type":"response.create","model":"gpt-6.3-astra"}"#)
+            );
+        } else if matches!(scenario, "boost" | "global" | "resume_global") {
+            assert_eq!(
+                wire,
+                Message::text(
+                    r#"{"type":"response.create","model":"gpt-6.3-astra","service_tier":"priority"}"#
+                )
+            );
+        } else {
+            assert_eq!(wire, original);
+        }
+        assert_eq!(budget.used(), 0);
+    }
 }
 
 async fn waiting_pair(ua: &'static str, read_ms: u64) -> Pair {

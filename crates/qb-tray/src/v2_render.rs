@@ -280,7 +280,7 @@ impl Renderer {
                     }
                 }
             }
-            for line in g::visible_notes(row) {
+            for line in g::row_notes(row) {
                 let mut s = style(12., false, 16.);
                 s.wrap = Wrap::KeepAll;
                 let lines = self
@@ -1495,7 +1495,7 @@ impl Renderer {
             s.wrap = Wrap::KeepAll;
             self.text(target, rect, note, s, p.secondary, alpha)?;
         }
-        for (line, rect) in g::visible_notes(row).iter().zip(&b.subscription) {
+        for (line, rect) in g::row_notes(row).zip(&b.subscription) {
             let mut s = style(12., false, 16.);
             s.wrap = Wrap::KeepAll;
             self.text(target, *rect, line, s, p.secondary, alpha)?;
@@ -2285,6 +2285,8 @@ mod n10_outside_note_render_tests {
             ("free plan", "active", ready.clone(), false),
             ("reserve", "active", ready.clone(), true),
             ("in use", "active", ready.clone(), false),
+            ("drain", "active", ready.clone(), false),
+            ("drain reserve", "active", ready.clone(), true),
             (
                 "account limit",
                 "active",
@@ -2322,6 +2324,7 @@ mod n10_outside_note_render_tests {
                             serde_json::json!({
                                 "id":id, "provider":"claude", "label":"Research", "plan":if *case == "free plan" { "free" } else { "max_20x" },
                                 "user_state":user_state, "health":health, "active_sessions":1,
+                                "drain":case.starts_with("drain"),
                                 "source":{"kind":"oauth"}, "reserve_5h":45, "reserve_blocked":blocked
                             })
                         })
@@ -2354,6 +2357,12 @@ mod n10_outside_note_render_tests {
                         boxes.plan.is_some()
                     );
                     assert!(row.name.starts_with("cl-8a652c"), "{case}: {}", row.name);
+                    if case.starts_with("drain") {
+                        let chip = boxes.chip.expect(case);
+                        assert!(boxes.name.right < chip.left && chip.right <= 280.);
+                        assert_eq!(boxes.subscription.len(), g::row_notes(row).count());
+                        assert_eq!(row.intake_note.is_some(), *case == "drain reserve");
+                    }
                     if width < id {
                         cut.push(format!("{language:?} {case}: {width} of {full}"));
                     }
@@ -2642,8 +2651,7 @@ mod r19_immutable_metrics_tests {
             .flat_map(|s| s.rows.iter().chain(&s.disabled_rows))
         {
             cases.extend(
-                g::visible_notes(row)
-                    .iter()
+                g::row_notes(row)
                     .cloned()
                     .map(|s| (s, 328., 65536., false, true)),
             );

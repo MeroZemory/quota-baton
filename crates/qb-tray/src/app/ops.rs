@@ -121,6 +121,8 @@ pub struct LiveSettings {
     pub gate_weekly_pct: Option<f64>,
     pub gate_weekly_pct_max: Option<f64>,
     pub codex_speed: Option<BTreeMap<String, qb_core::config::CodexSpeed>>,
+    /// 이 필드가 없는 구판 코어에서는 전역 조절을 제공하지 않는다.
+    pub codex_pace: Option<qb_core::config::CodexPace>,
     pub accounts: BTreeMap<String, AccountSettings>,
     pub runtime: Option<qb_core::settings_live::RuntimeSettings>,
 }
@@ -299,6 +301,7 @@ pub enum Op {
     Placement(Placement),
     AccountSpread(AccountSpread),
     AccountSpeed(AccountSpeed),
+    CodexPace(qb_core::config::CodexPace),
     Reserve(Reserve),
     Account(Account),
     AccountDelete(Delete),
@@ -356,6 +359,7 @@ pub fn decode(body: &[u8]) -> Outcome<Request> {
         "placement" => Op::Placement(args(body)?),
         "account_spread" => Op::AccountSpread(args(body)?),
         "account_speed" => Op::AccountSpeed(args(body)?),
+        "codex_pace" => Op::CodexPace(args(body)?),
         "reserve" => Op::Reserve(args(body)?),
         "account" => Op::Account(args(body)?),
         "account_delete" => Op::AccountDelete(args(body)?),
@@ -463,6 +467,22 @@ pub(super) async fn settings(client: &AdminClient, op: &Op, revision: Option<&st
             }
             account_exists(client, &a.id).await?;
             vec![("codex_speed", json!({(a.id.as_str()): a.speed}))]
+        }
+        Op::CodexPace(pace) => {
+            if !pace.accounts.is_empty() {
+                // 현재 등록된 Codex 계정만 한 번 읽어 대조한다. 해제에는 계정이 필요 없다.
+                let snapshot = client.snapshot().await.map_err(read_error)?;
+                let known: std::collections::BTreeSet<_> = snapshot
+                    .accounts
+                    .iter()
+                    .filter(|a| a.provider == qb_proto::admin_account::AdminProvider::Codex)
+                    .map(|a| &a.id)
+                    .collect();
+                if !pace.accounts.iter().all(|id| known.contains(id)) {
+                    return Err(Failure::new("account_not_found"));
+                }
+            }
+            vec![("codex_pace", json!(pace))]
         }
         Op::AccountSpread(a) => {
             account_exists(client, &a.id).await?;

@@ -322,6 +322,44 @@ async fn spawn_wrapper_and_drop_release_listeners() {
 }
 
 #[test]
+fn account_quota_policy_is_known_but_typos_still_warn() {
+    const CHILD: &str = "QB_M0_ACCOUNT_CONFIG_CHILD";
+    if let Some(home) = std::env::var_os(CHILD) {
+        let config = Config::load(std::path::Path::new(&home)).unwrap();
+        assert_eq!(config.accounts.len(), 4);
+        for account in config.accounts.values() {
+            assert!(account.quota_policy.unwrap().soft_5h);
+        }
+        return;
+    }
+
+    // 로깅을 초기화하기 전 실행기가 표준 오류에 출력하는 경고를 검사한다.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.work/tests");
+    fs::create_dir_all(&root).unwrap();
+    let home = qb_testkit::fixture::tempdir_in(root).unwrap();
+    let mut text = String::from("[accounts.sample0]\nquota_polciy = true\n");
+    for i in 0..4 {
+        text.push_str(&format!(
+            "[accounts.sample{i}.quota_policy]\nsoft_5h = true\nsoft_7d = false\nboost_expiry = false\nboost_existing = false\nboost_until = 0\n"
+        ));
+    }
+    write_config(home.path(), &text);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "account_quota_policy_is_known_but_typos_still_warn",
+            "--nocapture",
+        ])
+        .env(CHILD, home.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("unknown_config_key").count(), 1, "{stderr}");
+    assert!(stderr.contains("accounts.<id>.quota_polciy"), "{stderr}");
+}
+
+#[test]
 fn logging_child() {
     let Some(home) = std::env::var_os("QB_M0_LOG_CHILD") else {
         return;

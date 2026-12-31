@@ -199,9 +199,7 @@ fn adjust_speed_hint(
     forwarded: &mut HeaderMap,
 ) {
     if !speed::is_reviewer(original)
-        && let Some(tier) = relay
-            .store
-            .codex_tier(account, chrono::Utc::now().timestamp())
+        && let Some(tier) = relay.manual_speed(account, chrono::Utc::now().timestamp())
     {
         speed::adjust_hint(forwarded, tier);
     }

@@ -206,6 +206,26 @@ fn elapsed() -> std::time::Duration {
     STARTED.get_or_init(Instant::now).elapsed()
 }
 
+// 단일 I/O 작업자에서 최신 상태를 읽고 저장한다. 실패하면 다음 조회에서 재시도한다.
+fn save_relogin_if_changed() {
+    if FIXTURE_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    let pending = notices()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .relogin_to_save();
+    if let Some(memory) = pending
+        && let Ok(home) = qb_core::home()
+        && crate::tray_preferences::save_relogin(&home, &memory).is_ok()
+    {
+        notices()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .relogin_saved(memory);
+    }
+}
+
 fn publish_read(read: super::client::TrayRead) -> Result<()> {
     let now = SystemTime::now();
     let rows = super::client::layout_rows(&read, now)?;
@@ -224,6 +244,7 @@ fn publish_read(read: super::client::TrayRead) -> Result<()> {
         );
         notices.exhausted_memory_to_save()
     };
+    save_relogin_if_changed();
     // Callers are worker tasks, never the UI thread. Memory counts as saved only
     // after a successful write, so a failed write is retried on the next read.
     // Until then a tray restart may announce the unchanged state once more.
@@ -504,6 +525,13 @@ fn flush_notices(hwnd: HWND) {
         let mut notices = notices().lock().unwrap_or_else(|e| e.into_inner());
         if shown {
             notices.shown(&notice, elapsed());
+            drop(notices);
+            if notice.kind == crate::tray_icon::signals::Kind::Relogin
+                && !FIXTURE_MODE.load(Ordering::Relaxed)
+                && let Some(worker) = WORKER.get()
+            {
+                let _ = worker.submit(async { save_relogin_if_changed() });
+            }
         } else {
             notices.finish();
         }
@@ -3064,11 +3092,14 @@ fn focus_tooltip(
     }
     let boxes = scene.row(id)?;
     let mut text = usage_detail(row);
+    if let Some(hint) = row.drain_hint() {
+        text = format!("{hint}\n{text}");
+    }
     for detail in marker_details(boxes) {
         text.push('\n');
         text.push_str(detail);
     }
-    (!text.is_empty()).then_some((text, boxes.forecast.or(boxes.usage)?))
+    (!text.is_empty()).then_some((text, boxes.forecast.or(boxes.usage).or(boxes.chip)?))
 }
 fn hover_pointer(hwnd: HWND, x: f32, y: f32) {
     let Some(frame) = painted_frame(hwnd) else {
@@ -4964,6 +4995,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drain_chip_hover_follows_the_live_toggle() {
+        for drain in [false, true, false] {
+            let view = v2::project(
+                &serde_json::json!({"accounts":[{
+                    "id":"test","provider":"codex","user_state":"active","health":{"kind":"ready"},
+                    "active_sessions":3,"bound_sessions":8,"drain":drain,
+                    "windows":[{"name":"7d","used_pct":40,"reset_at":"2099-01-01T00:00:00Z"}]
+                }]})
+                .to_string(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            let scene = geometry::Scene::build(&view, geometry::Presentation::default(), 900.);
+            let chip = scene.row("test").unwrap().chip.unwrap();
+            let tip = tooltip_content(&view, &scene, chip.right - 4., chip.top + 6.)
+                .unwrap()
+                .0;
+            assert_eq!(tip.contains("이미 연결된 대화"), drain);
+            assert!(tip.contains("3개") && tip.contains("8개"));
+            let focus = HitTarget::Row("test".into());
+            let focused = focus_tooltip(&view, &scene, Some(&focus)).unwrap().0;
+            assert_eq!(focused.contains("이미 연결된 대화"), drain);
+            if drain {
+                assert!(focused.contains(&tip));
+            }
+            assert_eq!(drain_intent(&view, "test"), Some(!drain));
+        }
+    }
     #[test]
     fn stationary_and_focused_tooltips_read_the_latest_snapshot() {
         let build = |used| {

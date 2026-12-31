@@ -272,7 +272,7 @@ The provider boundary keeps credential refresh and quota semantics specific to e
   - The id never changes. `cooling(link_stale)` becomes `ready`, and `auth_failures` and `auth_probe_pending` reset.
   - It is refused while CPA can still refresh the account: the CPA process is running and the file is loadable (`*.json` in CPA's auth dir).
   - From then on the account is owned like an OAuth login. A verify-refresh may run at once; otherwise refresh-ahead runs normally.
-- **Refresh-ahead covers every owned and adopted account**, whatever its `user_state`. `drain` and `needs_relogin` are the only exclusions.
+- 사전 갱신 대상은 QB가 직접 등록하거나 인수한 계정이다. 스케줄러와 갱신 직전 검사 모두 계정의 `user_state`나 `drain`으로 대상을 거르지 않는다. 새 대화 받기를 중단한 계정도 기존 대화에 유효한 인증이 필요하기 때문이다. `linked`와 `needs_relogin`은 제외한다. 수동 갱신과 인수 검증에서는 계속 계정의 `drain`을 확인한다. 코어가 갱신을 중단하거나 후속 코어에 권한을 넘기는 절차는 별도로 적용한다.
 - **retire-cpa and restore-cpa** are part of the cutover tool, with the journal `journal\retire-cpa.json`, resumable per step. D17 gives the order and the safe-stop rule.
   - CPA writes files with truncate-then-write, so a file that fails to parse after the stop is a torn write: adopt from the store and warn.
   - The retired files are renamed `*.json.retired`, because CPA loads and watches only `*.json`.
@@ -343,8 +343,8 @@ Each account keeps a usage snapshot: one entry per window (`5h`, `7d`, and named
 
 **Active polling.** Codex uses `wham/usage`; Claude uses the OAuth usage endpoint, pending verification V5.
 - **When to poll.**
-  - Regularly for active, ready, eligible accounts even when traffic keeps the snapshot fresh. The default interval is 300–330 seconds plus scheduler delay. Stagger the first regular check for accounts with a recent snapshot. A recent placement check also counts as a reading for this periodic trigger.
-  - When the snapshot is older than 10 minutes and the account is a selection candidate or the tray is open.
+  - C9의 정기 조회 대상에는 일시정지 계정도 포함한다. 대화 배정과 같은 요금제·결제·상태 검사를 공유하되, 대화 배정에만 `active`를 요구한다. 기본 조회 간격은 300–330초에 스케줄러 지연을 더한 값이다. 최근 관측값이 있으면 첫 조회 시각을 분산하고, 대화 배정 확인에 쓴 조회도 주기 계산에 반영한다.
+  - 관측값이 없거나 10분 넘게 지났을 때는 정기 조회 대상 또는 대기 중인 활성 계정을 확인한다. 트레이나 이벤트 구독이 열려 있으면 아래의 제외 조건에 걸리지 않는 계정도 확인한다.
   - Every `cooling(quota)` account **at least hourly**, to catch early resets. One really happened on 10-10 (R3 Q2).
   - Immediately before answering C6 row 14 or row 15, for every candidate account.
 - **Limits.** The minimum interval per account is 5 minutes, with jitter and backoff.
@@ -357,6 +357,8 @@ Each account keeps a usage snapshot: one entry per window (`5h`, `7d`, and named
 - **Early reset:** if a poll shows a different `reset_at` and the usage is below 100 %, the account returns to `ready`. This applies the 10-10 watcher lesson.
 
 **Claude plan metadata (R4).** The existing background scheduler separately reads `GET /api/oauth/profile` at startup, after a successful import/adopt, and no more than once per 24 hours otherwise. This metadata read includes paused and disabled Claude accounts; the usage-poll exclusions above remain unchanged. It uses current credentials and the C9 poll-401 path, an honest UA and `anthropic-beta: oauth-2025-04-20`. A separate bounded permit prevents profiles from occupying usage-poll slots. Relay requests never wait for profiles. A daily reservation survives errors and cancellation; explicit lifecycle events coalesce independently of token rotations and metadata writes.
+
+위의 주기는 독립적으로 실행하는 프로필 조회 기준이다. 일시정지 계정도 사용량을 조회하면 그 직후 요금제를 확인한다. 다만 클라이언트 업데이트가 필요하다는 응답을 받았거나 재로그인이 필요해진 경우에는 후속 조회를 건너뛴다.
 
 The profile identity must match the account and organization. A token/generation/source-conditional metadata transaction stores the plan without replacing concurrent edits. Account ledger events include the canonical plan. The shared login/background mapper recognizes `pro`, `max_5x`, `max_20x`, `team`, and `enterprise`; unknown tiers become null with a bounded debug label. The subscription fields and tier aliases are candidate shapes from the R4 brief, pending live verification; the official clients confirms the identity fields only. Max without a known multiplier stays null.
 

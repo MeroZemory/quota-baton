@@ -98,7 +98,8 @@ pub fn state(input: &Inputs<'_>) -> Value {
     json!({
         "now": at(now),
         "data_at": opt(snapshot.data_at),
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": qb_core::BUILD_VERSION,
+        "core_version": snapshot.accounts.raw.version,
         "language": settings.language,
         "theme": settings.theme,
         "revision": settings.revision,
@@ -110,6 +111,7 @@ pub fn state(input: &Inputs<'_>) -> Value {
             "burst_new_sessions": settings.burst_new_sessions,
             "spread_threshold": settings.spread_threshold,
             "codex_reset_at": settings.codex_reset_at,
+            "codex_pace": settings.codex_pace,
             "claude_reset_at": settings.claude_reset_at,
             "gate_weekly_pct": settings.gate_weekly_pct,
             "gate_weekly_pct_max": settings.gate_weekly_pct_max,
@@ -118,11 +120,12 @@ pub fn state(input: &Inputs<'_>) -> Value {
             "burst_new_sessions": r.burst_new_sessions,
             "spread_threshold": r.spread_threshold,
             "codex_reset_at": r.codex_reset_at,
+            "codex_pace": settings.codex_pace.as_ref().map(|_| &r.codex_pace),
             "claude_reset_at": r.claude_reset_at,
             "gate_weekly_pct": r.gate_weekly_pct,
         })),
         // Without a core read there is nothing to compare.
-        "runtime_mismatch": snapshot.data_at.is_some() && runtime_mismatch(settings, &known),
+        "runtime_mismatch": snapshot.data_at.is_some() && runtime_mismatch(settings, &known, now),
         "providers": snapshot.accounts.summaries.iter()
             .map(|s| provider(s, &rows, &usage, now)).collect::<Vec<_>>(),
         "accounts": rows.iter().map(|r| account(r, input, &known, now)).collect::<Vec<_>>(),
@@ -155,11 +158,20 @@ pub fn state(input: &Inputs<'_>) -> Value {
 }
 
 /// Saved settings that the running core has not taken over.
-fn runtime_mismatch(settings: &LiveSettings, accounts: &[&str]) -> bool {
+fn runtime_mismatch(settings: &LiveSettings, accounts: &[&str], now: DateTime<Utc>) -> bool {
     settings.runtime.as_ref().is_none_or(|runtime| {
         runtime.burst_new_sessions != settings.burst_new_sessions
             || runtime.spread_threshold != settings.spread_threshold
             || runtime.codex_reset_at != settings.codex_reset_at
+            || settings.codex_pace.as_ref().is_some_and(|saved| {
+                // 지난 시한은 디스크에 남지만 실행 중인 조절은 꺼진다.
+                if saved.until <= now.timestamp() {
+                    runtime.codex_pace.mode != qb_core::config::CodexPaceMode::Off
+                        && runtime.codex_pace.until > now.timestamp()
+                } else {
+                    &runtime.codex_pace != saved
+                }
+            })
             || runtime.claude_reset_at != settings.claude_reset_at
             || runtime.gate_weekly_pct != settings.gate_weekly_pct
             || accounts.iter().any(|id| {
@@ -265,7 +277,8 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
         "state_until": opt(until),
         "next_account": next,
         "windows": row.windows.iter().filter(|w| w.account_scoped || w.remaining.is_some()).map(|w| {
-            let f = forecast.windows.iter().find(|f| f.name == w.raw.name);
+            let pending = w.reset_pending();
+            let f = forecast.windows.iter().find(|f| !pending && f.name == w.raw.name);
             json!({
                 "name": w.raw.name,
                 "label": w.label,
@@ -273,8 +286,9 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
                 "remaining_pct": w.remaining,
                 "below_one_pct": v2::below_one_percent(w),
                 "reset_at": opt(w.reset),
-                "observed_at": stamp(w.raw.observed_at.as_deref().or(a.observed_at.as_deref())),
-                "stale": relogin || w.remaining.is_none(),
+                "reset_pending": pending,
+                "observed_at": if pending { Value::Null } else { stamp(w.raw.observed_at.as_deref().or(a.observed_at.as_deref())) },
+                "stale": pending || relogin || w.remaining.is_none(),
                 "pace_pct": w.pace_remaining(now).map(|v| percent(f64::from(v) * 100.)),
                 "expiry_marks": marks(row, w, now),
                 "goal_pct": w.goal.as_ref().map(|g| percent(f64::from(g.fraction) * 100.)),
@@ -305,6 +319,7 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
         "waiting_requests": a.pacing.waiting,
         "pacing_until": stamp(a.pacing.backoff_until.as_deref()),
         "credits": (a.provider == "codex").then(|| json!({
+            "has_credits": a.credits.as_ref().and_then(|c| c.has_credits),
             "balance": a.credits.as_ref().and_then(|c| c.balance.as_ref()),
             "unlimited": a.credits.as_ref().and_then(|c| c.unlimited),
             "per_hour": a.recent_credits_per_hour,
@@ -340,6 +355,15 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
     {
         detail["speed_supported"] = json!(true);
         detail["speed"] = json!(runtime.codex_speed.get(&a.id));
+    }
+    if a.provider == "codex"
+        && input.settings.codex_pace.is_some()
+        && let Some(runtime) = runtime
+    {
+        let status = runtime.codex_pace_status.get(&a.id).map(String::as_str);
+        detail["pace_status"] = json!(code(status));
+        // 0은 리셋권 마감을 확인할 수 없는 경우다. 별도 마감이 없는 계정은 null이다.
+        detail["pace_deadline"] = json!(runtime.codex_pace_deadlines.get(&a.id));
     }
     detail
 }

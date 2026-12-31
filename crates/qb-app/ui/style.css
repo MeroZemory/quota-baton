@@ -384,3 +384,62 @@ main:has(>.split .provs){container:account-summary / inline-size}
 }
 .lost .reset-plan,.lost .reset-count,.lost .reset-edit{display:none}
 .reset-preview{display:grid;gap:.15rem}.reset-preview:empty{display:none}
+
+/* 전역 조절은 기존 설정 행 안에 두고 선택한 계정의 고정과 마지막 판정을 붙여 읽는다. */
+#s-pace .v{gap:.25rem}
+#s-pace :is(.choices,.btn,.inline,.v,.pace-account>span),.speed-control .choices{min-width:0;max-width:100%}
+#s-pace :is(.choices button,.btn),.speed-control :is(.choices button,.btn){white-space:normal;overflow-wrap:anywhere}
+#s-pace :is(.choices button,.toggle,.btn),.speed-control .choices button{min-height:2rem}
+#s-pace .choices [aria-pressed=true],.speed-control .choices [aria-pressed=true]{border-color:var(--use)}
+#s-pace .choices button:hover,.speed-control .choices button:hover{border-color:var(--accent)}
+#s-pace .note{max-width:65ch}
+#s-pace input[type=datetime-local]{min-width:0;border-color:var(--field)}
+.pace-scope{width:100%;display:grid;gap:.375rem;grid-template-columns:minmax(0,1fr)}
+.pace-scope>.inline{justify-content:space-between}
+.pace-accounts{overflow:auto;scroll-padding-block:.25rem}
+.pace-accounts:has(>:nth-child(7)){max-height:19rem}
+.pace-account{display:grid;grid-template-columns:1.125rem minmax(0,1fr);align-items:start;gap:.625rem;
+    padding:.5rem .25rem;border-top:1px solid var(--line);cursor:pointer;overflow-wrap:anywhere}
+.pace-account:hover,.pace-account:focus-within{background:var(--side)}
+.pace-account:has(:disabled){color:var(--soft);cursor:default}
+.pace-account input{width:1rem;height:1rem;margin:.125rem 0 0;accent-color:var(--accent);cursor:inherit}
+.pace-account small{display:block}
+.pace-limit{color:var(--warn-t)}
+.pace-identity,.pace-identity .name{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 .5rem}
+.pace-identity .name :is(b,.nhead,.ntail,.tag){white-space:normal;overflow-wrap:anywhere;max-width:100%}
+.pace-identity .name b:has(.ntail){display:inline}
+.pace-actions{margin-top:.375rem}
+.pace-actions .effect{margin-top:0}
+.pace-link.link{overflow-wrap:anywhere}
+.pace-end-preview{display:none}
+/* 글자 확대 시 열 너비도 실제 본문에 맞춘다. 고정 폭 열이 날짜 필드를 밀지 않게 한다. */
+.page.settings{container:settings / inline-size}
+@container settings (width < 55rem){
+    .settings .sec,.settings .row{grid-template-columns:minmax(0,1fr)}
+    .settings .sec>*,.settings .sec>h3{grid-column:1;grid-row:auto}
+    .settings .preview{margin-left:0;max-width:100%;overflow:auto}
+}
+@container settings (width < 23rem){
+    .settings :is(.inline,.choices,.preview,.btn,.choices button){min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+    .settings .choices{flex-wrap:wrap}
+    .settings .preview{width:100%}
+    .settings .pline.inline-text .bar{min-width:2rem}
+}
+@container settings (width < 14rem){
+    .pace-end-preview:not(:empty){display:block}
+}
+@media (max-width:639px){
+    /* 일부 계정만 중지된 긴 알림도 창 안에서 읽고 닫을 수 있게 한다. */
+    body:has(#s-pace) #notice:has(.bad){width:100%;container:pace-notice / inline-size}
+    body:has(#s-pace) #notice .bad>span{min-width:0;max-height:calc(100vh - 6rem);overflow:auto;overflow-wrap:anywhere}
+    #s-pace,#s-pace :is(button,input){scroll-margin-top:6rem}
+    #s-pace .v>.inline{width:100%}
+    .pace-accounts:has(>:nth-child(7)){max-height:none}
+}
+@container pace-notice (width < 14rem){
+    #notice .bad{display:grid;grid-template-columns:1fr auto;gap:.25rem;padding:.375rem .5rem}
+    #notice .bad>span{grid-row:2;grid-column:1/-1}
+}
+@media (pointer:coarse){
+    #s-pace :is(.choices button,.toggle,.btn,.pace-account),.pace-link.link,.speed-control .choices button{min-height:2.75rem}
+}

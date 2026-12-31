@@ -405,7 +405,7 @@ impl std::fmt::Display for AdminVersionMismatch {
         write!(
             f,
             "CLI와 코어의 관리 API 버전이 맞지 않습니다 (CLI {}, 코어 {}). 같은 버전으로 업데이트해 주세요.",
-            env!("CARGO_PKG_VERSION"),
+            qb_core::BUILD_VERSION,
             self.0
         )
     }
@@ -552,7 +552,7 @@ pub(crate) fn account_error_message(bytes: &[u8]) -> &'static str {
         Some("not_found") => "계정을 찾을 수 없습니다.",
         Some("linked") => "CPA가 갱신하는 계정입니다.",
         Some("not_linked") => "CPA 연결 계정만 소유권을 이전할 수 있습니다.",
-        Some("drain") => "드레인 중인 계정은 갱신할 수 없습니다.",
+        Some("drain") => "새 대화 받기를 중단한 계정은 인증을 수동으로 갱신할 수 없습니다.",
         Some("needs_relogin") => "다시 로그인해야 하는 계정입니다.",
         Some("uncertain") => {
             "이전 갱신 결과가 불확실합니다. 확인 후 --force로 한 번 시도해 주세요."
@@ -3049,7 +3049,10 @@ mod r15_account_error_reader_tests {
             ("not_found", "계정을 찾을 수 없습니다."),
             ("linked", "CPA가 갱신하는 계정입니다."),
             ("not_linked", "CPA 연결 계정만 소유권을 이전할 수 있습니다."),
-            ("drain", "드레인 중인 계정은 갱신할 수 없습니다."),
+            (
+                "drain",
+                "새 대화 받기를 중단한 계정은 인증을 수동으로 갱신할 수 없습니다.",
+            ),
             ("needs_relogin", "다시 로그인해야 하는 계정입니다."),
             (
                 "uncertain",

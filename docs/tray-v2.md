@@ -164,10 +164,11 @@ Derive one display state per active or paused account. The first matching row wi
 | 7 | `user_state=paused` | 일시정지 (off) | paused | none |
 | 8 | `cooling` with reason `quota`, scope `account` | 한도 도달 (off) | waiting | none |
 | 9 | `cooling` with reason `auth` (probe pending) | 인증 확인 대기 (off) | waiting | yes |
-| 10 | `active_sessions > 0` | 사용 중 (use) | in-use | none, or pacing (§6.5) |
+| 10 | `active_sessions > 0` | `drain=true`이면 새 대화 안 받음, 그 외에는 사용 중 (use) | in-use | none, or pacing (§6.5) |
 | 11 | `drain=true` | 새 대화 안 받음 (off) | ready | none |
 | 12 | otherwise (ready, idle) | **no chip** | ready | none, or pacing |
 
+- **새 대화 받기.** 새 대화를 받지 않아도 기존 대화의 활동이 있으면 사용 중 그룹과 위치를 유지한다. 상태 표시에 마우스를 올리면 기존 대화에 대한 설명과 최근 활동·연결 수를 함께 보여 준다. 한도·결제 등 우선 경고가 있으면 그 아래에 수신 설정을 별도로 표시한다. 전체 일시정지와 배정 제외 행은 기존 사유를 우선한다.
 - **Reserve reached (D41).** When `reserve_blocked=true` and the row would be 10, 11 or 12 (in use, draining or idle), the chip is 예약분 도달 / Reserve reached (warn) and the reserve line under the name starts with 새 요청 안 받음 / No new requests instead of 새 요청 중단 기준 / New request cutoff; the group is unchanged. The chip stays short so the account name fits beside it. Rows 1–9 keep their own chip: an error, credit, pause, limit or auth chip says more than the reserve. On a usage bar whose account window has an enabled reserve (`reserve_5h` for windows up to five hours, `reserve_7d` otherwise; model windows have none), draw a reserve tick at the reserve's remaining percentage: the pace marker's shape (a 2 DIP tick with a dark 1 DIP outline, 3 DIP above and below the bar) filled with warn-text instead of white, so it shows on the track and on every fill. The pace marker is drawn after it. Colour the bar at least Low once remaining is at or below the reserve.
 - **Snapshots.** `quota-baton debug snapshot` keeps `reserve_5h`, `reserve_7d` and `reserve_blocked` for each account, so `--render-snapshot` shows the chip and the ticks.
 - **Model-scoped coolings.** They never produce a chip. They appear only in the menu info block.

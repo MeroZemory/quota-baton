@@ -183,6 +183,10 @@ mod r26_reset_credit_tests {
         }
         let (first, last) = UsagePoller::runout_bounds(&a, &split_quota, &split, now).unwrap();
         assert!(first > 7200 && last < 14400);
+        assert_eq!(
+            UsagePoller::pace_windows(&a, &split_quota, &split, now),
+            Some(((first, last), true))
+        );
         split
             .windows
             .iter_mut()
@@ -230,6 +234,48 @@ mod r26_reset_credit_tests {
         forecast.windows[0].used_pct = 80.0;
         forecast.windows[1].recent_pct_per_hour = None;
         assert_eq!(UsagePoller::runout_bounds(&a, &quota, &forecast, now), None);
+    }
+
+    #[tokio::test]
+    async fn pace_does_not_follow_another_grant_with_the_same_expiry_or_spend_either() {
+        let f = Fixture::new(1).await;
+        assert_loopback(&f);
+        let id = &f.ids[0];
+        let q = &f.relay.quota;
+        q.store.set_quota_policy(
+            id,
+            crate::config::QuotaPolicy {
+                boost_expiry: true,
+                ..Default::default()
+            },
+        );
+        let end = Utc::now().timestamp() + 3600;
+        let expiry = DateTime::from_timestamp(end, 0).unwrap().to_rfc3339();
+        let inventory =
+            |key| json!({"available_count":1,"credits":[grant(key,&expiry,"available")]});
+        f.fake.state.push(reply(inventory("first-grant")));
+        q.poll_boost_inventory(id).await;
+        let revision = f.relay.live_settings(None).unwrap().revision;
+        let patch = serde_json::from_value(json!({"revision":revision,"codex_pace":{
+            "mode":"balance","until":end,"accounts":[id],"slow_fast":true}}))
+        .unwrap();
+        let runtime = f
+            .relay
+            .live_settings(Some(&patch))
+            .unwrap()
+            .runtime
+            .unwrap();
+        assert_eq!(runtime.codex_pace_deadlines[id], end - 300);
+        assert_eq!(runtime.codex_pace_status[id], "waiting");
+        for key in ["replacement-grant", "first-grant"] {
+            q.stale_reset_credit_inventory(id);
+            f.fake.state.push(reply(inventory(key)));
+            q.poll_boost_inventory(id).await;
+            let runtime = f.relay.live_settings(None).unwrap().runtime.unwrap();
+            assert_eq!(runtime.codex_pace_status[id], "stopped");
+        }
+        assert_eq!(f.fake.state.requests().len(), 3);
+        assert_requests(&f, 0);
     }
 
     #[tokio::test]
@@ -372,6 +418,31 @@ mod r26_reset_credit_tests {
         );
         assert_eq!(f.fake.state.requests().len(), count);
         assert_requests(&f, 1);
+    }
+
+    #[tokio::test]
+    async fn usage_round_inventory_or_already_redeemed_is_not_a_new_reset() {
+        for code in ["already_redeemed", "reset"] {
+            let f = Fixture::new(1).await;
+            assert_loopback(&f);
+            f.fake.state.push(reply(windows(88, 2)));
+            f.relay.quota.poll(&f.ids[0]).await.unwrap();
+            let wire = preview(&f, 0).await;
+            let count = u64::from(code == "already_redeemed");
+            queue_commit(&f, reply(json!({"code":code,"windows_reset":count})), true);
+            f.fake.state.push(reply(windows(17, 1)));
+            let result = f
+                .relay
+                .quota
+                .commit_reset_credit(f.ids[0].clone(), affirmative(&wire))
+                .await
+                .unwrap();
+            assert!(!result.refresh_failed);
+            let cached = f.relay.quota.obs.quota_snapshot(&f.ids[0]).unwrap();
+            assert_eq!(cached["windows"][0]["used_pct"], 88.);
+            assert!(cached["pending_resets"]["5h"].is_string());
+            assert_requests(&f, 1);
+        }
     }
 
     #[tokio::test]

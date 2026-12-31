@@ -65,7 +65,10 @@
         return QB.row([icon("clock"), label], h("div.inline", null, input, undo, save,
             at > 0 && button(t("해제","Clear"), () => submit(0), {key:key+":clear"}), warn,
             clock),
-            t("계정별 마감이 더 이르면 그 시각을 우선합니다. 새 대화 배정과 예상 소진량에만 반영되며, 한도를 초기화하거나 리셋권을 쓰지 않습니다.", "An earlier account deadline takes priority. Used for new chats and estimates only. This does not reset limits or redeem credits."));
+            provider === "codex" && QB.state.settings.codex_pace
+                ? t("새 대화 배정, 예상 소진량과 밸런스에 반영합니다. 계정별 마감이 더 이르면 그 시각을 우선합니다. 한도를 초기화하거나 리셋권을 쓰지 않습니다.",
+                    "Used for new chats, estimates and Balance. An earlier account deadline takes priority. This does not reset limits or redeem credits.")
+                : t("계정별 마감이 더 이르면 그 시각을 우선합니다. 새 대화 배정과 예상 소진량에만 반영되며, 한도를 초기화하거나 리셋권을 쓰지 않습니다.", "An earlier account deadline takes priority. Used for new chats and estimates only. This does not reset limits or redeem credits."));
     };
     const preview = s => {
         const line = (name, left, reset) => { const bar = h("div.bar.ok", null, h("i.fill", {vars:{"--v":`${left}%`}})); const text = h("span.ptext", null, h("b", null, `${name} ${left}%`), h("small", null, reset));
@@ -89,6 +92,7 @@
                 numberRow([icon("layers"), t("한 계정에 동시에 맡길 대화 수","Conversations at once per account")], "spread_threshold", {min:1, max:999, unit:t("개",""), note:t("이만큼 차면 새 대화를 여유 있는 다른 계정에 먼저 맡깁니다. 막는 한도는 아닙니다.","Once this many are running, new conversations prefer an account with room. It is not a hard cap.")}),
                 numberRow([icon("fast"), t("주간 한도를 거의 다 쓴 계정은 미루기","Hold back accounts near their weekly limit")], "gate_weekly_pct", {min:0, step:true, max:s.gate_weekly_pct_max, unit:"%", note:t(`초기화 때까지 이만큼 쓸 것으로 예상되면, 새 대화는 다른 계정에 먼저 맡깁니다. 초기화가 가까우면 최대 ${s.gate_weekly_pct_max}%까지 늦춥니다.`,`If an account is expected to use this much by its reset, new conversations prefer another. Near the reset this rises to at most ${s.gate_weekly_pct_max}%.`)}),
                 QB.row([icon("shield"), t("계정마다 남겨 둘 양", "Amount kept per account")], h("span", null, keep ? t(`계정 ${keep}개에 설정함`,`Set on ${QB.count(keep, "account")}`) : t("설정한 계정 없음","Not set")), t("‘계정’에서 계정을 고르면 남은 사용량 옆에서 바꿀 수 있습니다.","Choose an account under Accounts; it is next to the usage left."))),
+            QB.codexPace.settings(state),
             h("section.sec", {id:"s-display"}, h("h3", null, icon("monitor"), t("화면","Display")),
                 QB.row([icon("lang"), t("언어", "Language")], QB.choices(t("언어","Language"), [["ko","한국어"],["en","English"]], state.language, v => change("display", {language:v}), {key:"lang"})),
                 QB.row([icon("palette"), t("테마", "Theme")], QB.choices(t("테마","Theme"), [["system",t("Windows 설정","Windows setting"),"monitor"],["light",t("밝게","Light"),"sun"],["dark",t("어둡게","Dark"),"moon"]], state.theme, v => change("display", {theme:v}), {key:"theme"})),
@@ -109,6 +113,7 @@
             h("section.sec", {id:"s-files"}, h("h3", null, icon("folder"), t("파일과 버전","Files and version")),
                 QB.row([icon("file"), t("설정 파일", "Settings file")], button(t("메모장으로 열기","Open in Notepad"), () => QB.run("open_file", {which:"config"}, t("설정 파일을 열었습니다.","Opened the settings file.")), {icon:"file", key:"file:config"}), h("span.mono", null, "config.toml")),
                 QB.row([icon("folder"), t("기록 폴더", "Log folder")], button(t("탐색기로 열기","Open in Explorer"), () => QB.run("open_file", {which:"logs"}, t("기록 폴더를 열었습니다.","Opened the log folder.")), {icon:"folder", key:"file:logs"})),
-                QB.row([icon("info"), t("버전", "Version")], h("span", null, state.version), t("이 창을 닫아도 quota-baton은 트레이에서 계속 일합니다. 종료는 트레이에서 합니다.","quota-baton keeps running in the tray after this window closes. Quit it from the tray.")), QB.row([icon("palette"), t("아이콘", "Icons")], h("span", null, "Lucide · ISC License"))));
+                state.core_version !== state.version && QB.row([icon("info"), t("코어 버전", "Core version")], h("span.mono", null, state.core_version || t("확인 불가", "Unavailable"))),
+                QB.row([icon("info"), state.core_version === state.version ? t("버전", "Version") : t("앱 버전", "App version")], h("span.mono", null, state.version), t("이 창을 닫아도 quota-baton은 트레이에서 계속 일합니다. 종료는 트레이에서 합니다.","quota-baton keeps running in the tray after this window closes. Quit it from the tray.")), QB.row([icon("palette"), t("아이콘", "Icons")], h("span", null, "Lucide · ISC License"))));
     };
 })();

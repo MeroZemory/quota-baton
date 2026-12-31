@@ -166,6 +166,8 @@ where
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct QuotaWindow {
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_pending: bool,
     pub used_pct: Option<f64>,
     pub reset_at: Option<String>,
     pub status: Option<String>,

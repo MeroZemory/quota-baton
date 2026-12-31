@@ -145,6 +145,16 @@ impl UsagePoller {
         forecast: &crate::usage_forecast::AccountUsageForecast,
         now: DateTime<Utc>,
     ) -> Option<(i64, i64)> {
+        Self::pace_windows(a, quota, forecast, now).map(|(bounds, _)| bounds)
+    }
+
+    /// 전역 속도와 개별 소진 예측에서 같은 회차만 쓴다.
+    pub(crate) fn pace_windows(
+        a: &Account,
+        quota: &Value,
+        forecast: &crate::usage_forecast::AccountUsageForecast,
+        now: DateTime<Utc>,
+    ) -> Option<((i64, i64), bool)> {
         if forecast.truncated && !forecast.windows.iter().any(|w| w.truncated) {
             return None;
         }
@@ -218,10 +228,11 @@ impl UsagePoller {
                 upper = upper.min(late);
             }
         }
+        let skip_short = lower != i64::MAX && five_hour_reset != i64::MAX;
         if lower == i64::MAX {
             lower = five_hour_reset;
         }
-        (!seen.is_empty()).then_some((lower, upper))
+        (!seen.is_empty()).then_some(((lower, upper), skip_short))
     }
 
     pub(super) async fn poll_boost_inventory(&self, id: &str) {
@@ -585,7 +596,7 @@ impl UsagePoller {
                         if claude_settlement {
                             // Positive read-only proof may release old native quota
                             // holds only through another real usage observation.
-                            let _ = self.reset_success_usage(&account, None).await;
+                            let _ = self.reset_success_usage(&account, None, 0).await;
                         }
                     } else {
                         entry.inventory = Some(inventory);
@@ -947,6 +958,7 @@ impl UsagePoller {
             result
         })
         .await;
+        let mut codex_reset_windows = 0;
         let (outcome, claude_result) = if account.provider == Provider::Claude {
             match response {
                 Ok(response) => {
@@ -957,18 +969,24 @@ impl UsagePoller {
             }
         } else {
             let outcome = match response {
-                Ok(response) => match reset_body(response).await {
-                    Ok(value) => serde_json::from_value::<Redemption>(value)
-                        .map(|reply| {
-                            if reply.code == ResetCreditOutcome::Refused {
-                                ResetCreditOutcome::Unknown
-                            } else {
-                                reply.code
-                            }
-                        })
-                        .unwrap_or(ResetCreditOutcome::Unknown),
-                    Err(_) => ResetCreditOutcome::Unknown,
-                },
+                Ok(response) => {
+                    let success = response.status().is_success();
+                    match reset_body(response).await {
+                        Ok(value) => serde_json::from_value::<Redemption>(value)
+                            .map(|reply| {
+                                if success && reply.code == ResetCreditOutcome::Reset {
+                                    codex_reset_windows = reply.windows_reset;
+                                }
+                                if reply.code == ResetCreditOutcome::Refused {
+                                    ResetCreditOutcome::Unknown
+                                } else {
+                                    reply.code
+                                }
+                            })
+                            .unwrap_or(ResetCreditOutcome::Unknown),
+                        Err(_) => ResetCreditOutcome::Unknown,
+                    }
+                }
                 Err(_) => ResetCreditOutcome::Unknown,
             };
             (outcome, None)
@@ -1046,7 +1064,10 @@ impl UsagePoller {
             } else {
                 None
             };
-            refresh_failed |= self.reset_success_usage(&account, recovery).await.is_err();
+            refresh_failed |= self
+                .reset_success_usage(&account, recovery, codex_reset_windows)
+                .await
+                .is_err();
         }
         Ok(ResetCreditResult {
             account: id,
@@ -1061,6 +1082,7 @@ impl UsagePoller {
         &self,
         account: &Account,
         recovery: Option<ClaudeResetRecovery>,
+        codex_reset_windows: u64,
     ) -> Result<(), Error> {
         // A confirmed reset gets one fresh read independent of the ordinary
         // auto/manual 5-minute budget. This is a GET, never a POST retry.
@@ -1068,6 +1090,15 @@ impl UsagePoller {
         if current.identity != account.identity || current.source != account.source {
             return Err(Error::Unavailable);
         }
+        // 승인 직후 이 계정으로 보낸 단 한 번의 GET에만 적용한다.
+        let reset_windows = if same_confirmation_account(&current, account)
+            && current.token_meta == account.token_meta
+            && current.generation == account.generation
+        {
+            codex_reset_windows
+        } else {
+            0
+        };
         let account = &current;
         let table = self.binding_table();
         let asof = table
@@ -1142,6 +1173,7 @@ impl UsagePoller {
             .runtime
             .apply_polled_usage_report(
                 crate::account_runtime::PollUsageReport {
+                    reset_windows,
                     account: account.clone(),
                     access_token: zeroize::Zeroizing::new(tokens.access_token.clone()),
                     started_at,
@@ -1255,8 +1287,8 @@ fn redemption_client() -> Result<reqwest::Client, Error> {
 #[derive(Deserialize)]
 struct Redemption {
     code: ResetCreditOutcome,
-    #[serde(default, rename = "windows_reset")]
-    _windows_reset: u64,
+    #[serde(default)]
+    windows_reset: u64,
 }
 
 fn same_confirmation_account(a: &Account, b: &Account) -> bool {

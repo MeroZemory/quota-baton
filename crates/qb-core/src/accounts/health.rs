@@ -1065,8 +1065,13 @@ impl Account {
     }
 
     pub fn eligible_at(&self, model: Option<&str>, now: DateTime<Utc>) -> bool {
-        self.user_state == UserState::Active
-            && !self.claude_free_plan()
+        self.user_state == UserState::Active && self.health_eligible_at(model, now)
+    }
+
+    /// 일시정지 중 사용량 조회에도 같은 요금제·결제·상태 조건을 적용한다.
+    /// 대화 배정에는 사용자 상태까지 확인하는 `eligible_at`을 쓴다.
+    pub(crate) fn health_eligible_at(&self, model: Option<&str>, now: DateTime<Utc>) -> bool {
+        !self.claude_free_plan()
             && self.payment_until.is_none_or(|until| until <= now)
             && match &self.health {
                 Health::Ready => true,
