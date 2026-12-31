@@ -282,3 +282,22 @@ fn only_the_confirmed_window_restarts_its_forecast() {
         None
     );
 }
+
+#[test]
+fn short_deadline_jitter_never_shortens_a_fresh_hold() {
+    for seconds in [1, 120, 300, 301] {
+        let dir = tests::directory();
+        let obs = Observability::new(dir.path(), None).unwrap();
+        let old = DateTime::from_timestamp(Utc::now().timestamp() + 10, 0).unwrap();
+        let later = old + Duration::seconds(seconds);
+        poll(&obs, sample(Utc::now() - Duration::seconds(1), 100., old));
+        let accepted = obs
+            .observe_headers_snapshot(ID, Provider::Codex, &headers(100, later))
+            .unwrap();
+        assert_eq!(window(&accepted, "7d")["reset_at"], json!(later));
+        assert_eq!(window(&accepted, "7d")["used_pct"], 100.);
+        let _ = obs.observe_codex_event_reported(ID, &event(100, old));
+        let held = obs.quota_snapshot(ID).unwrap();
+        assert_eq!(window(&held, "7d")["reset_at"], json!(later));
+    }
+}

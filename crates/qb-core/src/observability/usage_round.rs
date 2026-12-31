@@ -116,7 +116,11 @@ fn decide(
             Decision::Pending
         };
     }
-    if change.is_some() {
+    // 짧은 시각 차이도 새 한도 거절의 기한을 줄여서는 안 된다.
+    // HTTP 429 본문과 헤더의 해제 시각은 재개를 위해 정확히 일치해야 한다.
+    let extends_hold = prior.reset_at.zip(w.reset_at).is_some_and(|(a, b)| b > a)
+        && (w.used_pct.is_some_and(|p| p >= 100.) || w.status.as_deref() == Some("rejected"));
+    if change.is_some() && !extends_hold {
         w.reset_at = prior.reset_at;
     }
     if w.used_pct.is_none()
