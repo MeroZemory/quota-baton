@@ -223,6 +223,7 @@ impl BindingTable {
             parent,
             model,
             candidates,
+            sources,
             pinned,
             now,
             hold_allowed,
@@ -238,29 +239,13 @@ impl BindingTable {
         let Some(source_row) = sources.iter().find(|c| c.account.id == from) else {
             return (selected.0, selected.1, None);
         };
-        let source = effective_account(source_row, d, &self.config, model, now);
-        let accepted = Self::accepted_in(d, key, &from);
-        if crate::accounts::health::UnusableEvidence::observe(&source, model, accepted, now)
-            .is_none()
-            && crate::accounts::health::ReserveBlockedEvidence::observe(
-                &source,
-                source_row.quota.as_ref(),
-                model,
-                accepted,
-                now,
-            )
-            .is_none()
-        {
+        if !self.legacy_unusable(d, key, model, source_row, now) {
             return (selected.0, selected.1, None);
         }
         let policy_key = launch::policy_key(d, key);
-        let outside_unknown = d.outside_unknown
-            || d.outside_failure
-                .as_ref()
-                .is_some_and(|failed| failed.load(Ordering::Acquire));
         // Full health-owner evidence proves absence of another target; retry or
         // transport exclusion alone must never manufacture sole eligibility.
-        let viable: BTreeSet<_> = sources
+        let mut viable: BTreeSet<_> = sources
             .iter()
             .filter(|c| {
                 c.account.id != from
@@ -268,13 +253,14 @@ impl BindingTable {
                     && !c.account.drain
                     && effective_account(c, d, &self.config, model, now).eligible_at(model, now)
                     && c.account.reserve_eligible_at(c.quota.as_ref(), now)
-                    && !outside_unknown
-                    && !d.outside_used.contains(&c.account.id)
                     && entitled_targets.is_none_or(|ids| ids.contains(&c.account.id))
                     && self.policies.permits_dispatch(policy_key, &c.account.id)
             })
             .map(|c| c.account.id.as_str())
             .collect();
+        if viable.iter().any(|id| !d.outside_used.contains(*id)) {
+            viable.retain(|id| !d.outside_used.contains(*id));
+        }
         if viable.len() == 1 && viable.contains(account.as_str()) {
             let proof = SoleEligibleTarget {
                 from,
@@ -324,6 +310,7 @@ impl BindingTable {
                 parent,
                 model,
                 &alternatives,
+                sources,
                 pinned,
                 now,
                 hold_allowed,
@@ -379,6 +366,69 @@ impl BindingTable {
         preference: Option<&launch::SelectionPreference<'_>>,
         root_hint: Option<&crate::boxes::RootHint>,
     ) -> (PreviewDecision, SelectionReason) {
+        self.select_ordered_from(
+            d,
+            provider,
+            key,
+            parent,
+            model,
+            candidates,
+            &[],
+            pinned,
+            now,
+            hold_allowed,
+            preference,
+            root_hint,
+        )
+    }
+
+    /// `preview` for callers whose candidate list may omit the current source:
+    /// `sources` is the unfiltered evidence the actual chooser will also see.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preview_with_sources(
+        &self,
+        provider: Provider,
+        key: Option<&str>,
+        parent: Option<&str>,
+        model: Option<&str>,
+        candidates: &[Candidate],
+        sources: &[Candidate],
+        pinned: Option<&str>,
+    ) -> PreviewDecision {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        self.select_ordered_from(
+            &d,
+            provider,
+            key,
+            parent,
+            model,
+            candidates,
+            sources,
+            pinned,
+            Utc::now(),
+            true,
+            None,
+            None,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_ordered_from(
+        &self,
+        d: &Data,
+        provider: Provider,
+        key: Option<&str>,
+        parent: Option<&str>,
+        model: Option<&str>,
+        candidates: &[Candidate],
+        sources: &[Candidate],
+        pinned: Option<&str>,
+        now: DateTime<Utc>,
+        hold_allowed: bool,
+        preference: Option<&launch::SelectionPreference<'_>>,
+        root_hint: Option<&crate::boxes::RootHint>,
+    ) -> (PreviewDecision, SelectionReason) {
         let inputs = super::kernel_shell::selection_snapshot(
             self,
             d,
@@ -388,7 +438,7 @@ impl BindingTable {
             parent,
             model,
             candidates,
-            &[],
+            sources,
             None,
             MoveObservations::untracked(),
             pinned,
@@ -534,6 +584,7 @@ impl BindingTable {
         parent: Option<&str>,
         model: Option<&str>,
         candidates: &[Candidate],
+        sources: &[Candidate],
         pinned: Option<&str>,
         now: DateTime<Utc>,
         hold_allowed: bool,
@@ -577,6 +628,7 @@ impl BindingTable {
             parent,
             model,
             candidates,
+            sources,
             pinned,
             now,
             hold_allowed,
@@ -614,6 +666,27 @@ impl BindingTable {
         (choice, SelectionReason { code, evidence })
     }
     #[cfg(test)]
+    fn legacy_unusable(
+        &self,
+        d: &Data,
+        key: Option<&str>,
+        model: Option<&str>,
+        row: &Candidate,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let account = effective_account(row, d, &self.config, model, now);
+        let accepted = Self::accepted_in(d, key, &row.account.id);
+        crate::accounts::health::UnusableEvidence::observe(&account, model, accepted, now).is_some()
+            || crate::accounts::health::ReserveBlockedEvidence::observe(
+                &account,
+                row.quota.as_ref(),
+                model,
+                accepted,
+                now,
+            )
+            .is_some()
+    }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn legacy_select_ranked(
         &self,
@@ -623,6 +696,7 @@ impl BindingTable {
         parent: Option<&str>,
         model: Option<&str>,
         candidates: &[Candidate],
+        sources: &[Candidate],
         pinned: Option<&str>,
         now: DateTime<Utc>,
         hold_allowed: bool,
@@ -659,19 +733,33 @@ impl BindingTable {
                 (c, eligible)
             })
             .collect();
-        if let Some(source) = source.as_deref() {
-            // Outside use never displaces an existing source. It only vetoes
-            // destinations, including forced moves and explicit preferences.
+        // Mirrors the kernel's source_stopped().
+        let stopped = source.as_deref().is_some_and(|source| {
+            let mut rows = candidates
+                .iter()
+                .chain(sources)
+                .filter(|c| c.account.id == source)
+                .peekable();
+            if rows.peek().is_none() {
+                return !sources.is_empty();
+            }
+            rows.all(|c| self.legacy_unusable(d, key, model, c, now))
+        });
+        if let Some(source) = source.as_deref().filter(|_| !stopped) {
+            // Outside use never displaces a source that can still serve.
             for (candidate, eligible) in &mut entries {
                 *eligible &= candidate.account.id == source
                     || (!outside_unknown && !d.outside_used.contains(&candidate.account.id));
             }
         } else if entries.iter().any(|(candidate, eligible)| {
-            *eligible && !outside_unknown && !d.outside_used.contains(&candidate.account.id)
+            *eligible && !d.outside_used.contains(&candidate.account.id)
         }) {
             // Last resort is before C7 preference/gate partitions: a healthy
             // unmarked account cannot be bypassed by a reset or plan ranking.
-            entries.retain(|(candidate, _)| !d.outside_used.contains(&candidate.account.id));
+            entries.retain(|(candidate, _)| {
+                source.as_deref() == Some(candidate.account.id.as_str())
+                    || !d.outside_used.contains(&candidate.account.id)
+            });
         }
         if let Some(id) = pinned
             && entries

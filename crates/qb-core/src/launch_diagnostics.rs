@@ -120,6 +120,7 @@ enum Gate {
     Strict,
     Retry,
     Outside,
+    OutsideUnknown,
     Guard,
     Preference,
     Admission,
@@ -313,6 +314,7 @@ impl Gate {
             "catalog_entitlement" => Self::Model,
             "retry_exclusion" => Self::Retry,
             "outside_use_destination" => Self::Outside,
+            "outside_use_state_unknown" => Self::OutsideUnknown,
             "return_guard" | "move_guard" => Self::Guard,
             "placement_gate"
             | "placement_room_partition"
@@ -428,6 +430,13 @@ impl Gate {
                 t(
                     "Account in use elsewhere. Retry later.",
                     "다른 곳에서 사용 중입니다. 나중에 다시 시도하세요.",
+                ),
+            ),
+            Self::OutsideUnknown => (
+                "outside_use_state_unknown",
+                t(
+                    "Cannot tell whether this account is in use elsewhere.",
+                    "다른 곳에서 사용 중인지 확인할 수 없는 계정입니다.",
                 ),
             ),
             Self::Retry => (

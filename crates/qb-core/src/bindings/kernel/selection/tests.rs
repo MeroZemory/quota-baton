@@ -404,9 +404,18 @@ struct Case<'a> {
 }
 
 fn compare(table: &BindingTable, data: &Data, case: &Case<'_>) -> SelectionEvaluation {
+    compare_for(Provider::Claude, table, data, case)
+}
+
+fn compare_for(
+    provider: Provider,
+    table: &BindingTable,
+    data: &Data,
+    case: &Case<'_>,
+) -> SelectionEvaluation {
     let native = table.legacy_select_with_return_guard_and_root_hint(
         data,
-        Provider::Claude,
+        provider,
         case.key,
         case.parent,
         None,
@@ -424,7 +433,7 @@ fn compare(table: &BindingTable, data: &Data, case: &Case<'_>) -> SelectionEvalu
         table,
         data,
         SelectionEntry::ReturnGuard,
-        Provider::Claude,
+        provider,
         case.key,
         case.parent,
         None,
@@ -452,7 +461,7 @@ fn compare(table: &BindingTable, data: &Data, case: &Case<'_>) -> SelectionEvalu
     }
     let expected_source = match &native.0 {
         PreviewDecision::Selected { account } => {
-            table.rebind_budget_source(data, Provider::Claude, case.key, account)
+            table.rebind_budget_source(data, provider, case.key, account)
         }
         _ => None,
     };
@@ -850,4 +859,137 @@ fn p5_shadow_keeps_native_choice_and_falls_back_on_unknown_or_all_fail() {
         );
         assert_eq!(shadow.comparable.get(), map.len() == 2);
     }
+}
+
+/// D30 amendment 1, for both providers and for marked and unknown state.
+#[test]
+fn outside_use_is_a_last_resort_only_for_a_stopped_source() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (_root, table) = table();
+        let key = format!("{}:outside-stopped", provider.as_str());
+        let mut rows: Vec<_> = ["source", "marked", "clean"]
+            .map(|id| crate::bindings::tests::candidate(id, 10.0, 168, 5))
+            .into();
+        for row in &mut rows {
+            row.account.provider = provider;
+        }
+        match table.choose(provider, Some(&key), None, None, &rows[..1], None, 1) {
+            Decision::Selected { lease, .. } => lease.dispatched(),
+            other => panic!("fixture placement failed: {other:?}"),
+        }
+        table.set_outside_use("marked", true);
+        let select_rows = |rows: &[Candidate], sources: &[Candidate], pinned: Option<&str>| {
+            let data = table.data.lock().unwrap();
+            let case = Case {
+                key: Some(&key),
+                parent: None,
+                rows,
+                sources,
+                pinned,
+                hint: None,
+                now: Utc::now(),
+            };
+            compare_for(provider, &table, &data, &case)
+        };
+        let choice = |evaluation: &SelectionEvaluation| match &evaluation.decision.choice {
+            SelectionChoice::Selected { account } => account.clone(),
+            other => format!("{other:?}"),
+        };
+        let gate = |evaluation: &SelectionEvaluation, id: &str| {
+            evaluation
+                .rejections
+                .iter()
+                .find(|(account, _)| account == id)
+                .map(|(_, gate)| *gate)
+        };
+        for unknown in [false, true] {
+            table.set_outside_use_unknown(unknown);
+            // Healthy source: never displaced, not even by a pin.
+            rows[0].account.health = Health::Ready;
+            let healthy = select_rows(&rows, &rows, Some("marked"));
+            assert_eq!(choice(&healthy), "source");
+            assert_eq!(gate(&healthy, "marked"), Some("outside_use_destination"));
+            assert_eq!(
+                gate(&healthy, "clean"),
+                unknown.then_some("outside_use_state_unknown")
+            );
+            // Filtered from this attempt, yet healthy: still not a stopped session.
+            let filtered = select_rows(&rows[1..2], &rows, None);
+            assert_eq!(filtered.decision.choice, SelectionChoice::None);
+            let unproven = select_rows(&rows[1..2], &[], None);
+            assert_eq!(unproven.decision.choice, SelectionChoice::None);
+            // Gone from the full account evidence: the account was deleted.
+            assert_eq!(choice(&select_rows(&rows[1..], &rows[1..], None)), "clean");
+            let deleted = select_rows(&rows[1..2], &rows[1..2], None);
+            assert_eq!(choice(&deleted), "marked");
+            // Stopped source: the unmarked account first, the marked one last.
+            rows[0].account.health = Health::Cooling {
+                reason: HealthReason::Quota,
+                until: Utc::now() + chrono::Duration::days(5),
+                scope: "account".into(),
+            };
+            let preferred = select_rows(&rows, &rows, Some("marked"));
+            assert_eq!(choice(&preferred), "clean");
+            let last = select_rows(&rows[..2], &rows[..2], None);
+            assert_eq!(choice(&last), "marked");
+            assert!(last.decision.sole_target.is_some());
+            // The same answer when a retry filtered the source from the list.
+            assert_eq!(
+                choice(&select_rows(&rows[1..2], &rows[..2], None)),
+                "marked"
+            );
+            // Other gates still apply to the last resort.
+            let mut paused = rows[..2].to_vec();
+            paused[1].account.user_state = crate::accounts::UserState::Paused;
+            let none = select_rows(&paused, &paused, None);
+            assert_eq!(none.decision.choice, SelectionChoice::None);
+            // An account the user paused is as stopped as an exhausted one.
+            rows[0].account.health = Health::Ready;
+            rows[0].account.user_state = crate::accounts::UserState::Paused;
+            assert_eq!(choice(&select_rows(&rows[..2], &rows[..2], None)), "marked");
+            rows[0].account.user_state = crate::accounts::UserState::Active;
+        }
+    }
+}
+
+/// The incident of 2027-01-01: previews and the chooser both strand the
+/// session, so a reconnect was never even attempted.
+#[test]
+fn stopped_session_preview_and_chooser_agree_on_an_unknown_destination() {
+    let (_root, table) = table();
+    let key = "codex:incident";
+    let mut rows: Vec<_> = ["source", "target"]
+        .map(|id| crate::bindings::tests::candidate(id, 10.0, 168, 5))
+        .into();
+    for row in &mut rows {
+        row.account.provider = Provider::Codex;
+    }
+    match table.choose(Provider::Codex, Some(key), None, None, &rows[..1], None, 1) {
+        Decision::Selected { lease, .. } => lease.dispatched(),
+        other => panic!("fixture placement failed: {other:?}"),
+    }
+    table.set_outside_use_unknown(true);
+    let preview = |rows: &[Candidate]| {
+        table.preview_with_sources(
+            Provider::Codex,
+            Some(key),
+            None,
+            None,
+            &rows[1..],
+            rows,
+            None,
+        )
+    };
+    assert!(matches!(preview(&rows), PreviewDecision::None));
+    rows[0].account.health = Health::Cooling {
+        reason: HealthReason::Quota,
+        until: Utc::now() + chrono::Duration::days(5),
+        scope: "account".into(),
+    };
+    assert!(matches!(preview(&rows), PreviewDecision::Selected { account } if account == "target"));
+    assert!(matches!(
+        table.choose(Provider::Codex, Some(key), None, None, &rows, None, 1),
+        Decision::Selected { account, .. } if account == "target"
+    ));
+    assert_eq!(table.current(Some(key)).as_deref(), Some("target"));
 }

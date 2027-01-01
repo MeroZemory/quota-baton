@@ -950,6 +950,12 @@ Minutes are dropped once the remainder is a day or more. The provider summary us
    - The mark clears after a full window with no outside rise.
 3. There is no setting and no user action. The user's direct homes (codex-mz, codex-ib and the others) keep working, and qb gives way to them.
 
+**Amendment 1 (2027-01-01): a stopped session may use such an account as a last resort.**
+- **Incident.** At 07:34 KST one write of the detector's record failed on a nearly full disk. The failure was latched until restart, every account counted as unknown, and every Codex and Claude conversation whose own account was exhausted was refused, although a ready account existed and no account was really marked. The user asked for an urgent fix: a conversation must not stay on an account without usage while another account has some.
+- **Change.** "qb never moves running sessions onto such an account" now holds only while the session's own account can serve. When it cannot, the session follows the order of a new session: an unmarked account first, a marked one last. This also follows D26 amendment 1, under which a stopped session moves.
+- **What is given up.** When every other account is exhausted, qb can now add a running conversation to an account the user is also using directly, and that account's limit is reached sooner. A short hold of the session's own account (minutes, for a sign-in or store error) counts too, and the session does not return by itself when that hold ends; only ordinary rebalancing brings it back. The spill of the original incident stays blocked: there the source was healthy and only its WebSocket cap was full.
+- **State errors.** A failed write no longer changes placement. Lost evidence (an unreadable record) still protects sources that can serve, but no longer strands stopped sessions.
+
 <a id="d26-fallback"></a>
 
 **D26 amendment 1 (design owner, 2026-10-24; incident reported by another project's supervisor).** A non-urgent Codex goal main stopped for good at a 5h limit, and its supervisor had to restart it by hand.

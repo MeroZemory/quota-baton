@@ -538,11 +538,31 @@ This protection needs no setting. When observed usage rises beyond the noise
 band without attributable qb traffic, the account is marked as also used
 outside qb for the rest of that window and the next. A full observed clean
 window is required to clear it; a timer or a missing usage report is not enough.
-Existing sessions may keep using their source account. Running sessions never
-move onto a marked account, and new sessions use it only as a last resort.
+Existing sessions may keep using their source account. While that account can
+serve, no session moves from it onto a marked account, not even through a pin.
+A session whose own account cannot serve (health including short holds, pause,
+drain, C7.5 reserve, or deleted) and a new session follow one order: an
+eligible unmarked account, then a marked one as a last resort (D30 amendment
+1). Strict anchors apply first, and so does a near-reset hold where the request
+can still wait; a resumed launch does not wait. All other gates and the move
+guard still apply.
+A source that was only filtered from one attempt, by a retry or a full
+WebSocket cap, still counts as able to serve, and so does a healthy source that
+lacks only the requested model. An unmarked account whose WebSocket pool is
+full still goes before a marked one: the session is sent to HTTP instead. Image requests keep the stricter
+rule: a bound image session never moves onto a marked account.
 Saved routing anchors remain source authority when a binding image is absent
-or stale. An unavailable detector state is conservative placement protection,
-not positive outside-use attribution or an authentication failure.
+or stale.
+
+A failed write of the detector's record is not lost evidence: qb keeps tracking
+in memory, logs `outside_usage_state_write_failed` once, retries at the next
+applied poll and logs `outside_usage_state_write_recovered`. A mark is cleared
+only after the clear is written. An unreadable record or an exhausted bound
+makes the state unavailable. That protects a source that can serve like a mark
+on every other account, but never strands a stopped or new session. It is
+reported as `outside_use_state_unknown`, separately from
+`outside_use_destination`, and is not positive outside-use attribution or an
+authentication failure.
 
 A bound session at its account's learned WebSocket capacity first waits briefly
 for its own slot within the original upgrade deadline, then receives 426 for

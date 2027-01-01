@@ -617,6 +617,11 @@ fn gate_label(gate: Option<&&'static str>) -> (&'static str, &'static str, bool)
             "destination in outside use",
             false,
         ),
+        Some("outside_use_state_unknown") => (
+            "outside_use_state_unknown",
+            "outside-use record unavailable",
+            false,
+        ),
         Some("discretionary_target") => (
             "discretionary_target",
             "discretionary target refused",
@@ -1059,6 +1064,7 @@ mod tests {
             "strict_anchor",
             "runtime_eligibility_or_cooling",
             "outside_use_destination",
+            "outside_use_state_unknown",
             "discretionary_target",
             "placement_gate",
             "placement_room_partition",

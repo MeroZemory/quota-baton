@@ -631,6 +631,16 @@ async fn upgrade_inner(
                 (candidate.account.id != *source).then_some(candidate.account.id)
             }));
         }
+        // D30 amendment 1: a full socket pool hides an account from selection
+        // without making it ineligible. When an unmarked account would win with
+        // its pool ignored, no marked one may take its place; HTTP can use it.
+        let full_unmarked = managed.is_none()
+            && source.is_some()
+            && !capped.is_empty()
+            && state.bindings.any_outside_use()
+            && capacity_candidate(&state, &session, &tried, &capped)
+                .await
+                .is_some_and(|account| !state.bindings.marked_outside_use(&account));
         let reserved = Arc::new(std::sync::Mutex::new(None::<capacity::Permit>));
         let admission_denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let admit = {
@@ -654,6 +664,14 @@ async fn upgrade_inner(
                         || state.bindings.capacity_source(key.as_deref()).as_deref()
                             != Some(source.as_str()))
                 {
+                    denied.store(true, Ordering::Release);
+                    return None;
+                }
+                if full_unmarked && state.bindings.marked_outside_use(account) {
+                    crate::bindings::selection_diagnostics::record(
+                        account,
+                        "outside_use_destination",
+                    );
                     denied.store(true, Ordering::Release);
                     return None;
                 }
@@ -755,7 +773,9 @@ async fn upgrade_inner(
                 let capacity_blocked = admission_denied.load(Ordering::Acquire)
                     || (managed.is_none()
                         && !capped.is_empty()
-                        && capacity_candidate(&state, &session, &tried, &capped).await);
+                        && capacity_candidate(&state, &session, &tried, &capped)
+                            .await
+                            .is_some());
                 if capacity_blocked {
                     completion.end_attempt();
                     completion.record.timeout_phase = Some("destination_capacity".into());
@@ -1384,28 +1404,42 @@ async fn upgrade_inner(
     response
 }
 
+/// The capped account the actual chooser would take if no pool were full.
 async fn capacity_candidate(
     state: &RelayState,
     session: &session::Session,
     tried: &BTreeSet<String>,
     capped: &BTreeSet<String>,
-) -> bool {
+) -> Option<String> {
     if session.key.is_none()
         && state.bindings.routing_plan(None).settings.mode == crate::routing::Mode::Strict
     {
-        return false;
+        return None;
     }
     let model = session.model.as_deref();
-    let Ok(candidates) = state
-        .candidates(Provider::Codex, session.key.as_deref(), model, tried)
+    let Ok((candidates, sources, ..)) = state
+        .candidates_with_evidence(Provider::Codex, session.key.as_deref(), model, tried)
         .await
     else {
-        return false;
+        return None;
     };
-    matches!(state.bindings.preview(
-        Provider::Codex, session.key.as_deref(), session.parent.as_deref(), model,
-        &candidates, state.pins.get(Provider::Codex, session.key.as_deref()).as_deref(), 0,
-    ), crate::bindings::PreviewDecision::Selected { account } if capped.contains(&account))
+    match state.bindings.preview_with_sources(
+        Provider::Codex,
+        session.key.as_deref(),
+        session.parent.as_deref(),
+        model,
+        &candidates,
+        &sources,
+        state
+            .pins
+            .get(Provider::Codex, session.key.as_deref())
+            .as_deref(),
+    ) {
+        crate::bindings::PreviewDecision::Selected { account } if capped.contains(&account) => {
+            Some(account)
+        }
+        _ => None,
+    }
 }
 
 fn handover_response() -> Response {

@@ -2076,13 +2076,13 @@ mod r11_active_adoption_tests {
     }
 
     #[test]
-    fn r13_g_forced_resume_still_respects_outside_use_destination_veto() {
+    fn r13_g_stopped_resume_uses_outside_used_destination_as_last_resort() {
         let (_home, t, mut cs, es) = fixture(Mode::Rebalance);
         place(&t, &cs, &es);
         t.resolve_launch(Some(SOURCE), Some(REAL), Utc::now())
             .unwrap();
-        // D30 protects an existing dispatched session; an unstarted launch
-        // placement may still use an outside-used account as a last resort.
+        // D30 amendment 1: a dispatched session leaves for an outside-used
+        // account only because its own account cannot serve.
         let lease = t.begin_request(Some(REAL), "a");
         lease.receipt().dispatched();
         drop(lease);
@@ -2101,8 +2101,9 @@ mod r11_active_adoption_tests {
             account_pref: None,
             allow_move_for_model: false,
         };
-        assert!(t.place_launch(resumed, &cs, &es, Utc::now()).is_err());
-        assert_eq!(t.launch_info(REAL, Utc::now()).unwrap().account, "a");
+        let placed = t.place_launch(resumed, &cs, &es, Utc::now()).unwrap();
+        assert_eq!(placed.account, "b");
+        assert_eq!(t.launch_info(REAL, Utc::now()).unwrap().account, "b");
     }
 
     #[test]

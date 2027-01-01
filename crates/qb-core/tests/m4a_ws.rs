@@ -11,6 +11,8 @@ mod n5b_ws_quota;
 mod routing_ws;
 
 #[cfg(feature = "testkit")]
+#[path = "support/n10_outside_full.rs"]
+mod n10_outside_full;
 #[path = "support/n10_slot_reuse.rs"]
 mod n10_slot_reuse;
 use chrono::{Duration as ChronoDuration, Utc};

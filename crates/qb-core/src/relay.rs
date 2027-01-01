@@ -1484,19 +1484,19 @@ impl RelayState {
         {
             return Ok(None);
         }
-        let (candidates, _, _, _, _, mut rejections) = self
+        let (candidates, sources, _, _, _, mut rejections) = self
             .candidates_with_evidence(provider, key, model, tried)
             .await?;
         let pinned = self.pins.get(provider, key);
         let preview = || {
-            self.bindings.preview(
+            self.bindings.preview_with_sources(
                 provider,
                 key,
                 None,
                 model,
                 &candidates,
+                &sources,
                 pinned.as_deref(),
-                0,
             )
         };
         let decision = if provider == Provider::Claude {

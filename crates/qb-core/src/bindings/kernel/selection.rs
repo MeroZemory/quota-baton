@@ -198,30 +198,10 @@ pub(in crate::bindings) fn select_with_shadow(
     let Some(source_row) = s.source_accounts.iter().find(|row| row.account.id == from) else {
         return Ok(selected);
     };
-    let source = effective_for(inputs, source_row, inputs.model.as_deref());
-    let accepted = super::accepted_in(inputs, &from);
-    // D41: a source blocked only by its C7.5 reserve is as unusable to the
-    // group as a health block.
-    if crate::accounts::health::UnusableEvidence::observe(
-        &source,
-        inputs.model.as_deref(),
-        accepted,
-        inputs.now,
-    )
-    .is_none()
-        && crate::accounts::health::ReserveBlockedEvidence::observe(
-            &source,
-            source_row.quota.as_ref(),
-            inputs.model.as_deref(),
-            accepted,
-            inputs.now,
-        )
-        .is_none()
-    {
+    if !unusable(inputs, source_row) {
         return Ok(selected);
     }
-    let outside_unknown = s.outside_unknown || inputs.outside_failure;
-    let viable: BTreeSet<_> = s
+    let mut viable: BTreeSet<_> = s
         .source_accounts
         .iter()
         .filter(|row| {
@@ -233,8 +213,6 @@ pub(in crate::bindings) fn select_with_shadow(
                 && row
                     .account
                     .reserve_eligible_at(row.quota.as_ref(), inputs.now)
-                && !outside_unknown
-                && !s.outside_used.contains(&row.account.id)
                 && s.entitled_targets
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&row.account.id))
@@ -242,6 +220,11 @@ pub(in crate::bindings) fn select_with_shadow(
         })
         .map(|row| row.account.id.as_str())
         .collect();
+    // Same tiers as select_ranked: an outside-used account is a destination
+    // only while no unmarked one can serve.
+    if viable.iter().any(|id| !s.outside_used.contains(*id)) {
+        viable.retain(|id| !s.outside_used.contains(*id));
+    }
     if viable.len() == 1 && viable.contains(account.as_str()) {
         selected.decision.sole_target = Some(super::permit::SoleTargetInput {
             from,
@@ -276,6 +259,42 @@ pub(in crate::bindings) fn select_with_shadow(
         return Ok(alternative);
     }
     Ok(selected)
+}
+
+/// D41: a source blocked only by its C7.5 reserve is as unusable to the group
+/// as a health block.
+fn unusable(inputs: &DecisionInputs, row: &CandidateInput) -> bool {
+    let model = inputs.model.as_deref();
+    let account = effective_for(inputs, row, model);
+    let accepted = super::accepted_in(inputs, &row.account.id);
+    crate::accounts::health::UnusableEvidence::observe(&account, model, accepted, inputs.now)
+        .is_some()
+        || crate::accounts::health::ReserveBlockedEvidence::observe(
+            &account,
+            row.quota.as_ref(),
+            model,
+            accepted,
+            inputs.now,
+        )
+        .is_some()
+}
+
+/// D30 amendment 1: every supplied observation of the source says it cannot
+/// serve, or the full account evidence no longer holds it (a deleted account).
+/// Without that evidence a missing source was only filtered, for example by a
+/// retry, and is not a stopped session. Moving still needs its own proof.
+fn source_stopped(inputs: &DecisionInputs, source: &str) -> bool {
+    let s = inputs.selection.as_deref().expect("selection context");
+    let mut rows = s
+        .candidates
+        .iter()
+        .chain(&s.source_accounts)
+        .filter(|row| row.account.id == source)
+        .peekable();
+    if rows.peek().is_none() {
+        return !s.source_accounts.is_empty();
+    }
+    rows.all(|row| unusable(inputs, row))
 }
 
 fn return_blocked(inputs: &DecisionInputs, row: &CandidateInput) -> bool {
@@ -599,24 +618,37 @@ fn select_ranked(
             Some((c, eligible))
         })
         .collect();
-    if let Some(source) = source.as_deref() {
-        // Outside use never displaces an existing source. It only vetoes
-        // destinations, including forced moves and explicit preferences.
+    if let Some(source) = source
+        .as_deref()
+        .filter(|source| !source_stopped(inputs, source))
+    {
+        // Outside use never displaces a source that can still serve. It only
+        // vetoes destinations, including forced moves and explicit preferences.
         for (candidate, eligible) in &mut entries {
-            let allowed = candidate.account.id == source
-                || (!outside_unknown && !s.outside_used.contains(&candidate.account.id));
-            if !allowed {
-                rejections.push((candidate.account.id.clone(), "outside_use_destination"));
+            let id = &candidate.account.id;
+            let gate = if id == source {
+                None
+            } else if s.outside_used.contains(id) {
+                Some("outside_use_destination")
+            } else {
+                outside_unknown.then_some("outside_use_state_unknown")
+            };
+            if let Some(gate) = gate {
+                rejections.push((id.clone(), gate));
+                *eligible = false;
             }
-            *eligible &= allowed;
         }
-    } else if entries.iter().any(|(candidate, eligible)| {
-        *eligible && !outside_unknown && !s.outside_used.contains(&candidate.account.id)
-    }) {
-        // Last resort is before C7 preference/gate partitions: a healthy
-        // unmarked account cannot be bypassed by a reset or plan ranking.
+    } else if entries
+        .iter()
+        .any(|(candidate, eligible)| *eligible && !s.outside_used.contains(&candidate.account.id))
+    {
+        // Last resort, for new sessions and for a session whose source cannot
+        // serve (D30 amendment 1). It is before C7 preference/gate partitions:
+        // a healthy unmarked account cannot be bypassed by a reset or plan
+        // ranking. The stopped source stays, for its near-reset hold below.
         entries.retain(|(candidate, _)| {
-            let allowed = !s.outside_used.contains(&candidate.account.id);
+            let allowed = source.as_deref() == Some(candidate.account.id.as_str())
+                || !s.outside_used.contains(&candidate.account.id);
             if !allowed {
                 rejections.push((candidate.account.id.clone(), "outside_use_destination"));
             }

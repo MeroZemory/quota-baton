@@ -86,6 +86,7 @@ fn native_bridge_matches_legacy_entry_points() {
                     parent,
                     None,
                     supplied,
+                    &[],
                     pinned,
                     now,
                     true,

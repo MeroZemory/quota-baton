@@ -819,8 +819,8 @@ async fn reconnect_available(
             .to_owned();
         let managed = super::super::http_data::ManagedHttp { info, model };
         let key = Some(managed.info.canonical_key.as_str());
-        let candidates = relay
-            .candidates(Codex, key, Some(&managed.model), &tried)
+        let (candidates, sources, ..) = relay
+            .candidates_with_evidence(Codex, key, Some(&managed.model), &tried)
             .await?;
         let (candidates, _) = relay
             .launch_candidates(&managed, candidates, &tried, deadline)
@@ -828,14 +828,14 @@ async fn reconnect_available(
         // A live socket owns its placement. Preview compatibility without
         // publishing a move through that pin; the next upgrade admits it.
         if !matches!(
-            relay.bindings.preview(
+            relay.bindings.preview_with_sources(
                 Codex,
                 key,
                 context.session.parent.as_deref(),
                 Some(&managed.model),
                 &candidates,
+                &sources,
                 relay.pins.get(Codex, key).as_deref(),
-                0
             ),
             crate::bindings::PreviewDecision::Selected { .. }
         ) {
@@ -1067,11 +1067,11 @@ async fn preview_unsent_create_reconnect(
         return false;
     }
     let tried = std::collections::BTreeSet::from([context.account.clone()]);
-    let mut candidates = match relay
-        .candidates(Codex, Some(key), Some(model), &tried)
+    let (mut candidates, sources) = match relay
+        .candidates_with_evidence(Codex, Some(key), Some(model), &tried)
         .await
     {
-        Ok(candidates) => candidates,
+        Ok((candidates, sources, ..)) => (candidates, sources),
         Err(()) => return false,
     };
     match context.managed_launch(create.operation.deadline()).await {
@@ -1101,14 +1101,14 @@ async fn preview_unsent_create_reconnect(
                 .entitled_accounts(std::slice::from_ref(&candidate.account.id), model, false)
                 .is_ok_and(|ids| ids.contains(&candidate.account.id))
     });
-    let selected = relay.bindings.preview(
+    let selected = relay.bindings.preview_with_sources(
         Codex,
         Some(key),
         context.session.parent.as_deref(),
         Some(model),
         &candidates,
+        &sources,
         relay.pins.get(Codex, Some(key)).as_deref(),
-        0,
     );
     create.live(context)
         && !context.socket_model_entitled(Some(model))

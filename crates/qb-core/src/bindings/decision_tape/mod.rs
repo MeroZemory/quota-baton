@@ -487,6 +487,19 @@ pub(super) fn observe_choice(
         let mut order: Vec<_> = candidates.iter().map(|c| c.account.id.as_str()).collect();
         order.sort_unstable();
         let spread = table.spread_threshold_snapshot();
+        let serves = |c: &Candidate| {
+            effective_account(c, d, &table.config, model, now).eligible_at(model, now)
+                && c.account.reserve_eligible_at(c.quota.as_ref(), now)
+                && (!c.account.drain || BindingTable::accepted_in(d, key, &c.account.id))
+        };
+        // D30 amendment 1: a stopped source no longer vetoes destinations; the
+        // separate `outside` read then ranks them, as for a new session.
+        let protecting = bound.filter(|id| {
+            candidates
+                .iter()
+                .find(|c| c.account.id == *id)
+                .is_none_or(serves)
+        });
         let reads = candidates
             .iter()
             .map(|c| {
@@ -497,11 +510,8 @@ pub(super) fn observe_choice(
                         .binary_search(&c.account.id.as_str())
                         .expect("candidate ID present"),
                     provider_matches: c.account.provider == provider,
-                    eligible: effective_account(c, d, &table.config, model, now)
-                        .eligible_at(model, now)
-                        && c.account.reserve_eligible_at(c.quota.as_ref(), now)
-                        && (!c.account.drain || BindingTable::accepted_in(d, key, &c.account.id))
-                        && bound.is_none_or(|source| {
+                    eligible: serves(c)
+                        && protecting.is_none_or(|source| {
                             source == c.account.id
                                 || (!outside_unknown && !d.outside_used.contains(&c.account.id))
                         }),

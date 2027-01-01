@@ -85,6 +85,22 @@ impl BindingTable {
         }
     }
 
+    pub(crate) fn any_outside_use(&self) -> bool {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        !d.outside_used.is_empty()
+    }
+
+    /// The published mark the chooser reads, never the detector's own lock.
+    pub(crate) fn marked_outside_use(&self, account: &str) -> bool {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.outside_used.contains(account)
+    }
+
+    #[cfg(feature = "testkit")]
+    pub fn set_outside_use_for_test(&self, account: &str, marked: bool) {
+        self.set_outside_use(account, marked);
+    }
+
     /// A preview only; admission rechecks the actual source under mutations.
     pub(crate) fn capacity_source(&self, key: Option<&str>) -> Option<String> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());

@@ -72,7 +72,11 @@ struct Inner {
     disk: Disk,
     // Shared with native destination admission. Physical sends only latch it;
     // they never acquire binding authority or perform metadata I/O.
+    // Only for lost evidence: an unreadable image or an exhausted bound.
     failed: Arc<AtomicBool>,
+    // The last write failed. Memory is still complete, so tracking goes on and
+    // the next applied poll writes the whole image again.
+    unsaved: bool,
 }
 
 /// Created before the physical quota GET. Neither Clone nor caller-constructible.
@@ -153,6 +157,7 @@ impl OutsideOwner {
             inner: Mutex::new(Inner {
                 disk,
                 failed: Arc::new(AtomicBool::new(failed)),
+                unsaved: false,
             }),
             bindings: Mutex::new(None),
             publication: Mutex::new(()),
@@ -171,12 +176,16 @@ impl OutsideOwner {
         if inner.failed.load(Ordering::Acquire) {
             return false;
         }
-        if Self::write(&self.path, &inner.disk).is_err() {
-            inner.failed.store(true, Ordering::Release);
-            tracing::warn!("outside_usage_state_write_failed");
-            return false;
+        let saved = Self::write(&self.path, &inner.disk).is_ok();
+        if inner.unsaved == saved {
+            if saved {
+                tracing::info!("outside_usage_state_write_recovered");
+            } else {
+                tracing::warn!("outside_usage_state_write_failed");
+            }
         }
-        true
+        inner.unsaved = !saved;
+        saved
     }
 
     fn ensure(inner: &mut Inner, id: &str) -> bool {
@@ -1039,6 +1048,31 @@ mod tests {
     }
 
     #[test]
+    fn n10_outside_owner_failed_write_keeps_tracking_and_recovers_without_restart() {
+        let f = Fixture::new();
+        f.baseline();
+        fs::remove_file(&f.owner.path).unwrap();
+        fs::create_dir(&f.owner.path).unwrap();
+        f.sample(2, 2, 3., false);
+        assert!(f.owner.inner.lock().unwrap().unsaved);
+        assert!(
+            f.owner.used(ID),
+            "outside use observed while the disk is unwritable is still protected"
+        );
+        assert!(
+            !f.owner.protected("cx-new"),
+            "a failed write loses no evidence and must not veto every account"
+        );
+        assert!(!f.owner.inner.lock().unwrap().failed.load(Ordering::Acquire));
+        fs::remove_dir(&f.owner.path).unwrap();
+        f.sample(2, 3, 3., false);
+        assert!(!f.owner.inner.lock().unwrap().unsaved);
+        let restored = OutsideOwner::new_at(f.home.path(), at(2, 4));
+        assert!(restored.used(ID), "the retry must persist the whole image");
+        assert!(!restored.protected("cx-new"));
+    }
+
+    #[test]
     fn n10_outside_owner_failed_clear_preserves_mark_and_unknown_is_not_attribution() {
         let f = Fixture::new();
         f.mark();
@@ -1051,14 +1085,15 @@ mod tests {
             f.owner.used(ID),
             "a failed durable clear must retain the old mark"
         );
-        assert!(f.owner.protected("cx-new"));
-        assert!(
-            !f.owner.used("cx-new"),
-            "state loss must not invent an outside label"
-        );
+        assert!(!f.owner.protected("cx-new"));
+        f.sample(4, 8, 0., false);
+        assert!(f.owner.used(ID), "still no durable clear");
         let restored = OutsideOwner::new_at(f.home.path(), at(4, 2));
         assert!(restored.protected("cx-new"));
-        assert!(!restored.used("cx-new"));
+        assert!(
+            !restored.used("cx-new"),
+            "state loss must not invent an outside label"
+        );
     }
 
     #[test]
