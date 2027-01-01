@@ -279,6 +279,53 @@ async fn connect_gives_the_state_and_the_route_once_without_the_token() {
 }
 
 #[tokio::test]
+async fn pace_reserve_keeps_editor_values_and_projects_effective_windows() {
+    let core = Core::start().await;
+    let mut source = locked(&core.replies)["GET /admin/v1/state"].1.clone();
+    let row = &mut source["accounts"][1];
+    row["reserve_5h"] = json!(40);
+    row["reserve_7d"] = json!(100);
+    row["reserve_status"] = json!({
+        "pace_uses_reserve":true,"pace_reserve_until":4_000_000_000_i64,"inflight":0
+    });
+    row["windows"] = json!([
+        {"name":"5h","used_pct":80.0,"reset_at":null,"observed_at":null,"status":null},
+        {"name":"7d","used_pct":20.0,"reset_at":null,"observed_at":null,"status":null}
+    ]);
+    core.on("GET /admin/v1/state", 200, source);
+    let reply = core.ask(json!({"op":"connect"})).await;
+    assert!(reply["state"]["data_at"].is_string(), "{reply}");
+    let row = &reply["state"]["accounts"][1];
+    assert_eq!(row["pace_uses_reserve"], true);
+    assert_eq!(row["pace_reserve_until"], 4_000_000_000_i64);
+    assert_eq!(row["reserve_5h"], 40);
+    assert_eq!(row["reserve_7d"], 100);
+    assert_eq!(row["windows"][0]["reserve_pct"], 0);
+    assert_eq!(row["windows"][1]["reserve_pct"], 100);
+}
+
+#[tokio::test]
+async fn expired_reserve_permission_does_not_hide_saved_floor() {
+    let core = Core::start().await;
+    let mut source = locked(&core.replies)["GET /admin/v1/state"].1.clone();
+    let row = &mut source["accounts"][1];
+    row["reserve_7d"] = json!(40);
+    row["reserve_status"] = json!({
+        "pace_uses_reserve":true,"pace_reserve_until":1,"inflight":0
+    });
+    row["windows"] = json!([
+        {"name":"7d","used_pct":80.0,"reset_at":null,"observed_at":null,"status":null}
+    ]);
+    core.on("GET /admin/v1/state", 200, source);
+    let reply = core.ask(json!({"op":"connect"})).await;
+    assert!(reply["state"]["data_at"].is_string(), "{reply}");
+    let row = &reply["state"]["accounts"][1];
+    assert_eq!(row["pace_uses_reserve"], false);
+    assert!(row["pace_reserve_until"].is_null());
+    assert_eq!(row["windows"][0]["reserve_pct"], 40);
+}
+
+#[tokio::test]
 async fn reserve_decisions_survive_admin_and_presentation_without_rounding_or_cross_window_leak() {
     let core = Core::start().await;
     let mut accounts = accounts_json();
@@ -824,6 +871,9 @@ async fn codex_pace_is_one_revisioned_setting_and_does_not_touch_manual_speed() 
             )]
         );
     }
+    let opt_in = json!({"mode":"boost","until":4_000_000_000_i64,"slow_fast":false,"accounts":["cx-00000b"],"use_reserve":true});
+    assert_eq!(error(&core.ask(request(&opt_in)).await), "invalid");
+    assert!(core.sent().is_empty());
     for id in ["cl-00000a", "cx-ffffff"] {
         let pace =
             json!({"mode":"boost","until":4_000_000_000_i64,"slow_fast":false,"accounts":[id]});
@@ -837,6 +887,19 @@ async fn codex_pace_is_one_revisioned_setting_and_does_not_touch_manual_speed() 
     extra["args"]["codex_speed"] = json!({});
     assert_eq!(error(&core.ask(extra).await), "invalid");
     assert!(core.sent().is_empty());
+    let mut prefs = settings("r1");
+    prefs["runtime"] = json!({"burst_new_sessions":4,"spread_threshold":3,"gate_weekly_pct":97.0,
+        "account_spread_thresholds":{},"pace_reserve_supported":true});
+    core.on("GET /admin/v1/settings", 200, prefs);
+    let reply = core.ask(request(&opt_in)).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        core.sent(),
+        [(
+            "PATCH /admin/v1/settings".into(),
+            json!({"revision":"r1","codex_pace":opt_in})
+        )]
+    );
 }
 
 #[tokio::test]
@@ -880,6 +943,18 @@ async fn codex_pace_separates_saved_runtime_and_last_decision_and_respects_priva
     assert_eq!(state["accounts"][1]["name"]["main"], "c***a***");
     assert!(state["accounts"][2]["pace_status"].is_null());
     assert!(!state.to_string().contains("cx-00000a@example.invalid"));
+    prefs["runtime"]["pace_reserve_supported"] = json!(true);
+    prefs["codex_pace"]["use_reserve"] = json!(true);
+    core.on("GET /admin/v1/settings", 200, prefs.clone());
+    let supported = core.ask(json!({"op":"read"})).await;
+    assert_eq!(
+        supported["state"]["settings"]["codex_pace"]["use_reserve"],
+        true
+    );
+    assert_eq!(
+        supported["state"]["runtime"]["codex_pace"]["use_reserve"],
+        false
+    );
     prefs["codex_pace"]["until"] = json!(1);
     prefs["runtime"]["codex_pace_deadlines"] = json!({});
     prefs["runtime"]["codex_pace_status"] = json!({"cx-00000a":"no_slow"});

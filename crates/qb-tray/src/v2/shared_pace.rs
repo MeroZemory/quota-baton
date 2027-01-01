@@ -95,20 +95,38 @@ impl Plan {
                     && !actual_credits(a)
                     && matches!(r.state, DisplayState::InUse | DisplayState::Ready)
             });
-            let statuses: Vec<_> = rows
-                .map(|r| self.pace(r, now, end).unwrap_or(Pace::Measuring))
-                .collect();
-            let line = caption(
-                &statuses,
-                &local_time(end, now, false),
-                crate::i18n::language() == crate::i18n::UiLanguage::En,
-            );
+            let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
+            let mut deadlines = BTreeMap::<DateTime<Utc>, Vec<Pace>>::new();
+            let mut statuses = Vec::new();
+            for row in rows {
+                let due = goal_time(row, now, end);
+                let status = self.pace(row, now, end).unwrap_or(Pace::Measuring);
+                deadlines.entry(due).or_default().push(status);
+                statuses.push(status);
+            }
+            // 한 계정의 짧은 시한을 나머지 계정에도 적용한 것처럼 표시하지 않는다.
+            let clock = if deadlines.len() > 1 {
+                if en {
+                    "each deadline"
+                } else {
+                    "계정별 마감"
+                }
+                .to_owned()
+            } else {
+                local_time(deadlines.keys().next().copied().unwrap_or(end), now, false)
+            };
+            let line = caption(&statuses, &clock, en);
             s.accessible_name.push_str(" · ");
             s.accessible_name.push_str(&line);
-            if let Some(extra) = detail(
-                &statuses,
-                crate::i18n::language() == crate::i18n::UiLanguage::En,
-            ) {
+            let mut notes = Vec::new();
+            if deadlines.len() > 1 {
+                for (due, group) in deadlines {
+                    notes.push(caption(&group, &local_time(due, now, false), en));
+                }
+            }
+            notes.extend(detail(&statuses, en));
+            if !notes.is_empty() {
+                let extra = notes.join("\n");
                 s.accessible_name.push_str(" · ");
                 s.accessible_name.push_str(&extra);
                 s.tooltip = format!("{extra}\n{}", s.tooltip);
@@ -122,6 +140,8 @@ impl Plan {
         if !takes_requests(a) {
             return None;
         }
+        let reserve_end = a.pace_reserve_until(now);
+        let end = reserve_end.map_or(end, |at| end.min(at));
         let mut weekly = None;
         let mut short = None;
         let policy = self
@@ -159,7 +179,11 @@ impl Plan {
             }
             let guard =
                 u8::from(a.provider == "codex" && !a.allow_credits && has_available_credits(a));
-            let floor = guard.max(reserve_floor(a, w).unwrap_or_default());
+            let floor = guard.max(if reserve_end.is_some() {
+                reserve_floor(a, w).unwrap_or_default()
+            } else {
+                saved_reserve(a, w)
+            });
             if left <= guard || floor >= 100 || (left <= floor && !(flexible && floor > guard)) {
                 return None;
             }
@@ -208,6 +232,21 @@ impl Plan {
             weekly.as_ref().and(short.as_ref()),
         ))
     }
+}
+// 주간 한도를 우선하고 없을 때만 짧은 한도를 소진 목표로 삼는다.
+// 짧은 한도가 먼저 초기화되더라도 주간 사용 목표의 마감은 바꾸지 않는다.
+fn goal_time(r: &AccountRow, now: DateTime<Utc>, shared: DateTime<Utc>) -> DateTime<Utc> {
+    let Some(until) = r.raw.pace_reserve_until(now) else {
+        return shared;
+    };
+    let goal = r
+        .windows
+        .iter()
+        .find(|w| reserve_field(w) == Some("7d"))
+        .or_else(|| r.windows.iter().find(|w| reserve_field(w) == Some("5h")));
+    goal.and_then(|w| w.reset)
+        .filter(|reset| *reset > now)
+        .map_or(shared.min(until), |reset| reset.min(shared).min(until))
 }
 fn hours(t: Duration) -> f64 {
     t.num_milliseconds() as f64 / 3_600_000.
@@ -457,6 +496,107 @@ mod tests {
         assert_eq!(verdict(&a), Some(Pace::Enough));
         a["allow_credits"] = json!(true);
         assert_eq!(verdict(&a), Some(Pace::Uncertain));
+    }
+
+    #[test]
+    fn reserve_use_ends_before_shared_goal_and_actual_reset() {
+        let until = now() + Duration::hours(1);
+        let shared = now() + Duration::hours(4);
+        let reset = now() + Duration::hours(7);
+        let plan = Plan {
+            codex_reset_at: Some(shared.timestamp()),
+            ..Default::default()
+        };
+        let mut a = account("early", 60., 20.);
+        a["reserve_7d"] = json!(40);
+        a["reserve_status"] = json!({
+            "pace_uses_reserve":true, "pace_reserve_until":until.timestamp(), "inflight":0
+        });
+        a["windows"][0]["reset_at"] = json!(reset);
+        a["usage_forecast"]["windows"][0]["reset_at"] = json!(reset);
+        let raw_eta = now() + Duration::hours(3);
+        a["usage_forecast"]["earliest_window"] = json!("7d");
+        a["usage_forecast"]["windows"][0]["outcome"] = json!("exhaustion");
+        a["usage_forecast"]["windows"][0]["exhaustion_at"] = json!(raw_eta);
+        a["usage_forecast"]["windows"][0]["seconds_to_exhaustion"] = json!(10_800);
+        for lang in [UiLanguage::Ko, UiLanguage::En] {
+            with_language(lang, || {
+                let en = lang == UiLanguage::En;
+                let mut view = project(vec![a.clone()]);
+                let row = &view.sections[1].rows[0];
+                assert_eq!(row.raw.pace_reserve_until(now()), Some(until));
+                assert_eq!(reserve_floor(&row.raw, &row.windows[0]), None);
+                // 잔량 60%를 시간당 20%p씩 쓰면 4시간 안에는 되지만 1시간 안에는 안 된다.
+                assert_eq!(plan.pace(row, now(), shared), Some(Pace::Behind));
+                let display = summary_forecast(&row.raw, now());
+                assert_eq!(display.windows[0].exhaustion_at, None);
+                assert_eq!(display.earliest_window, None);
+                assert_eq!(display.windows[0].reset_at, Some(reset));
+                assert_eq!(
+                    account_forecast(&row.raw, now()).windows[0].exhaustion_at,
+                    Some(raw_eta)
+                );
+                assert!(!row.forecast_warning);
+                assert!(
+                    !row.forecast_tooltip
+                        .contains(&local_time(raw_eta, now(), false))
+                );
+                let early = local_time(until, now(), false);
+                let later = local_time(shared, now(), false);
+                assert!(row.subscription_lines.iter().any(|s| s.contains(&early)));
+                plan.apply(&mut view, now());
+                assert_eq!(
+                    view.summaries[1].flyout_forecast,
+                    caption(&[Pace::Behind], &early, en)
+                );
+                let mut mixed = project(vec![a.clone(), account("normal", 60., 20.)]);
+                plan.apply(&mut mixed, now());
+                let summary = &mixed.summaries[1];
+                assert!(summary.flyout_forecast.contains(if en {
+                    "each deadline"
+                } else {
+                    "계정별 마감"
+                }));
+                assert!(
+                    summary
+                        .tooltip
+                        .contains(&caption(&[Pace::Behind], &early, en))
+                );
+                assert!(
+                    summary
+                        .tooltip
+                        .contains(&caption(&[Pace::Enough], &later, en))
+                );
+                // 허용 종료 전에 닿을 수 있는 한도의 소진 경고는 그대로 둔다.
+                let mut longer = a.clone();
+                longer["reserve_status"]["pace_reserve_until"] = json!(shared.timestamp());
+                let later = project(vec![longer]);
+                let row = &later.sections[1].rows[0];
+                assert_eq!(
+                    summary_forecast(&row.raw, now()).windows[0].exhaustion_at,
+                    Some(raw_eta)
+                );
+                assert!(row.forecast_warning);
+            });
+        }
+    }
+
+    #[test]
+    fn missing_or_elapsed_reserve_deadline_restores_the_saved_floor() {
+        let mut a = account("restored", 60., 10.);
+        a["reserve_7d"] = json!(40);
+        for until in [Value::Null, json!(now().timestamp()), json!(i64::MAX)] {
+            a["reserve_status"] = json!({
+                "pace_uses_reserve":true,"pace_reserve_until":until,"inflight":0
+            });
+            let view = project(vec![a.clone()]);
+            let row = &view.sections[1].rows[0];
+            assert!(!row.raw.pace_uses_reserve());
+            assert_eq!(reserve_floor(&row.raw, &row.windows[0]), Some(40));
+            let shared = now() + Duration::hours(4);
+            assert_eq!(goal_time(row, now(), shared), shared);
+            assert_eq!(plan().pace(row, now(), shared), Some(Pace::Enough));
+        }
     }
     #[test]
     fn acceleration_only_block_and_missing_data_cannot_turn_into_success() {

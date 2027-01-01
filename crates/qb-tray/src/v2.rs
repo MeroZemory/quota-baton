@@ -124,6 +124,31 @@ pub struct Account {
     pub extra: Map<String, Value>,
 }
 impl Account {
+    pub(crate) fn pace_uses_reserve(&self) -> bool {
+        self.provider == "codex"
+            && self
+                .reserve_status
+                .as_ref()
+                .is_some_and(|s| s.pace_uses_reserve && s.pace_reserve_until.is_some())
+    }
+
+    /// 코어가 확인한 해당 계정의 예약분 사용 시한이다. 공통 일정이나 실제 초기화와 다르다.
+    pub(crate) fn pace_reserve_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if !self.pace_uses_reserve() {
+            return None;
+        }
+        DateTime::from_timestamp(self.reserve_status.as_ref()?.pace_reserve_until?, 0)
+            .filter(|at| *at > now)
+    }
+
+    fn effective_floor(&self, saved: u8) -> u8 {
+        if saved < 100 && self.pace_uses_reserve() {
+            0
+        } else {
+            saved
+        }
+    }
+
     pub fn alerts_enabled(&self) -> bool {
         crate::tray_icon::signals::account_alerts_allowed(
             &self.provider,
@@ -505,12 +530,18 @@ pub fn project_with_connection(
     online: bool,
 ) -> serde_json::Result<View> {
     let mut raw: State = serde_json::from_str(json)?;
-    if !online {
-        for a in &mut raw.accounts {
+    let now = DateTime::<Utc>::from(now);
+    for a in &mut raw.accounts {
+        if !online {
             a.reserve_status = None;
+        } else if a.pace_reserve_until(now).is_none()
+            && let Some(status) = &mut a.reserve_status
+        {
+            // 새 관측이 없어도 만료된 허용을 막대나 계정 안내에 남기지 않는다.
+            status.pace_uses_reserve = false;
+            status.pace_reserve_until = None;
         }
     }
-    let now = DateTime::<Utc>::from(now);
     let mut sections = Vec::new();
     let mut summaries = Vec::new();
     let mut excluded_rows = Vec::new();
@@ -1309,14 +1340,15 @@ fn bar_tone(a: &Account, remaining: Option<u8>, reserve: Option<u8>) -> BarTone 
 
 /// The enabled C7.5 reserve that protects this account window, if any.
 pub(crate) fn reserve_floor(a: &Account, window: &WindowMetric) -> Option<u8> {
-    if !window.account_scoped {
-        return None;
-    }
-    let floor = match reserve_field(window)? {
-        "5h" => a.reserve_5h,
-        _ => a.reserve_7d,
-    };
+    let floor = a.effective_floor(saved_reserve(a, window));
     (floor > 0).then_some(floor)
+}
+pub(crate) fn saved_reserve(a: &Account, window: &WindowMetric) -> u8 {
+    match reserve_field(window) {
+        Some("5h") => a.reserve_5h,
+        Some("7d") => a.reserve_7d,
+        _ => 0,
+    }
 }
 /// Which of the two saved reserves holds for this window.
 pub(crate) fn reserve_field(window: &WindowMetric) -> Option<&'static str> {
@@ -1424,7 +1456,15 @@ pub fn subscription_lines(a: &Account, now: DateTime<chrono::FixedOffset>) -> Ve
 pub fn account_notes(a: &Account, now: DateTime<chrono::FixedOffset>) -> Vec<String> {
     let mut lines = subscription_lines(a, now);
     let en = crate::i18n::language() == crate::i18n::UiLanguage::En;
-    if let Some(summary) = reserve_status::summary(a, en) {
+    if let Some(mut summary) = reserve_status::summary(a, en) {
+        if let Some(until) = a.pace_reserve_until(now.to_utc()) {
+            let clock = local_time(until, now.to_utc(), false);
+            summary.push_str(&if en {
+                format!(" until {clock}")
+            } else {
+                format!(" · {clock}까지")
+            });
+        }
         lines.push(summary);
         return lines;
     }
@@ -1539,6 +1579,14 @@ fn project_row(a: &Account, name_parts: AccountName, now: DateTime<Utc>) -> Acco
     let mut forecast_tooltip = a.usage_forecast.as_ref().map_or_else(
         || forecast_summary.text.clone(),
         |forecast| {
+            let mut display;
+            let forecast = if let Some(until) = a.pace_reserve_until(now) {
+                display = forecast.clone();
+                limit_reserve_forecast(a, &mut display, until);
+                &display
+            } else {
+                forecast
+            };
             if english {
                 crate::i18n::forecast::lines(forecast, actual_credits(a))
             } else {
@@ -1658,6 +1706,64 @@ pub(crate) fn detailed_row(row: &AccountRow, now: DateTime<Utc>) -> AccountRow {
 }
 
 pub fn summary_forecast(
+    a: &Account,
+    now: DateTime<Utc>,
+) -> qb_core::usage_forecast::AccountUsageForecast {
+    let mut forecast = account_forecast(a, now);
+    // 먼저 닿는 한도가 이미 확인됐으면 다른 창의 늦은 예측 때문에 그 경고를 없애지 않는다.
+    if let Some(until) = a.pace_reserve_until(now)
+        && qb_core::usage_forecast_display::limiting_window(&forecast)
+            .and_then(|w| w.exhaustion_at)
+            .is_some_and(|at| at > until)
+    {
+        limit_reserve_forecast(a, &mut forecast, until);
+    }
+    forecast
+}
+
+// 원본 측정값과 초기화 시각은 유지한다. 허용 기간 이후에도 예약분을 계속 쓸 때만
+// 성립하는 소진 시각을 트레이 요약·툴팁과 앱의 계정·공급자 요약에서 제외한다.
+fn limit_reserve_forecast(
+    a: &Account,
+    forecast: &mut qb_core::usage_forecast::AccountUsageForecast,
+    until: DateTime<Utc>,
+) {
+    use qb_core::usage_forecast::ForecastOutcome;
+    for w in &mut forecast.windows {
+        let saved = match window_minutes(&w.name) {
+            Some(1..=1440) => a.reserve_5h,
+            Some(_) => a.reserve_7d,
+            None => continue,
+        };
+        if !(1..100).contains(&saved)
+            || a.windows
+                .iter()
+                .any(|raw| raw.name == w.name && !account_window(raw))
+        {
+            continue;
+        }
+        if w.outcome == ForecastOutcome::Exhaustion && w.exhaustion_at.is_some_and(|at| at > until)
+        {
+            w.exhaustion_at = None;
+            w.seconds_to_exhaustion = None;
+            w.outcome = ForecastOutcome::NoFiniteForecast;
+            if forecast.earliest_window.as_ref() == Some(&w.name) {
+                forecast.earliest_window = None;
+            }
+        }
+        if let Some(recent) = &mut w.secondary_recent
+            && recent.outcome == ForecastOutcome::Exhaustion
+            && recent.exhaustion_at.is_some_and(|at| at > until)
+        {
+            recent.exhaustion_at = None;
+            recent.seconds_to_exhaustion = None;
+            recent.outcome = ForecastOutcome::NoFiniteForecast;
+        }
+    }
+}
+
+// 앱은 창별 0% 예상에서 크레딧 보호선에 닿는 시각을 먼저 구한 뒤 허용 종료와 대조한다.
+pub(crate) fn account_forecast(
     a: &Account,
     now: DateTime<Utc>,
 ) -> qb_core::usage_forecast::AccountUsageForecast {
@@ -2582,7 +2688,7 @@ pub fn bar_key(view: &View) -> &'static str {
         .raw
         .accounts
         .iter()
-        .any(|a| a.reserve_5h > 0 || a.reserve_7d > 0);
+        .any(|a| a.effective_floor(a.reserve_5h) > 0 || a.effective_floor(a.reserve_7d) > 0);
     match (crate::i18n::language(), reserve) {
         (crate::i18n::UiLanguage::En, true) => {
             "White tick · time left      Amber tick · keep unused"

@@ -30,6 +30,10 @@ fn labels<'a>(
     .into_iter()
     .filter_map(move |(name, n, w)| {
         let w = w.as_ref()?;
+        let n = a.effective_floor(n);
+        if n == 0 && a.pace_uses_reserve() {
+            return None;
+        }
         let mode = match (w.flexible && n < 100, en) {
             (true, true) => "flexible",
             (true, false) => "유연",
@@ -95,6 +99,20 @@ pub(crate) fn summary(a: &Account, en: bool) -> Option<String> {
         })
         .map(|(label, _)| label)
         .collect::<Vec<_>>();
+    if a.pace_uses_reserve()
+        && [a.reserve_5h, a.reserve_7d]
+            .into_iter()
+            .any(|n| (1..100).contains(&n))
+    {
+        items.push(
+            if en {
+                "Speed plan includes reserves below 100%"
+            } else {
+                "속도 계획에서 100% 미만 예약분도 사용"
+            }
+            .into(),
+        );
+    }
     if items.is_empty() {
         return None;
     }

@@ -150,7 +150,7 @@ impl RelayState {
                 if target.end < end {
                     continue;
                 }
-                let a = self.store.pace_account(key, revision)?;
+                let mut a = self.store.pace_account(key, revision)?;
                 if a.provider != Provider::Codex
                     || !a.eligible_at(None, now)
                     || a.quota_cooling.is_some()
@@ -158,6 +158,13 @@ impl RelayState {
                     return None;
                 }
                 let q = self.observability.quota_snapshot(key)?;
+                crate::account_runtime::quota_policy::include_reserve(
+                    &self.store,
+                    &self.observability,
+                    &mut a,
+                    Some(&q),
+                    now,
+                );
                 let s = sample(&q, now, target.end, [a.reserve_5h, a.reserve_7d]).ok()?;
                 if s.end != end {
                     continue;

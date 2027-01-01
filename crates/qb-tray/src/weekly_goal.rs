@@ -87,7 +87,7 @@ impl Goal {
     fn project(&self, a: &Account, w: &WindowMetric, now: DateTime<Utc>) -> Option<Pace> {
         let reset = w.reset?;
         let remaining = w.remaining?;
-        let floor = a.reserve_7d;
+        let floor = crate::v2::reserve_floor(a, w).unwrap_or(0);
         if a.provider != "codex"
             || !w.account_scoped
             || !matches!(w.raw.name.as_str(), "7d" | "secondary" | "10080m")

@@ -1,4 +1,4 @@
-//! 배정이 끝난 요청에 한해 속도를 정한다. 배정, 유료 사용, 리셋 권한은 바꾸지 않는다.
+//! 구독량 목표는 배정부터, 속도는 전송할 때 적용한다. 두 판단 모두 같은 회차를 사용한다.
 use super::RelayState;
 use crate::{
     accounts::{Account, Provider},
@@ -38,16 +38,19 @@ pub(super) fn original(bytes: &[u8]) -> Original {
     }
 }
 
-pub(super) struct Controller(Mutex<Inner>, DateTime<Utc>);
+#[derive(Clone)]
+pub(crate) struct Controller(std::sync::Arc<Mutex<Inner>>, DateTime<Utc>);
 
 impl Default for Controller {
     fn default() -> Self {
-        Self(Mutex::default(), Utc::now())
+        Self(Default::default(), Utc::now())
     }
 }
 
 #[derive(Default)]
 struct Inner {
+    poller: std::sync::Weak<crate::quota::UsagePoller>,
+    reserve_plan: Option<CodexPace>,
     epoch: u64,
     accounts: BTreeMap<String, Track>,
     // 정책을 껐다 켜도 같은 관측을 두 번 쓰지 않는다. 만료된 표본은 다음 변경 때 버린다.
@@ -59,6 +62,7 @@ struct Track {
     // 회차 변경, 조기 마감, 리셋권 사용을 감지하면 같은 허용을 연장하지 않는다.
     end: Option<i64>,
     grant: Option<String>,
+    goal: (bool, i64),
     cycle: BTreeMap<String, (i64, f64)>,
     stopped: bool,
     last_raise: Option<DateTime<Utc>>,
@@ -82,9 +86,21 @@ pub(super) struct Proposal {
 }
 
 impl Controller {
+    // 관측 저장소는 릴레이보다 먼저 만들어진다. 가속의 시작 기준은 릴레이가 준비된 시각이다.
+    pub(super) fn for_relay(&self, poller: &std::sync::Arc<crate::quota::UsagePoller>) -> Self {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).poller = std::sync::Arc::downgrade(poller);
+        Self(self.0.clone(), Utc::now())
+    }
+
+    #[cfg(test)]
     pub(super) fn reset(&self, targets: BTreeMap<String, Option<Target>>) {
+        self.apply(targets, &CodexPace::default());
+    }
+
+    pub(super) fn apply(&self, targets: BTreeMap<String, Option<Target>>, plan: &CodexPace) {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         g.epoch = g.epoch.wrapping_add(1);
+        g.reserve_plan = plan.use_reserve.then(|| plan.clone());
         let now = Utc::now();
         for (id, track) in std::mem::take(&mut g.accounts) {
             if let Some(at) = track.last_raise {
@@ -102,6 +118,7 @@ impl Controller {
             if let Some(target) = target {
                 t.end = Some(target.end);
                 t.grant = target.grant;
+                t.goal = target.goal;
             } else {
                 t.stopped = true;
                 t.status = "stopped";
@@ -117,9 +134,9 @@ impl Controller {
                 continue;
             };
             if track.end.is_some_and(|end| end <= now)
-                || target
-                    .as_ref()
-                    .is_some_and(|t| Some(t.end) != track.end || t.grant != track.grant)
+                || target.as_ref().is_some_and(|t| {
+                    Some(t.end) != track.end || t.grant != track.grant || t.goal != track.goal
+                })
             {
                 track.stopped = true;
             } else if target.is_none() {
@@ -151,6 +168,97 @@ impl Controller {
                 )
             })
             .collect()
+    }
+
+    // 설정 화면을 열지 않거나 요청 속도를 고정해도 새 회차의 허용은 상속하지 않는다.
+    // 캐시의 쓰기 잠금 아래서 호출되므로 여기서는 다른 잠금을 얻지 않는다.
+    pub(crate) fn observe_reserve_cycle(&self, id: &str, q: &Value, now: DateTime<Utc>) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.reserve_plan.is_none() {
+            return;
+        }
+        if let Some(t) = g.accounts.get_mut(id)
+            && !t.stopped
+            && let Some(end) = t.end
+            && let Ok(s) = sample(q, now, end, [0, 0])
+        {
+            t.observe(&s, end, now.timestamp());
+        }
+    }
+
+    #[cfg(test)]
+    fn reserve_active(&self, id: &str, plan: &CodexPace, q: &Value, now: DateTime<Utc>) -> bool {
+        self.reserve_until(id, plan, q, now, Default::default())
+            .is_some()
+    }
+
+    pub(crate) fn reserve_until(
+        &self,
+        id: &str,
+        plan: &CodexPace,
+        q: &Value,
+        now: DateTime<Utc>,
+        policy: crate::config::QuotaPolicy,
+    ) -> Option<i64> {
+        if !plan.use_reserve
+            || plan.mode == Mode::Off
+            || plan.until <= now.timestamp()
+            || !plan.accounts.iter().any(|key| key == id)
+            || q["pending_resets"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+            || q["signals"]["limit_reached"] == true
+            || q["signals"]["serving_from_credits"] == true
+            || q["signals"]["active_limit"] == "credits"
+        {
+            return None;
+        }
+        let s = sample(q, now, plan.until, [0, 0]).ok()?;
+        // 재고 잠금과 관측 잠금을 동시에 보유하지 않는다. 단일 조회에서 확인한
+        // 리셋권과 마감만 인정한다. 일시적인 조회 실패는 기존 예약으로 복귀한다.
+        let grant = if plan.mode == Mode::Balance && policy.boost_expiry {
+            let poller = self.0.lock().ok()?.poller.upgrade()?;
+            let inventory = poller.reset_credit_cached(id, Provider::Codex);
+            let credit = crate::reset_credits::model::choose(&inventory, now).ok()?;
+            let qb_proto::reset_credits::ResetCreditExpiry::At { at } = &credit.expires_at else {
+                return None;
+            };
+            let end = at
+                .parse::<DateTime<Utc>>()
+                .ok()?
+                .timestamp()
+                .checked_sub(300)?;
+            Some((credit.id.clone(), end))
+        } else {
+            None
+        };
+        let mut g = self.0.lock().ok()?;
+        if g.reserve_plan.as_ref() != Some(plan) {
+            return None;
+        }
+        let t = g.accounts.get_mut(id)?;
+        let end = t.end?;
+        if plan.mode == Mode::Balance
+            && (t.goal != (policy.boost_expiry, policy.boost_until)
+                || grant.as_ref().is_some_and(|(key, at)| match &t.grant {
+                    Some(original) => original != key || *at != end,
+                    None => *at <= end,
+                }))
+        {
+            t.stopped = true;
+        }
+        // 변경 전 복사한 스냅샷과 적용 직후 아직 확인하지 못한 회차는 허용하지 않는다.
+        (!t.stopped
+            && now.timestamp() < end
+            && t.cycle.len() == s.cycle.len()
+            && s.cycle.iter().all(|(key, (reset, used))| {
+                t.cycle
+                    .get(key)
+                    .is_some_and(|(r, u)| r.abs_diff(*reset) <= 60 && used == u)
+            })
+            && s.room > 0.
+            && (s.room > 1. || safe_credits(&q["credits"])))
+        .then_some(end.min(s.valid_until))
     }
 
     pub(super) fn feedback(&self, id: &str, epoch: u64, reported: &str) {
@@ -189,6 +297,7 @@ fn safe_credits(credits: &Value) -> bool {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
+    goal: (bool, i64),
     end: i64,
     grant: Option<String>,
 }
@@ -207,6 +316,16 @@ fn sample(
     now: DateTime<Utc>,
     end: i64,
     floors: [u8; 2],
+) -> Result<Sample, &'static str> {
+    read_sample(q, now, end, floors, true)
+}
+
+fn read_sample(
+    q: &Value,
+    now: DateTime<Utc>,
+    end: i64,
+    floors: [u8; 2],
+    fresh: bool,
 ) -> Result<Sample, &'static str> {
     let mut sample = Sample {
         observed: now,
@@ -236,7 +355,7 @@ fn sample(
             .as_str()
             .and_then(|v| v.parse::<DateTime<Utc>>().ok())
             .ok_or("unknown")?;
-        if at > now || (now - at).num_seconds() >= STALE_SECS || reset <= now {
+        if at > now || (fresh && (now - at).num_seconds() >= STALE_SECS) || reset <= now {
             return Err("stale");
         }
         sample
@@ -342,20 +461,61 @@ mod group;
 impl RelayState {
     // 적용 후 첫 요청 전에도 회차가 바뀔 수 있다. 이미 확인된 창만 비교하며,
     // 마감 확인·설정 조회만으로 가속 권한이나 추가 사용량 표본을 만들지 않는다.
+    // poll_ready 이후와 HTTP 본문 준비가 끝난 직후에 호출한다. 새 관측과 현재
+    // 계획으로만 검사한다. 이 시점에는 디스크 읽기와 비동기 대기가 허용되지 않는다.
+    pub(crate) fn reserve_dispatch_allowed(&self, id: &str, model: Option<&str>) -> bool {
+        let Some(mut account) = self.store.reserve_recheck_account(id) else {
+            return true;
+        };
+        // 모델 권한 거절은 계정 냉각과 별도로 카탈로그에도 기록된다.
+        if self.accounts.blocked_in_memory(id)
+            || model.is_some_and(|model| {
+                !self
+                    .catalogs
+                    .entitled_accounts(std::slice::from_ref(&account.id), model, true)
+                    .is_ok_and(|entitled| entitled.contains(id))
+            })
+        {
+            return false;
+        }
+        // 예약이 없는 창에서도 대기 중 실제 한도나 유료 사용 보호선에 닿을 수 있다.
+        let quota = self
+            .accounts
+            .selection_quota(&account, self.observability.quota_snapshot(id));
+        crate::account_runtime::quota_policy::project(
+            &self.store,
+            &self.observability,
+            &mut account,
+            quota.as_ref(),
+            Utc::now(),
+        );
+        self.bindings.account_dispatch_eligible(
+            &crate::bindings::Candidate {
+                quota,
+                account,
+                inflight: 0,
+            },
+            model,
+        )
+    }
+
     pub(super) fn check_pace_cycles(&self, plan: &CodexPace, now: DateTime<Utc>) {
         for id in &plan.accounts {
-            let Some(q) = self.observability.quota_snapshot(id) else {
-                continue;
-            };
-            let Ok(s) = sample(&q, now, plan.until, [0, 0]) else {
-                continue;
-            };
+            // 오래된 수치로 허용하지는 않지만, 그 수치가 속한 회차는 적용 시점에 고정한다.
+            let seed = self
+                .observability
+                .quota_snapshot(id)
+                .and_then(|q| read_sample(&q, now, plan.until, [0, 0], !plan.use_reserve).ok());
             let mut state = self.pace.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(track) = state.accounts.get_mut(id)
                 && !track.stopped
                 && let Some(deadline) = track.end
             {
-                track.observe(&s, deadline, now.timestamp());
+                if let Some(s) = seed {
+                    track.observe(&s, deadline, now.timestamp());
+                } else if plan.use_reserve && track.cycle.is_empty() {
+                    track.stopped = true;
+                }
             }
         }
     }
@@ -415,6 +575,7 @@ impl RelayState {
         now: DateTime<Utc>,
     ) -> Option<Target> {
         let mut target = Target {
+            goal: (false, 0),
             end: plan.until,
             grant: None,
         };
@@ -424,6 +585,7 @@ impl RelayState {
                 target.end = target.end.min(common);
             }
             let policy = self.store.quota_policy(id);
+            target.goal = (policy.boost_expiry, policy.boost_until);
             if policy.boost_expiry {
                 let inv = self.quota.reset_credit_cached(id, Provider::Codex);
                 let grant = crate::reset_credits::model::choose(&inv, now).ok()?;
@@ -566,6 +728,15 @@ impl RelayState {
         }
         let q = self.observability.quota_snapshot(&a.id).ok_or("unknown")?;
         let target = self.pace_target(&a.id, plan, now).ok_or("waiting")?;
+        let mut effective = a.clone();
+        crate::account_runtime::quota_policy::include_reserve(
+            &self.store,
+            &self.observability,
+            &mut effective,
+            Some(&q),
+            now,
+        );
+        let a = &effective;
         let mut bounds = None;
         if plan.mode == Mode::Balance {
             let stamp = q["observed_at"]

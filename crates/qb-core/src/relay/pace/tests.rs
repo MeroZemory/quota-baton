@@ -161,6 +161,7 @@ async fn pace_dispatch_uses_live_scope_original_and_newest_quota() {
             until: Utc::now().timestamp() + 1800,
             slow_fast: false,
             account_first: true,
+            use_reserve: false,
             accounts: vec![id.clone()],
         },
         ..Config::default()
@@ -429,10 +430,12 @@ fn pace_feedback_cannot_cross_a_policy_change() {
         until: 100,
         slow_fast: true,
         account_first: false,
+        use_reserve: false,
     };
     let targets = BTreeMap::from([(
         "cx-123abc".to_string(),
         Some(Target {
+            goal: (false, 0),
             end: i64::MAX,
             grant: None,
         }),
@@ -445,4 +448,324 @@ fn pace_feedback_cannot_cross_a_policy_change() {
     assert_eq!(controller.status(&plan)["cx-123abc"], "waiting");
     controller.feedback("cx-123abc", 2, "priority");
     assert_eq!(controller.status(&plan)["cx-123abc"], "waiting");
+}
+
+#[tokio::test]
+async fn pace_reserve_plan_dispatch_and_restore() {
+    use crate::{
+        accounts::{AccountStore, Identity, Tokens},
+        config::Config,
+        observability::Observability,
+    };
+    use std::sync::Arc;
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/pace-tests");
+    std::fs::create_dir_all(&base).unwrap();
+    let home = qb_testkit::fixture::tempdir_in(base).unwrap();
+    qb_testkit::fixture::configure_home(home.path()).unwrap();
+    let store = Arc::new(AccountStore::acquire(home.path()).unwrap());
+    let mut a = crate::accounts::health::tests::fixture();
+    a.provider = Provider::Codex;
+    a.identity = Identity::Codex {
+        user_id: None,
+        account_id: "synthetic-pace".into(),
+        email: "synthetic@example.invalid".into(),
+    };
+    a.id = a.identity.id();
+    a.allow_credits = false;
+    a.drain = false;
+    a.reserve_7d = 40;
+    a.reserve_5h = 50;
+    a.token_meta.expires_at = Some(Utc::now() + chrono::Duration::days(1));
+    let id = store
+        .save(
+            &a,
+            &Tokens {
+                access_token: "synthetic".into(),
+                refresh_token: "synthetic".into(),
+                id_token: None,
+            },
+            None,
+        )
+        .unwrap()
+        .id;
+    let obs = Arc::new(Observability::new(home.path(), None).unwrap());
+    let cfg = Config {
+        codex_pace: CodexPace {
+            mode: Mode::Boost,
+            until: Utc::now().timestamp() + 1800,
+            slow_fast: false,
+            account_first: true,
+            use_reserve: true,
+            accounts: vec![id.clone()],
+        },
+        ..Config::default()
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    for (k, v) in [
+        ("x-codex-secondary-used-percent", "60"),
+        ("x-codex-secondary-window-minutes", "10080"),
+        ("x-codex-secondary-reset-after-seconds", "7200"),
+        ("x-codex-credits-has-credits", "true"),
+        ("x-codex-credits-unlimited", "false"),
+        ("x-codex-credits-balance", "55"),
+    ] {
+        headers.insert(k, v.parse().unwrap());
+    }
+    let now = Utc::now();
+    for i in 0..4 {
+        obs.dashboard().observe_usage_forecast(
+            &id,
+            "7d",
+            38. + i as f64,
+            Some(now + chrono::Duration::hours(2)),
+            now - chrono::Duration::minutes(40 - i * 10),
+        );
+    }
+    obs.observe_headers_snapshot(&id, Provider::Codex, &headers)
+        .unwrap();
+    let relay = RelayState::new(store.clone(), &cfg, obs.clone(), Arc::default()).unwrap();
+    assert_eq!(store.codex_pace().mode, Mode::Off);
+    let apply = |plan: &CodexPace| {
+        let current = relay.live_settings(None).unwrap();
+        let patch = serde_json::from_value(json!({"revision":current.revision, "codex_pace":plan}))
+            .unwrap();
+        let updated = relay.live_settings(Some(&patch)).unwrap();
+        assert_eq!(&updated.runtime.unwrap().codex_pace, plan);
+    };
+
+    let model = Some("gpt-6.3-astra");
+    let dispatch = || relay.dispatch_data_allowed(None, &id, model);
+    assert!(!dispatch().await);
+    for soft in [false, true] {
+        store.set_quota_policy(
+            &id,
+            crate::config::QuotaPolicy {
+                soft_5h: soft,
+                soft_7d: soft,
+                ..Default::default()
+            },
+        );
+        for mode in [Mode::Boost, Mode::Balance] {
+            let plan = CodexPace {
+                mode,
+                ..cfg.codex_pace.clone()
+            };
+            apply(&plan);
+            obs.observe_headers_snapshot(&id, Provider::Codex, &headers)
+                .unwrap();
+            assert!(dispatch().await);
+            assert!(relay.reserve_dispatch_allowed(&id, model));
+            let account = store.load(&id).unwrap();
+            assert_eq!((account.reserve_5h, account.reserve_7d), (50, 40));
+            assert!(relay.pace_proposal(&id, model).await.is_none());
+            apply(&CodexPace {
+                use_reserve: false,
+                ..plan.clone()
+            });
+            assert!(!dispatch().await);
+            assert!(!relay.reserve_dispatch_allowed(&id, model));
+            apply(&plan);
+            assert!(dispatch().await);
+            apply(&CodexPace::default());
+            assert!(!relay.reserve_dispatch_allowed(&id, model));
+        }
+    }
+    apply(&cfg.codex_pace);
+    let q = obs.quota_snapshot(&id).unwrap();
+    assert!(
+        !relay
+            .pace
+            .reserve_active("other", &cfg.codex_pace, &q, Utc::now())
+    );
+    assert!(!relay.pace.reserve_active(
+        &id,
+        &cfg.codex_pace,
+        &q,
+        Utc::now() + chrono::Duration::minutes(6)
+    ));
+    assert!(!relay.pace.reserve_active(
+        &id,
+        &cfg.codex_pace,
+        &q,
+        Utc::now() + chrono::Duration::minutes(31)
+    ));
+    let mut uncertain = q.clone();
+    uncertain["pending_resets"] = json!({"7d":true});
+    assert!(
+        !relay
+            .pace
+            .reserve_active(&id, &cfg.codex_pace, &uncertain, Utc::now())
+    );
+    // 일반 유연 예외는 다음 요청만 허용한다. 별도 승인 없이 자동 Fast 근거로 쓰지 않는다.
+    let mut usual = cfg.codex_pace.clone();
+    usual.use_reserve = false;
+    usual.until = Utc::now().timestamp() + 7200;
+    apply(&usual);
+    let mut ordinary = store.load(&id).unwrap();
+    ordinary.reserve_5h = 0;
+    ordinary.reserve_7d = 15;
+    // 관측기는 미래 표본을 버린다. 앞의 양수 크레딧 회차와 분리해 과거 표본만 넣는다.
+    let history = qb_testkit::fixture::tempdir_in(home.path()).unwrap();
+    qb_testkit::fixture::configure_home(history.path()).unwrap();
+    let regular_obs = Observability::new(history.path(), None).unwrap();
+    regular_obs.dashboard().attach(&relay.bindings, &cfg);
+    let reference = Utc::now();
+    let reset = reference + chrono::Duration::minutes(10);
+    for i in 0..=4 {
+        regular_obs.dashboard().observe_usage_forecast(
+            &id,
+            "7d",
+            81. + f64::from(i),
+            Some(reset),
+            reference - chrono::Duration::minutes(i64::from(40 - i * 10)),
+        );
+    }
+    let mut quota = observation(reference, 85.);
+    quota["windows"][0]["reset_at"] = json!(reset);
+    let mut admission = ordinary.clone();
+    crate::account_runtime::quota_policy::project(
+        &store,
+        &regular_obs,
+        &mut admission,
+        Some(&quota),
+        reference,
+    );
+    assert_eq!(admission.reserve_7d, 0);
+    assert!(
+        crate::account_runtime::quota_policy::include_reserve(
+            &store,
+            &regular_obs,
+            &mut ordinary,
+            Some(&quota),
+            reference
+        )
+        .is_none()
+    );
+    assert_eq!(ordinary.reserve_7d, 15);
+    let constrained = sample(&quota, reference, usual.until, [0, ordinary.reserve_7d]).unwrap();
+    assert!(reference.timestamp() < constrained.valid_until);
+    assert_eq!(
+        Track::default().advise(
+            Mode::Boost,
+            false,
+            &constrained,
+            reference.timestamp(),
+            None,
+            true
+        ),
+        Err("protected")
+    );
+    apply(&cfg.codex_pace);
+    let set_floor = |value| {
+        store
+            .update_reserve_settings(&id, None, None, None, Some(value), |a| a.reserve_7d = value)
+            .unwrap()
+    };
+    set_floor(100);
+    assert!(!dispatch().await);
+    assert!(!relay.reserve_dispatch_allowed(&id, model));
+    set_floor(40);
+    headers.insert("x-codex-secondary-used-percent", "99".parse().unwrap());
+    obs.observe_headers_snapshot(&id, Provider::Codex, &headers)
+        .unwrap();
+    assert!(!dispatch().await);
+    assert!(!relay.reserve_dispatch_allowed(&id, model));
+    headers.insert("x-codex-secondary-used-percent", "100".parse().unwrap());
+    obs.observe_headers_snapshot(&id, Provider::Codex, &headers)
+        .unwrap();
+    assert!(!dispatch().await);
+    let mixed = |short: f64, hours: i64| {
+        let now = Utc::now();
+        let poll = json!({"source":"poll","observed_at":now,"windows":[
+            {"name":"7d","used_pct":62.0,"observed_at":now,"reset_at":now+chrono::Duration::days(7)},
+            {"name":"5h","used_pct":short,"observed_at":now,"reset_at":now+chrono::Duration::hours(hours)}]});
+        obs.observe_codex_poll_reported(&id, poll, &Default::default(), None, 0)
+            .unwrap();
+    };
+    mixed(70., 1);
+    assert!(!relay.reserve_dispatch_allowed(&id, model));
+    assert_eq!(relay.pace.status(&cfg.codex_pace)[&id], "stopped");
+    apply(&cfg.codex_pace);
+    assert!(dispatch().await);
+    assert!(relay.reserve_dispatch_allowed(&id, model));
+    let balance = CodexPace {
+        mode: Mode::Balance,
+        ..cfg.codex_pace.clone()
+    };
+    apply(&balance);
+    assert!(dispatch().await);
+    store.set_quota_policy(
+        &id,
+        crate::config::QuotaPolicy {
+            boost_until: Utc::now().timestamp() + 300,
+            ..Default::default()
+        },
+    );
+    assert!(!relay.reserve_dispatch_allowed(&id, model));
+    apply(&cfg.codex_pace);
+    assert!(dispatch().await);
+    mixed(55., 5);
+    assert!(!dispatch().await);
+    assert!(!relay.reserve_dispatch_allowed(&id, model));
+    assert_eq!(relay.pace.status(&cfg.codex_pace)[&id], "stopped");
+}
+
+#[test]
+fn pace_reserve_stale_reading_can_pin_but_never_authorize_the_next_cycle() {
+    let now = Utc::now();
+    let end = now.timestamp() + 1800;
+    let stale = now - chrono::Duration::seconds(301);
+    let mut q = observation(stale, 80.);
+    q["windows"][0]["reset_at"] = json!(now + chrono::Duration::seconds(10));
+    assert!(sample(&q, now, end, [0, 0]).is_err());
+    let mut t = Track::default();
+    let baseline = read_sample(&q, now, end, [0, 0], false).unwrap();
+    assert!(t.observe(&baseline, end, now.timestamp()));
+    let later = now + chrono::Duration::seconds(20);
+    let next = sample(&observation(later, 1.), later, end, [0, 0]).unwrap();
+    assert!(!t.observe(&next, end, later.timestamp()));
+    assert!(t.stopped);
+}
+
+#[test]
+fn pace_target_lookup_failure_keeps_the_global_plan_until_a_change_is_confirmed() {
+    let c = Controller::default();
+    let id = "cx-123abc".to_string();
+    let plan = CodexPace {
+        mode: Mode::Balance,
+        accounts: vec![id.clone()],
+        until: i64::MAX,
+        use_reserve: true,
+        ..Default::default()
+    };
+    let target = |grant: &str| {
+        Some(Target {
+            end: i64::MAX,
+            grant: Some(grant.to_owned()),
+            goal: (true, 0),
+        })
+    };
+    c.apply(BTreeMap::from([(id.clone(), target("original"))]), &plan);
+    c.check_targets(BTreeMap::from([(id.clone(), None)]), 100);
+    assert_eq!(c.status(&plan)[&id], "waiting");
+    let now = Utc::now();
+    let q = observation(now, 70.);
+    c.observe_reserve_cycle(&id, &q, now);
+    assert_eq!(
+        c.reserve_until(
+            &id,
+            &plan,
+            &q,
+            now,
+            crate::config::QuotaPolicy {
+                boost_expiry: true,
+                ..Default::default()
+            }
+        ),
+        None
+    );
+    c.check_targets(BTreeMap::from([(id.clone(), target("original"))]), 100);
+    assert_eq!(c.status(&plan)[&id], "waiting");
+    c.check_targets(BTreeMap::from([(id.clone(), target("replacement"))]), 100);
+    assert_eq!(c.status(&plan)[&id], "stopped");
 }

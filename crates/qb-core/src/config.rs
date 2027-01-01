@@ -63,6 +63,9 @@ pub struct CodexPace {
     /// 명시적으로 선택한 경우에만 계정별 고정을 전역 조절보다 먼저 적용한다.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_first: bool,
+    /// 선택 계정의 한시 계획에서만 예약분까지 사용한다. 기존 계획은 계정 정책을 따른다.
+    #[serde(default)]
+    pub use_reserve: bool,
     /// 새로 등록한 계정은 사용자가 직접 추가할 때까지 제외한다.
     pub accounts: Vec<String>,
 }
@@ -76,6 +79,20 @@ fn valid_codex_id(id: &str) -> bool {
 }
 
 impl CodexPace {
+    // 구판이 최상위 키를 보존하고 계획만 교체해도 새 계획에 승인이 넘어가지 않는다.
+    pub(crate) fn reserve_key(&self) -> String {
+        let mut accounts = self.accounts.clone();
+        accounts.sort_unstable();
+        serde_json::json!([
+            self.mode,
+            self.until,
+            accounts,
+            self.slow_fast,
+            self.account_first
+        ])
+        .to_string()
+    }
+
     fn is_default(&self) -> bool {
         self == &Self::default()
     }
@@ -86,7 +103,10 @@ impl CodexPace {
         let mut seen = std::collections::BTreeSet::new();
         let valid = match self.mode {
             CodexPaceMode::Off => {
-                self.until == 0 && self.accounts.is_empty() && !self.account_first
+                self.until == 0
+                    && self.accounts.is_empty()
+                    && !self.account_first
+                    && !self.use_reserve
             }
             CodexPaceMode::Balance | CodexPaceMode::Boost => {
                 self.until > 0
@@ -805,6 +825,22 @@ impl Config {
             toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid config.toml"))?;
         // 구판은 codex_pace 내부의 추가 필드를 거절한다. 파일에는 독립 키로 보관하고
         // API에서는 같은 계획에 묶어 한 번에 읽고 쓴다. 서로 다른 두 출처는 허용하지 않는다.
+        let reserve = value
+            .as_table_mut()
+            .and_then(|v| v.remove("codex_pace_use_reserve"));
+        if let Some(key) = &reserve {
+            anyhow::ensure!(
+                key.is_str() || key.is_bool(),
+                "invalid codex_pace_use_reserve"
+            );
+            anyhow::ensure!(
+                value
+                    .get("codex_pace")
+                    .and_then(|plan| plan.get("use_reserve"))
+                    .is_none(),
+                "duplicate codex_pace use_reserve"
+            );
+        }
         if let Some(priority) = value
             .as_table_mut()
             .and_then(|v| v.remove("codex_pace_account_first"))
@@ -825,6 +861,12 @@ impl Config {
             .clone()
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid config.toml types"))?;
+        if let Some(key) = reserve {
+            config.codex_pace.use_reserve = config.codex_pace.mode != CodexPaceMode::Off
+                && key
+                    .as_str()
+                    .is_some_and(|saved| saved == config.codex_pace.reserve_key());
+        }
         let weekly_gate_limit = config.routing.gate_weekly_near_reset_pct;
         if weekly_gate_limit < config.routing.gate_weekly_pct {
             config.routing.gate_weekly_near_reset_pct = config.routing.gate_weekly_pct;

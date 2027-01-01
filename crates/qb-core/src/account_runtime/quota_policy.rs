@@ -50,6 +50,36 @@ fn slow_window(w: &Value, forecast: &AccountUsageForecast, now: DateTime<Utc>, f
             < remaining
 }
 
+/// 일반 유연 정책에 따른 전송 허용은 자동 가속 권한을 주지 않는다.
+/// 두 판단이 공유하는 것은 사용자가 명시적으로 허용한 예약분뿐이다.
+pub(crate) fn include_reserve(
+    store: &AccountStore,
+    obs: &Observability,
+    a: &mut Account,
+    snapshot: Option<&Value>,
+    now: DateTime<Utc>,
+) -> Option<i64> {
+    if a.provider != Provider::Codex
+        || !a.eligible_at(None, now)
+        || a.quota_cooling.is_some()
+        || a.reserve_5h == 100
+        || a.reserve_7d == 100
+        || !(1..100).contains(&a.reserve_5h) && !(1..100).contains(&a.reserve_7d)
+    {
+        return None;
+    }
+    let plan = store.codex_pace();
+    let end = obs
+        .pace
+        .reserve_until(&a.id, &plan, snapshot?, now, store.quota_policy(&a.id))?;
+    for floor in [&mut a.reserve_5h, &mut a.reserve_7d] {
+        if *floor < 100 {
+            *floor = 0;
+        }
+    }
+    Some(end)
+}
+
 pub(crate) fn project(
     store: &AccountStore,
     obs: &Observability,
@@ -74,6 +104,7 @@ pub(crate) fn project_at(
     if a.reserve_5h == 0 && a.reserve_7d == 0 {
         return;
     }
+    include_reserve(store, obs, a, snapshot, now);
     let p = store.quota_policy(&a.id);
     if !p.soft_5h && !p.soft_7d {
         return;
@@ -161,6 +192,8 @@ fn reserve_status(
         })
     };
     qb_proto::AdminReserveStatus {
+        pace_uses_reserve: false,
+        pace_reserve_until: None,
         short: window(false, policy.soft_5h),
         weekly: window(true, policy.soft_7d),
         inflight,
@@ -185,8 +218,10 @@ impl AccountRuntime {
             .flatten();
         // 새 배정이 가능하면 재검사와 변경 시각이 같다. 관측 뒤 한 건만
         // 추가됐으면 재검사에서만 그 직전 시각으로 예측을 읽을 수 있다.
-        let status = reserve_status(
-            a,
+        let mut effective = a.clone();
+        let included = include_reserve(&self.store, &self.obs, &mut effective, Some(quota), now);
+        let mut status = reserve_status(
+            &effective,
             quota,
             now,
             policy,
@@ -199,7 +234,8 @@ impl AccountRuntime {
             },
             |at| changed.is_some_and(|c| c.for_observation(at, false).is_ok()),
         );
-        let mut effective = a.clone();
+        status.pace_uses_reserve = included.is_some();
+        status.pace_reserve_until = included;
         for (window, floor) in [
             (&status.short, &mut effective.reserve_5h),
             (&status.weekly, &mut effective.reserve_7d),

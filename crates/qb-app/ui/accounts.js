@@ -18,14 +18,17 @@
     QB.mainWindows = a => { const week = a.windows.find(w => w.reserve_field === "7d") || a.windows.find(w => w.name === "7d"); return [a.windows.find(w => w !== week && w.reserve_field === "5h") || a.windows.find(w => w !== week), week]; };
     const crowdedAt = a => a.effective_spread_threshold !== null && a.active_conversations >= a.effective_spread_threshold;
     const idle = a => ["paused", "disabled"].includes(a.user_state);
+    const floor = (a,w) => QB.codexPace?.reserveFloor(a,w) ?? w.reserve_pct;
+    const reserveUntil = a => QB.codexPace?.reserveUntil(a) || 0;
+    const included = (a, field) => a["reserve_" + field] > 0 && a["reserve_" + field] < 100 && !!reserveUntil(a);
     const tone = (a, w) => idle(a) || w.stale ? "off" : w.limited === "quota" ? "limit" : w.limited === "reserve" || w.remaining_pct < 30 ? w.remaining_pct < 10 ? "bad" : "warn" : "ok";
     const say = w => w.remaining_pct === null ? t("확인 전","Unknown") : w.below_one_pct ? "<1%" : `${w.remaining_pct}%`;
     QB.bar = (a, w, cls = "", full = true) => h("div.bar", {class:`${tone(a, w)} ${cls}`, role:"img", "aria-label":[
             `${W.window(w)} ${t("남은 사용량","left")} ${say(w)}`,
-            w.reserve_pct ? `${W.keep()} ${w.reserve_pct}%` : "",
+            floor(a,w) ? `${W.keep()} ${floor(a,w)}%` : included(a,w.reserve_field) ? t("예약분 포함","Reserves included") : "",
             w.pace_pct !== null ? t(`고르게 쓸 때 ${w.pace_pct}%`, `even use ${w.pace_pct}%`) : ""].filter(Boolean).join(", ")},
         h("i.fill", {vars:{"--v":`${w.remaining_pct ?? 0}%`}}),
-        w.reserve_pct ? h("i.kept", {vars:{"--v":`${w.reserve_pct}%`}}) : null,
+        floor(a,w) ? h("i.kept", {vars:{"--v":`${floor(a,w)}%`}}) : null,
         full && w.goal_pct !== null && h("i.tick.goal", {vars:{"--v":`${w.goal_pct}%`}, title:w.goal_tooltip || t(`직접 정한 주간 목표 ${w.goal_pct}%`, `Your own weekly goal ${w.goal_pct}%`)}),
         full && w.expiry_marks.map(m => h("i.tick.credit", {vars:{"--v":`${m.pct}%`}, title:QB.pick(m.tooltip)})),
         w.pace_pct !== null && !w.stale && h("i.tick.pace", {vars:{"--v":`${w.pace_pct}%`}, title:t(`고르게 썼다면 지금 ${w.pace_pct}%`, `Even use would leave ${w.pace_pct}% now`)}));
@@ -46,8 +49,9 @@
         const r = live && a.reserve_status;
         const facts = windows.map(([field, key]) => ({field, value:r?.[key]}));
         const concerns = facts.filter(({value}) => value?.cause);
-        const missing = facts.some(({field, value}) => !value && (a[`reserve_${field}`] > 0
-            || a.windows.some(w => w.reserve_field === field && w.reserve_pct > 0)));
+        const missing = facts.some(({field, value}) => !value &&
+            ((a[`reserve_${field}`] > 0 && !(live && included(a,field)))
+                || a.windows.some(w => w.reserve_field === field && floor(a,w) > 0)));
         if (!concerns.length && a.state !== "reserve" && !missing) return null;
         const stop = concerns.find(({value}) => reached(value) && value.assigned_allowed === false);
         const uncertain = !known(r) || !concerns.length || (!stop && (missing || concerns.some(({value}) => !reached(value) || !known(value))));
@@ -74,7 +78,12 @@
     };
     QB.reserveEffect = (a, w, changed, live = connected()) => {
         const r = live && a.reserve_status?.[w.reserve_field === "5h" ? "short" : "weekly"];
-        const saved = w.reserve_pct;
+        const saved = a["reserve_" + w.reserve_field] ?? w.reserve_pct;
+        if (live && included(a,w.reserve_field) && !floor(a,w)) {
+            const mode = a.quota_policy?.["soft_" + w.reserve_field] ? t("유연","Flexible") : t("고정","Fixed");
+            const note = t("조절 중 예약분 포함","Reserves included during control");
+            return [changed ? t(`저장 전 · 저장값 ${saved}% ${mode} · ${note}`, `Unsaved · Saved ${saved}% ${mode} · ${note}`) : note, "warn"];
+        }
         const uncertain = saved && (!known(r) || (r.cause !== null && !reached(r)));
         const effect = uncertain ? unknown() : reached(r) ? (r.new_allowed && r.assigned_allowed
             ? t("이 기준 통과", "Passes this rule") : r.assigned_allowed
@@ -122,7 +131,7 @@
     };
 
     // What is true now, and what happens next. Written from facts only.
-    const flexible = (a, w) => w.reserve_pct > 0 && w.reserve_pct < 100 && a.quota_policy?.[`soft_${w.reserve_field}`];
+    const flexible = (a, w) => floor(a,w) > 0 && floor(a,w) < 100 && a.quota_policy?.[`soft_${w.reserve_field}`];
     const loginNeeded = () => t("다시 로그인할 때까지 사용량 확인 중지", "Usage checks stopped until you sign in again");
     QB.story = a => {
         const view = QB.reserveView(a);
@@ -134,14 +143,14 @@
             ? t(`그때까지 새 대화는 ${QB.accountName(a.next_account)} 계정이 받습니다.`, `Until then, new conversations go to ${QB.accountName(a.next_account)}.`)
             : t("이어받을 계정이 없으면 그때까지 기다립니다.", "If no other account can take over, requests wait until then.");
         const stay = waiting ? t(` 대화 ${waiting}개는 옮기지 않고 초기화를 기다립니다.`, ` ${QB.count(waiting, "conversation")} ${waiting === 1 ? "stays" : "stay"} here and ${waiting === 1 ? "waits" : "wait"} for the reset.`) : "";
-        const kept = a.windows.filter(w => w.reserve_pct > 0);
+        const kept = a.windows.filter(w => floor(a,w) > 0);
         // contract C7.5: a conversation already here follows the rule for a genuine limit on that window.
         const ongoing = t("하던 대화는 5시간 한도면 대화마다 정한 대로 기다리거나 옮기고, 주간 한도면 옮길 계정을 찾습니다.", "Current conversations wait or switch at the 5-hour limit, as set for each, and look for another account at the weekly limit.");
         const stop = kept.some(w => flexible(a,w))
             ? t("유연 한도에 닿으면 사용 속도를 다시 확인합니다. 고정 한도에 닿으면 다음 요청부터 다른 계정을 찾습니다.", "At a flexible threshold, we check the pace again. At a fixed threshold, the next request needs another account.")
             : kept.length
-            ? t(`남은 사용량이 ${kept.map(w => `${W.window(w)} ${w.reserve_pct}%`).join(" 또는 ")}까지 줄면 새 대화는 다른 계정에서 시작합니다. ${ongoing}`,
-                `When ${kept.map(w => `${w.reserve_pct}% of the ${W.window(w).toLowerCase()} limit`).join(" or ")} is left, new conversations start on another account. ${ongoing}`)
+            ? t(`남은 사용량이 ${kept.map(w => `${W.window(w)} ${floor(a,w)}%`).join(" 또는 ")}까지 줄면 새 대화는 다른 계정에서 시작합니다. ${ongoing}`,
+                `When ${kept.map(w => `${floor(a,w)}% of the ${W.window(w).toLowerCase()} limit`).join(" or ")} is left, new conversations start on another account. ${ongoing}`)
             : a.credits?.allowed ? t("한도를 다 쓰면 허용한 유료 크레딧으로 이어 갑니다.", "When a limit is used up, it continues on the paid credits you allowed.")
             : t(`한도를 다 쓰면 새 대화는 다른 계정에서 시작합니다. ${ongoing} 받을 계정이 없으면 초기화를 기다립니다.`, `When a limit is used up, new conversations start on another account. ${ongoing} If no account can take them, they wait for the reset.`);
         switch (a.state) {
@@ -163,21 +172,28 @@
         default: return [t(`${W.state(a.state, a.state_text)[0]}: 이 계정으로 요청을 보내지 않습니다.`, `${W.state(a.state, a.state_text)[0]}: no requests are sent with this account.`), advice(a)];
         }
     };
-    // When new requests stop: at the kept amount if there is one, else at 0%. The host's
-    // forecast is about 0%, so the kept amount is reached earlier at the same rate.
-    const stopAt = w => {
+    // 코어의 0% 예상 시각을 현재 적용 중인 기준에 닿는 시각으로 환산한다.
+    const stopAt = (a,w) => {
         const f = w.forecast;
         if (w.stale || w.limited || f?.outcome !== "runs_out" || !f.exhaustion_at) return null;
-        const keep = w.reserve_pct > 0 && w.reserve_pct < w.remaining_pct ? w.reserve_pct : 0;
+        const end = reserveUntil(a);
+        const guard = end > 0 && a.credits?.guard && !floor(a,w);
+        const reserve = guard ? 1 : floor(a,w);
+        const keep = reserve > 0 && reserve < w.remaining_pct ? reserve : 0;
         const now = QB.now();
-        return {window:w, kept:keep > 0, at:new Date(now + (new Date(f.exhaustion_at) - now) * (w.remaining_pct - keep) / w.remaining_pct).toISOString()};
+        const at = now + (new Date(f.exhaustion_at) - now) * (w.remaining_pct - keep) / w.remaining_pct;
+        if (included(a,w.reserve_field) && at > end * 1000) return null;
+        return {window:w, kept:keep > 0, guard, at:new Date(at).toISOString()};
     };
-    const forecast = (w, off) => {
+    const forecast = (a, w, off) => {
         if (w.reset_pending) return t("초기화 확인 중", "Checking reset");
         if (w.stale) return t(`${fmt.ago(w.observed_at)} 확인`, `checked ${fmt.ago(w.observed_at)}`);
         const f = w.forecast;
         if (!f || w.limited || off) return "";
-        const stop = stopAt(w);
+        const stop = stopAt(a,w);
+        if (!stop && included(a,w.reserve_field) && f.outcome === "runs_out")
+            return t("예약분 사용 종료 후 계정 정책 적용", "Account rules resume when reserve use ends");
+        if (stop?.guard) return [icon("shield"), t(`${fmt.whenLong(stop.at)}쯤 크레딧 보호선 1%에 닿음`, `Reaches the 1% credit guard around ${fmt.whenLong(stop.at)}`)];
         if (stop?.kept) return [icon("shield"), t(`${fmt.whenLong(stop.at)}쯤 남겨 둘 양에 닿음`, `reaches the kept amount around ${fmt.whenLong(stop.at)}`)];
         if (f.line) return f.line;
         return f.outcome === "runs_out" ? [icon("clock"), t(`${fmt.whenLong(f.exhaustion_at)}쯤 0%`, `0% around ${fmt.whenLong(f.exhaustion_at)}`)] : w.reset_at ? [icon("check"), t("초기화까지 충분", "lasts until the reset")] : "";
@@ -204,6 +220,7 @@
         const text = view?.line || loud(a);
         const hint = view?.help || status(a);
         const conflict = a.provider === "codex" && QB.codexPace?.priority(a);
+        if (a.pace_uses_reserve) QB.codexPace?.watch(reserveUntil(a));
         return h("button.acct", {type:"button", "data-key":`acct:${a.id}`, "aria-current":a.id === selected ? "true" : undefined, class:idle(a) ? "idle" : "", onclick:() => QB.go({page:"accounts", account:a.id})},
             h("span.dot", {class:kind, title:hint}, icon(glyph), h("span.sr", null, `${hint} `)),
             h("span.who", null, h("span.whoname", null, QB.name(a.name), counts(a)), conflict && h("small.say", {title:conflict}, conflict), text && h("small", {class:`say ${kind}`, title:hint, "aria-hidden":"true"}, text)),
@@ -256,24 +273,28 @@
     };
     const pendingKeeps = new Map();
     const legend = (a, rare) => {
-        const has = {kept:a.windows.some(w => w.reserve_pct), pace:a.windows.some(w => w.pace_pct !== null && !w.stale), credit:a.windows.some(w => w.expiry_marks.length), goal:a.windows.some(w => w.goal_pct !== null)};
+        const has = {kept:a.windows.some(w => floor(a,w)), pace:a.windows.some(w => w.pace_pct !== null && !w.stale), credit:a.windows.some(w => w.expiry_marks.length), goal:a.windows.some(w => w.goal_pct !== null)};
         const one = (cls, text) => h("span", null, h("i", {class:`lg ${cls}`, "aria-hidden":"true"}), text);
         return h("span.legend", null, !rare && has.kept && one("kept", W.keep()), !rare && has.pace && one("pace", t("고르게 썼다면 지금", "even use would leave")),
             has.credit && one("credit", t("리셋권 만료까지 고르게", "even use to a reset credit’s expiry")), has.goal && one("goal", t("직접 정한 목표", "your own goal")));
     };
+    // 막대의 유효 기준은 일시적으로 0일 수 있다. 편집과 저장에는 계정 원래 값을 쓴다.
+    QB.reserveInputs = a => ({
+        "5h":String(a.reserve_5h), "7d":String(a.reserve_7d),
+        soft_5h:a.quota_policy?.soft_5h ?? (a.reserve_5h === 0),
+        soft_7d:a.quota_policy?.soft_7d ?? (a.reserve_7d === 0)
+    });
     const usage = (a, history) => {
         const key = `keep:${a.id}`;
         // Before the first reading there are no rows, but the amount to keep can already be set.
         const rows = [...a.windows, ...["5h", "7d"].filter(f => !a.windows.some(w => w.reserve_field === f) && (!a.windows.some(w => w.reserve_field) || a[`reserve_${f}`]))
-            .map(f => ({name:f, reserve_field:f, reserve_pct:a[`reserve_${f}`], remaining_pct:null, reset_at:null, unread:true, goal_pct:null, expiry_marks:[], pace_pct:null}))];
+            .map(f => ({name:f, reserve_field:f, reserve_pct:included(a,f) ? 0 : a[`reserve_${f}`], remaining_pct:null, reset_at:null, unread:true, goal_pct:null, expiry_marks:[], pace_pct:null}))];
         const mine = rows.filter(w => w.reserve_field);
         const policy = a.quota_policy;
         const until = policy?.boost_until || 0;
         const local = new Date(until * 1000);
         const saved = {
-            ...Object.fromEntries(mine.map(w => [w.reserve_field, String(w.reserve_pct)])),
-            soft_5h:policy?.soft_5h ?? (a.reserve_5h === 0),
-            soft_7d:policy?.soft_7d ?? (a.reserve_7d === 0),
+            ...QB.reserveInputs(a),
             existing:policy?.boost_existing ?? false,
             boost:policy?.boost_expiry ? "expiry" : until * 1000 > Date.now() ? "manual" : "off",
             date:until ? new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0,16) : ""
@@ -293,7 +314,7 @@
             const v = draft()[w.reserve_field];
             if (!valid(v)) return [t("0에서 100 사이의 정수를 입력하세요.", "Enter a whole number from 0 to 100."), "bad"];
             const soft = `soft_${w.reserve_field}`;
-            return QB.reserveEffect(a, w, Number(v) !== w.reserve_pct || draft()[soft] !== saved[soft]);
+            return QB.reserveEffect(a, w, Number(v) !== Number(saved[w.reserve_field]) || draft()[soft] !== saved[soft]);
         };
         const notes = {};
         const foot = h("div.savebar", {hidden:!QB.drafts.has(key)});
@@ -394,19 +415,23 @@
             draft().boost !== "off" && draft().existing && h("small", null,
                 t("개별 마감이 우선일 때만 다음 요청부터 이동을 검토합니다. 문맥을 다시 보내 사용량이 늘 수 있습니다. 별도 지정이 없으면 동시 대화 기준을 일시적으로 32개 이상으로 높입니다.", "Eligible chats can switch on their next request only when the account deadline takes priority. Resending context may increase usage. The shared spread threshold rises to at least 32 unless you set an account override.")),
             Number.isFinite(a.capacity_tokens) && h("small", null, t(`남은 사용량 추정치 · 입력 토큰 약 ${a.capacity_tokens.toLocaleString()}개`, `Estimated room · about ${a.capacity_tokens.toLocaleString()} input tokens`)));
+        const end = connected() ? reserveUntil(a) : 0;
         const table = h("div.limits", {role:"table", "aria-label":t("남은 사용량과 남겨 둘 양", "Usage left and kept amount")},
-            h("div.lrow.lhead", {role:"row"}, h("span", {role:"columnheader"}, h("span.sr", null, t("한도","Limit"))), h("span", {role:"columnheader"}, t("남은 사용량","Usage left"), more), h("span", {role:"columnheader"}, icon("shield"), W.keep())),
+            h("div.lrow.lhead", {role:"row"}, h("span", {role:"columnheader"}, h("span.sr", null, t("한도","Limit"))), h("span", {role:"columnheader"}, t("남은 사용량","Usage left"), more), h("span", {role:"columnheader"}, icon("shield"), end ? t("저장한 비율","Saved reserve") : W.keep())),
             rows.map(w => h("div.lrow", {role:"row"},
                 h("span.lname", {role:"rowheader"}, W.window(w)),
                 h("div.left", {role:"cell"}, h("div.nums", null, h("b", {class:w.limited === "quota" ? "zero" : ""}, say(w)),
                         !w.reset_pending && h("span.when", {title:t("초기화","Resets")}, w.reset_at ? [icon("refresh"), h("span.sr", null, t("초기화 ","resets ")), fmt.whenLong(w.reset_at)] : w.remaining_pct === null ? "" : t("시작 전", "not started"))),
-                    QB.bar(a, w, "big"), h("small", {class:w.forecast?.outcome === "runs_out" && !w.limited ? "soon" : ""}, forecast(w, idle(a)))),
+                    QB.bar(a, w, "big"), h("small", {class:w.forecast?.outcome === "runs_out" && !w.limited ? "soon" : ""}, forecast(a, w, idle(a)))),
                 h("div.keepin", {role:"cell"}, w.reserve_field && QB.number(`keep:${a.id}:${w.name}`, draft()[w.reserve_field], {label:`${W.window(w)} ${W.keep()}`, oninput:input(w), describedby:`eff-${w.name}`}),
                     w.reserve_field && mode(w),
                     w.reserve_field && (notes[w.name] = h("small.effect", {id:`eff-${w.name}`, "aria-live":"polite"}))))));
         refresh();
         for (const m of a.model_windows || []) table.append(h("div.lrow.model", {role:"row"}, h("span.lname", {role:"rowheader"}, m.label), h("div.left", {role:"cell"}, h("div.nums", null, h("b", null, say(m)), h("span.when", null, [icon("refresh"), h("span.sr", null, t("초기화 ","resets ")), fmt.whenLong(m.reset_at)]))), h("span", {role:"cell"})));
-        return h("section.sec.first", null, QB.accountPace(a, history), moreText, table, a.windows.some(w => w.expiry_marks.length || w.goal_pct !== null) && h("p.marks", null, legend(a, true)), boost, foot, speedControl(a));
+        return h("section.sec.first", null, QB.accountPace(a, history),
+            end > 0 && h("p.note", null, t(`${fmt.whenLong(new Date(end*1000))}까지 예약분도 쓸 수 있습니다. 이후에는 아래 유연·고정 비율을 다시 적용합니다. 100% 차단은 유지됩니다.`,
+                `Reserves are included until ${fmt.whenLong(new Date(end*1000))}. The flexible and fixed rules below then resume. 100% blocks stay in effect.`)),
+            moreText, table, a.windows.some(w => w.expiry_marks.length || w.goal_pct !== null) && h("p.marks", null, legend(a, true)), boost, foot, speedControl(a));
     };
     const savingSpeeds = new Set();
     const speedControl = a => {
@@ -629,8 +654,8 @@
         const limited = a.windows.find(w => w.limited === a.state) || a.windows.find(w => w.limited);
         const until = limited?.reset_at ? fmt.whenLong(limited.reset_at) : "";
         const waiting = QB.state.conversations.filter(c => c.account === a.id && c.waiting).length;
-        const stop = a.windows.map(stopAt).filter(Boolean).sort((x, y) => new Date(x.at) - new Date(y.at))[0];
-        const kept = a.windows.some(w => w.reserve_pct > 0 && w.reserve_pct < 100);
+        const stop = a.windows.map(w => stopAt(a,w)).filter(Boolean).sort((x, y) => new Date(x.at) - new Date(y.at))[0];
+        const kept = a.windows.some(w => floor(a,w) > 0 && floor(a,w) < 100);
         const next = stop?.kept && flexible(a,stop.window)
             ? ["clock", t(`${fmt.whenLong(stop.at)}쯤 유연 한도에 도달할 것으로 예상`, `Expected to reach the flexible threshold around ${fmt.whenLong(stop.at)}`)]
             : !stop && a.windows.some(w => flexible(a,w))
@@ -690,7 +715,7 @@
         const recent = h("div.recent", {"aria-live":"off"});
         const line = p => {
             const first = state.accounts.filter(a => a.provider === p.provider && a.user_state === "active")
-                .flatMap(a => a.windows.map(stopAt).filter(Boolean).map(x => ({...x, account:a.id})))
+                .flatMap(a => a.windows.map(w => stopAt(a,w)).filter(Boolean).map(x => ({...x, account:a.id})))
                 .sort((x, y) => new Date(x.at) - new Date(y.at))[0];
             return h("article.prov-sum", null, QB.providerOverview(p, history, {first}));
         };

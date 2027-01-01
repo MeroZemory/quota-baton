@@ -960,7 +960,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 701,
+        "line": 702,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":at, \"event\":\"binding_move_cost\",\r\n            \"move_id\":id, \"session\":session, \"provider\":provider, \"reread_tokens\":null,\r\n            \"measurement\":\"pending\"})",
         "field": "",
@@ -974,7 +974,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 747,
+        "line": 748,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":at, \"event\":\"binding_move_cost\",\r\n                \"move_id\":id, \"reread_tokens\":reread_tokens,\r\n                \"measurement\":if reread_tokens.is_some() { \"known\" } else { \"unknown\" }})",
         "field": "",
@@ -988,7 +988,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 751,
+        "line": 752,
         "rule": "admin-json",
         "snippet": "json!(reason)",
         "field": "",
@@ -1002,7 +1002,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 779,
+        "line": 780,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now(), \"event\":\"binding_move_refused\",\r\n            \"session\":session, \"from\":event.from, \"to\":event.to, \"reason\":event.reason,\r\n            \"proposed_reason\":event.proposed_reason,\r\n            \"until\":event.until, \"newly_tripped\":event.newly_tripped, \"forced\":event.forced})",
         "field": "",
@@ -1016,7 +1016,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 821,
+        "line": 822,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now(), \"event\":\"core_warning\", \"data\":value})",
         "field": "",
@@ -1030,7 +1030,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 823,
+        "line": 824,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"core_warning\", \"data\":value})",
         "field": "",
@@ -1044,7 +1044,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 861,
+        "line": 862,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\": Utc::now().to_rfc3339(), \"event\": \"takeover\",\r\n            \"phase\": phase, \"pid\": std::process::id()\r\n        })",
         "field": "",
@@ -1058,7 +1058,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 896,
+        "line": 897,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now().to_rfc3339(),\"event\":\"login\",\"provider\":provider,\"login_id\":login_id,\"outcome\":status,\"account\":account_id})",
         "field": "",
@@ -1072,7 +1072,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 897,
+        "line": 898,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"login_progress\",\"data\":{\"login_id\":login_id,\"status\":status,\"account_id\":account_id}})",
         "field": "",
@@ -1086,7 +1086,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 973,
+        "line": 974,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now().to_rfc3339(),\"event\":\"token_refresh\",\"account\":account,\"trigger\":trigger,\"outcome\":outcome,\"expires_at\":expires_at})",
         "field": "",
@@ -1100,7 +1100,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1019,
+        "line": 1020,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\": Utc::now().to_rfc3339(), \"event\": \"core_warning\",\r\n            \"kind\": \"burst\", \"burst_new_sessions\": observed_count,\r\n        })",
         "field": "",
@@ -1114,7 +1114,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1023,
+        "line": 1024,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"event\": \"core_warning\",\r\n            \"data\": qb_proto::admin_sse::BurstWarning {\r\n                kind: qb_proto::admin_sse::WarningKind::Burst,\r\n                burst_new_sessions: observed_count,\r\n            },\r\n        })",
         "field": "",
@@ -1128,7 +1128,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1032,
+        "line": 1033,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now().to_rfc3339(),\"event\":\"core_warning\",\"account\":account,\"code\":code})",
         "field": "",
@@ -1142,7 +1142,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1034,
+        "line": 1035,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"core_warning\",\"data\":{\"account\":account,\"code\":code}})",
         "field": "",
@@ -1156,7 +1156,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1038,
+        "line": 1039,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\": Utc::now().to_rfc3339(),\r\n            \"event\": phase,\r\n        })",
         "field": "",
@@ -1170,7 +1170,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1042,
+        "line": 1043,
         "rule": "admin-json",
         "snippet": "json!({\"event\": phase, \"data\": {}})",
         "field": "",
@@ -1184,7 +1184,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1347,
+        "line": 1349,
         "rule": "admin-json",
         "snippet": "json!(provider)",
         "field": "",
@@ -1198,7 +1198,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1439,
+        "line": 1441,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\":Utc::now().to_rfc3339(), \"event\":\"placement\", \"session\":session,\r\n            \"account\":event.to, \"evidence\":event.evidence, \"capped\":event.capped,\r\n            \"placed_since_obs\":event.placed_since_obs, \"charge\":event.placement_charge_pct\r\n        })",
         "field": "",
@@ -1212,7 +1212,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1447,
+        "line": 1449,
         "rule": "admin-json",
         "snippet": "json!({\r\n                \"ts\":Utc::now().to_rfc3339(), \"event\":\"victim_skipped_unknown_cost\",\r\n                \"count\":count\r\n            })",
         "field": "",
@@ -1226,7 +1226,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1454,
+        "line": 1456,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\":Utc::now().to_rfc3339(), \"event\":\"poll\", \"account\":account,\r\n            \"reason\":\"placement_evidence\"\r\n        })",
         "field": "",
@@ -1240,7 +1240,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1467,
+        "line": 1469,
         "rule": "admin-json",
         "snippet": "json!({\n            \"ts\":Utc::now().to_rfc3339(), \"event\":\"ws_timing\", \"transport\":\"ws\",\n            \"response_events\":read, \"flushed\":flushed, \"wait_notices\":notices,\n            \"elapsed_ms\":elapsed.as_millis(), \"max_read_gap_ms\":gap.as_millis(),\n            \"max_read_to_flush_ms\":flush.as_millis(),\n            \"first_output_ms\":first.map(|v|v.as_millis()), \"last_output_ms\":last.map(|v|v.as_millis())\n        })",
         "field": "",
@@ -1254,7 +1254,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1484,
+        "line": 1486,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now().to_rfc3339(),\"event\":event,\"transport\":\"ws\",\"connection\":connection,\"account\":account,\"close_code\":code,\"reason\":reason})",
         "field": "",
@@ -1268,7 +1268,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1504,
+        "line": 1506,
         "rule": "admin-json",
         "snippet": "json!({\"destination\":destination,\"shape\":{\"response_header_names\":headers.keys().map(|n|n.as_str()).filter(|name|crate::dashboard::labels::capture_header_allowed(name)).collect::<Vec<_>>(),\"response_header_values\":values}})",
         "field": "",
@@ -1282,7 +1282,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1514,
+        "line": 1516,
         "rule": "admin-json",
         "snippet": "json!({\"destination\":destination,\"shape\":{\"message_types\":counts}})",
         "field": "",
@@ -1296,7 +1296,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1626,
+        "line": 1628,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\": Utc::now().to_rfc3339(),\r\n            \"event\": \"overload_detected\",\r\n            \"account\": account,\r\n            \"active\": active,\r\n            \"threshold\": threshold,\r\n            \"groups_hit\": groups_hit,\r\n            \"marked\": marked,\r\n        })",
         "field": "",
@@ -1310,7 +1310,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 1653,
+        "line": 1655,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\": Utc::now().to_rfc3339(), \"event\": \"binding_move\",\r\n            \"session\": session, \"from\": from, \"to\": to, \"reason\": reason,\r\n            \"bytes_in\": bytes, \"keys\": keys, \"debug_pin\": debug_pin\r\n        })",
         "field": "",
@@ -1324,7 +1324,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2075,
+        "line": 2078,
         "rule": "admin-json",
         "snippet": "json!(Utc::now())",
         "field": "",
@@ -1338,7 +1338,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2105,
+        "line": 2108,
         "rule": "admin-json",
         "snippet": "json!({\r\n            \"ts\": Utc::now().to_rfc3339(), \"event\": \"account_changed\",\r\n            \"account\": account.id, \"provider\": account.provider,\r\n            \"generation\": account.generation, \"plan\": plan,\r\n            \"health\": account.health, \"user_state\": account.user_state,\r\n        })",
         "field": "",
@@ -1352,7 +1352,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2140,
+        "line": 2143,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now().to_rfc3339(),\"event\":\"health_changed\",\"account\":id,\"from\":from,\"to\":to,\"reason\":value[\"reason\"],\"until\":value[\"until\"]})",
         "field": "",
@@ -1366,7 +1366,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2157,
+        "line": 2160,
         "rule": "admin-json",
         "snippet": "json!({\"ts\": Utc::now().to_rfc3339(), \"event\": \"linked_reload\", \"account\": account_id, \"trigger\": trigger, \"outcome\": outcome, \"expires_at\": expires_at})",
         "field": "",
@@ -1380,7 +1380,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 2181,
+        "line": 2184,
         "rule": "admin-json",
         "snippet": "json!({\r\n                \"destination\": destination,\r\n                \"shape\": crate::capture::response_shape(headers)\r\n            })",
         "field": "",
@@ -1408,7 +1408,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/relay.rs",
-        "line": 2362,
+        "line": 2364,
         "rule": "admin-json",
         "snippet": "json!({\"error\": {\"type\": kind, \"message\": message}})",
         "field": "",
@@ -1506,7 +1506,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 226,
+        "line": 230,
         "rule": "serde-default",
         "snippet": "default",
         "field": "organization_uuid",
@@ -1520,7 +1520,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 262,
+        "line": 266,
         "rule": "serde-default",
         "snippet": "default",
         "field": "probe_pending",
@@ -1828,7 +1828,7 @@
     {
       "key": {
         "file": "crates/qb-core/src/observability.rs",
-        "line": 956,
+        "line": 957,
         "rule": "admin-json",
         "snippet": "json!({\"ts\":Utc::now().to_rfc3339(), \"event\":\"permission_denied\", \"account\":account, \"error_type\":error_type, \"message\":diagnostic})",
         "field": "",
@@ -2360,7 +2360,7 @@
     {
       "key": {
         "file": "crates/qb-proto/src/admin_account.rs",
-        "line": 334,
+        "line": 338,
         "rule": "serde-default",
         "snippet": "default",
         "field": "reset_pending",
@@ -2370,6 +2370,34 @@
       },
       "count": 1,
       "reason": "Older cores omit this flag. False preserves their presentation without inferring a reset. Only an explicit true reports a pending confirmation."
+    },
+    {
+      "key": {
+        "file": "crates/qb-proto/src/admin_account.rs",
+        "line": 93,
+        "rule": "serde-default",
+        "snippet": "default",
+        "field": "pace_uses_reserve",
+        "field_type": "bool",
+        "owner": "struct:AdminReserveStatus",
+        "attribute": "#[serde(default, skip_serializing_if = \"std::ops::Not::not\")]"
+      },
+      "count": 1,
+      "reason": "Older cores omit this field. Missing data never implies permission to spend the reserve or extend its deadline."
+    },
+    {
+      "key": {
+        "file": "crates/qb-proto/src/admin_account.rs",
+        "line": 95,
+        "rule": "serde-default",
+        "snippet": "default",
+        "field": "pace_reserve_until",
+        "field_type": "Option<i64>",
+        "owner": "struct:AdminReserveStatus",
+        "attribute": "#[serde(default, skip_serializing_if = \"Option::is_none\")]"
+      },
+      "count": 1,
+      "reason": "Older cores omit this field. Missing data never implies permission to spend the reserve or extend its deadline."
     }
   ]
 }

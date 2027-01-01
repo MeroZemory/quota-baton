@@ -142,6 +142,8 @@ pub struct SettingsSnapshot {
 /// or overridden) spread threshold for each account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSettings {
+    #[serde(default)]
+    pub pace_reserve_supported: bool,
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,13 +366,24 @@ pub(crate) fn prepare_edit(
         {
             return Err(SettingsError::Invalid);
         }
+        if !pace.use_reserve {
+            doc.as_table_mut().remove("codex_pace_use_reserve");
+        }
         if *pace != snapshot.codex_pace {
             if pace.account_first {
                 put(doc.as_table_mut(), "codex_pace_account_first", true.into());
             } else {
                 doc.as_table_mut().remove("codex_pace_account_first");
             }
+            if pace.use_reserve {
+                put(
+                    doc.as_table_mut(),
+                    "codex_pace_use_reserve",
+                    pace.reserve_key().into(),
+                );
+            }
             let entry = table(doc.as_table_mut(), "codex_pace")?;
+            entry.remove("use_reserve");
             entry.remove("account_first");
             let mode = match pace.mode {
                 CodexPaceMode::Off => "off",
@@ -642,7 +655,9 @@ mod tests {
         let mut wire = serde_json::to_value(snapshot("")).unwrap();
         assert_eq!(
             wire.as_object_mut().unwrap().remove("codex_pace"),
-            Some(json!({"mode":"off","until":0,"slow_fast":false,"accounts":[]}))
+            Some(
+                json!({"mode":"off","until":0,"slow_fast":false,"use_reserve":false,"accounts":[]})
+            )
         );
         wire["runtime"] = json!({
             "burst_new_sessions":30,"spread_threshold":2,"account_spread_thresholds":{}
@@ -677,6 +692,76 @@ mod tests {
     }
 
     #[test]
+    fn codex_pace_reserve_requires_explicit_activation_and_clears_on_stop() {
+        use serde_json::json;
+        let until = chrono::Utc::now().timestamp() + 600;
+        let text = format!(
+            "[codex_pace]\nmode='balance'\nuntil={until}\nslow_fast=false\naccounts=['cx-123abc']"
+        );
+        let mut state = snapshot(&text);
+        assert_eq!(json!(state.codex_pace)["use_reserve"], false);
+        assert_eq!(json!(CodexPace::default())["use_reserve"], false);
+        assert!(Config::parse_text(&format!("codex_pace_use_reserve=1\n{text}")).is_err());
+        assert!(
+            Config::parse_text(&format!(
+                "codex_pace_use_reserve=true\n{text}\nuse_reserve=false"
+            ))
+            .is_err()
+        );
+        state
+            .accounts
+            .insert("cx-123abc".into(), state.accounts["synthetic"].clone());
+        let mut plan = state.codex_pace.clone();
+        plan.use_reserve = true;
+        let patch =
+            serde_json::from_value(json!({"revision":state.revision,"codex_pace":plan})).unwrap();
+        let (saved, state) = prepare_edit(Some(&text), state, &patch, &BTreeMap::new()).unwrap();
+        assert_eq!(Config::parse_text(&saved).unwrap().codex_pace, plan);
+        for (field, value) in [
+            ("mode", toml_edit::value("boost")),
+            ("until", toml_edit::value(until + 1)),
+            ("slow_fast", toml_edit::value(true)),
+            (
+                "accounts",
+                toml_edit::value(["cx-456def"].into_iter().collect::<toml_edit::Array>()),
+            ),
+        ] {
+            let mut edited: DocumentMut = saved.parse().unwrap();
+            edited["codex_pace"][field] = value;
+            assert!(
+                !Config::parse_text(&edited.to_string())
+                    .unwrap()
+                    .codex_pace
+                    .use_reserve
+            );
+        }
+        for stale in [
+            format!("codex_pace_account_first=true\n{saved}"),
+            format!("codex_pace_use_reserve=true\n{text}"),
+        ] {
+            assert!(!Config::parse_text(&stale).unwrap().codex_pace.use_reserve);
+        }
+        let off = format!(
+            "codex_pace_use_reserve='{}'\n[codex_pace]\nmode='off'\nuntil=0\nslow_fast=false\naccounts=[]",
+            plan.reserve_key()
+        );
+        let stopped = snapshot(&off);
+        assert_eq!(stopped.codex_pace, CodexPace::default());
+        let stop = serde_json::from_value(
+            json!({"revision":stopped.revision,"codex_pace":CodexPace::default()}),
+        )
+        .unwrap();
+        let (clean, _) = prepare_edit(Some(&off), stopped, &stop, &BTreeMap::new()).unwrap();
+        assert!(!clean.contains("use_reserve"));
+        let clear = serde_json::from_value(
+            json!({"revision":state.revision,"codex_pace":CodexPace::default()}),
+        )
+        .unwrap();
+        let (cleared, _) = prepare_edit(Some(&saved), state, &clear, &BTreeMap::new()).unwrap();
+        assert!(!cleared.contains("use_reserve"));
+    }
+
+    #[test]
     fn codex_pace_priority_keeps_the_legacy_plan_readable() {
         use serde_json::json;
         // 6680af93의 계획은 알 수 없는 필드를 거절하고, 최상위 설정은 보존한다.
@@ -699,6 +784,7 @@ mod tests {
                 until,
                 slow_fast: false,
                 account_first: true,
+                use_reserve: true,
                 accounts: vec!["cx-123abc".into()],
             };
             let patch =
@@ -718,9 +804,10 @@ mod tests {
             edited["codex_pace"]["until"] = toml_edit::value(until + 30);
             let restored = Config::parse_text(&edited.to_string()).unwrap();
             assert!(restored.codex_pace.account_first);
+            assert!(!restored.codex_pace.use_reserve);
             assert_eq!(restored.codex_pace.until, until + 30);
             // 구판은 최상위 키를 보존한 채 계획만 비우거나 꺼진 형태로 쓴다.
-            let old_off = "codex_pace_account_first=true\n[codex_pace]\nmode='off'\nuntil=0\nslow_fast=false\naccounts=[]";
+            let old_off = "codex_pace_use_reserve=true\ncodex_pace_account_first=true\n[codex_pace]\nmode='off'\nuntil=0\nslow_fast=false\naccounts=[]";
             assert_eq!(
                 Config::parse_text(old_off).unwrap().codex_pace,
                 CodexPace::default()
@@ -732,6 +819,7 @@ mod tests {
                 CodexPace::default()
             );
             plan.account_first = false;
+            plan.use_reserve = false;
             let patch =
                 serde_json::from_value(json!({"revision":state.revision,"codex_pace":plan}))
                     .unwrap();
@@ -740,6 +828,7 @@ mod tests {
                 .insert("cx-123abc".into(), state.accounts["synthetic"].clone());
             let (cleared, _) = prepare_edit(Some(&saved), state, &patch, &BTreeMap::new()).unwrap();
             assert!(!cleared.contains("account_first"));
+            assert!(!cleared.contains("use_reserve"));
             assert_eq!(Config::parse_text(&cleared).unwrap().codex_pace, plan);
         }
     }

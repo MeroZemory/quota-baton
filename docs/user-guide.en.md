@@ -245,6 +245,10 @@ If a reserve stops a running Codex conversation and no other account can take it
 
 Open **Settings → Codex speed control**. Choose a mode, set an end time in local time, select the accounts and click **Apply speed control**. The default is **Off**. Accounts you add later stay out until you select them.
 
+New plans default to **Reserves included**. While the plan is active, new chats and the next turn of existing chats can use the selected accounts’ 5-hour and weekly reserves of 1–99%, whether fixed or flexible. For example, if you have 40% left and a fixed reserve of 40%, that quota becomes available. Choose **Account rules** to keep fixed reserves and let the usual pace checks decide when to use flexible reserves.
+
+A 100% block, pauses, service limits and paid credit protection still apply. Access to a reserve does not guarantee Fast. Ending the plan restores the saved rules. Setting a shared deadline or loading an older plan never unlocks reserves on its own.
+
 - **Balance** requests Fast on some turns if you’re likely to have quota left at the deadline. If you’re likely to reach your reserve early, it can request Standard instead. Turn off **Allow slowing CLI Fast to Standard** to keep explicit Fast requests even when you’re ahead of schedule.
 - **Boost** requests Fast on every eligible turn. You may run out early. Fast can use more quota, and the provider decides which speed you get.
 
@@ -252,7 +256,7 @@ Balance uses the earliest of the end time, the planned Codex reset and the accou
 
 **Global first** temporarily takes priority over a selected account’s speed override. An unexpired override resumes when control ends. Choose **Account first** to keep overrides active. Balance counts measured usage on those accounts toward the total for the same deadline.
 
-If the remaining quota jumps unexpectedly, **Checking reset** shows the last confirmed value. Forecasts for that window and automatic acceleration pause while the reset is unconfirmed. Neither mode automatically speeds up accounts near a reserve or closed to new chats. Both require paid credit use to be off and a confirmed zero credit balance. Concurrent requests and delayed readings can still take you below the reserve. Check the last request in the app to see what happened. After a core restart, review and reapply the saved plan.
+If the remaining quota jumps unexpectedly, **Checking reset** shows the last confirmed value. Forecasts for that window and automatic acceleration pause while the reset is unconfirmed. Neither mode automatically speeds up accounts near the effective limit or closed to new chats. Both require paid credit use to be off and a confirmed zero credit balance. Concurrent requests and delayed readings can still take you below the reserve. Check the last request in the app to see what happened. After a core restart, review and reapply the saved plan.
 
 ## Temporarily change the speed of one Codex account
 

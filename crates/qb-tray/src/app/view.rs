@@ -95,6 +95,17 @@ pub fn state(input: &Inputs<'_>) -> Value {
     let usage = provider_usage::project_snapshot(snapshot, clock);
     let auto = input.reset_auto;
     let cost = snapshot.sessions.move_cost.as_ref();
+    let supported = settings
+        .runtime
+        .as_ref()
+        .is_some_and(|r| r.pace_reserve_supported);
+    let plan = |pace: &qb_core::config::CodexPace| {
+        let mut value = json!(pace);
+        if !supported {
+            value.as_object_mut().unwrap().remove("use_reserve");
+        }
+        value
+    };
     json!({
         "now": at(now),
         "data_at": opt(snapshot.data_at),
@@ -111,7 +122,7 @@ pub fn state(input: &Inputs<'_>) -> Value {
             "burst_new_sessions": settings.burst_new_sessions,
             "spread_threshold": settings.spread_threshold,
             "codex_reset_at": settings.codex_reset_at,
-            "codex_pace": settings.codex_pace,
+            "codex_pace": settings.codex_pace.as_ref().map(plan),
             "claude_reset_at": settings.claude_reset_at,
             "gate_weekly_pct": settings.gate_weekly_pct,
             "gate_weekly_pct_max": settings.gate_weekly_pct_max,
@@ -120,7 +131,7 @@ pub fn state(input: &Inputs<'_>) -> Value {
             "burst_new_sessions": r.burst_new_sessions,
             "spread_threshold": r.spread_threshold,
             "codex_reset_at": r.codex_reset_at,
-            "codex_pace": settings.codex_pace.as_ref().map(|_| &r.codex_pace),
+            "codex_pace": settings.codex_pace.as_ref().map(|_| plan(&r.codex_pace)),
             "claude_reset_at": r.claude_reset_at,
             "gate_weekly_pct": r.gate_weekly_pct,
         })),
@@ -208,7 +219,12 @@ fn state_code(row: &v2::AccountRow) -> &'static str {
 
 fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTime<Utc>) -> Value {
     let a = &row.raw;
-    let forecast = v2::summary_forecast(a, now);
+    let forecast = v2::account_forecast(a, now);
+    let reserve_end = input
+        .snapshot
+        .data_at
+        .filter(|_| input.snapshot.connection.core_ok)
+        .and_then(|_| a.pace_reserve_until(now));
     let relogin = a.health.kind == "needs_relogin";
     let limited = |w: &v2::WindowMetric| {
         if (v2::quota(a)
@@ -293,7 +309,8 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
                 "expiry_marks": marks(row, w, now),
                 "goal_pct": w.goal.as_ref().map(|g| percent(f64::from(g.fraction) * 100.)),
                 "goal_tooltip": w.goal.as_ref().map(|g| &g.tooltip),
-                "reserve_pct": v2::reserve_floor(a, w).unwrap_or(0),
+                "reserve_pct": if reserve_end.is_some() { v2::reserve_floor(a, w).unwrap_or(0) }
+                    else { v2::saved_reserve(a, w) },
                 "reserve_field": v2::reserve_field(w),
                 "limited": if w.account_scoped { limited(w) } else { w.model_limited.then_some("quota") },
                 "forecast": f.map(window_forecast),
@@ -349,6 +366,8 @@ fn account(row: &v2::AccountRow, input: &Inputs<'_>, known: &[&str], now: DateTi
             "delete": true,
         },
     });
+    detail["pace_uses_reserve"] = json!(reserve_end.is_some());
+    detail["pace_reserve_until"] = json!(reserve_end.map(|at| at.timestamp()));
     if a.provider == "codex"
         && input.settings.codex_speed.is_some()
         && let Some(runtime) = runtime

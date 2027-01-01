@@ -26,7 +26,7 @@ pub(crate) use launch::catalog_assignable;
 mod native_reset;
 pub(crate) mod notices;
 mod outcome;
-mod pace;
+pub(crate) mod pace;
 mod paid_fallback;
 mod quota_wait;
 mod reply_tools;
@@ -331,7 +331,7 @@ impl RelayState {
                 .map(|id| (id.clone(), self.pace_target(id, &codex_pace, now)))
                 .collect();
             if patch.is_some_and(|p| p.codex_pace.is_some()) {
-                self.pace.reset(targets);
+                self.pace.apply(targets, &codex_pace);
             } else {
                 self.pace.check_targets(targets, now.timestamp());
             }
@@ -350,6 +350,7 @@ impl RelayState {
                 }
             }
             snapshot.runtime = Some(RuntimeSettings {
+                pace_reserve_supported: true,
                 codex_pace_deadlines: self
                     .pace_deadlines(snapshot.accounts.keys().cloned(), chrono::Utc::now()),
                 codex_pace_status,
@@ -981,6 +982,7 @@ impl RelayState {
             config,
         );
         accounts.set_poller(&quota);
+        let pace = observability.pace.for_relay(&quota);
         // The lease is held and account expiry/reconciliation precedes affinity restore.
         let initial_accounts = store.list()?;
         let bindings = crate::bindings::BindingTable::new(store.home(), config.routing.clone())?;
@@ -1036,7 +1038,7 @@ impl RelayState {
             rate_hold_max_retries: config.routing.rate_hold_max_retries,
             ws_upgrade_hold_secs: config.routing.ws_upgrade_hold_secs,
             request_timeout_secs: config.routing.request_timeout_secs,
-            pace: pace::Controller::default(),
+            pace,
             burst: Mutex::new(crate::burst::BurstTracker::new(
                 config.tray.burst_new_sessions,
             )),
@@ -3383,6 +3385,31 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
                 );
             }
         };
+        if provider == Provider::Codex
+            && !state.reserve_dispatch_allowed(&account.id, request_model.as_deref())
+        {
+            completion.policy_blocked = !state
+                .bindings
+                .permits_dispatch(session.key.as_deref(), &account.id);
+            let gate = if completion.policy_blocked {
+                "routing_policy"
+            } else if request_model
+                .as_deref()
+                .is_some_and(|model| state.catalogs.is_model_denied(&account.id, model) == Ok(true))
+            {
+                "catalog_entitlement"
+            } else {
+                "dispatch_admission"
+            };
+            completion
+                .selection_rejections
+                .insert(account.id.clone(), gate);
+            let response = state
+                .unavailable(&mut completion, provider, false, request_model.as_deref())
+                .await;
+            completion.outcome(response.status().as_u16(), "dispatch_revoked");
+            return response;
+        }
         forced_send |= rate_hold_deadline.is_some_and(|at| Instant::now() >= at);
         if forced_send {
             state.accounts.record_forced_send(&account.id);

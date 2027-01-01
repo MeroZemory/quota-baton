@@ -30,10 +30,12 @@
         const short = rows.filter(r => r.field === "5h");
         if (long.length > 1 || short.length > 1) return null;
         const goal = long[0] || short[0];
-        const until = Math.min(common, goal.reset);
+        // 한시 허용이 끝나면 예약분까지 계속 쓸 수 있다고 예측하지 않는다.
+        const {reserveEnd} = goal;
+        const until = Math.min(common, goal.reset, reserveEnd);
         const hours = (until - now) / 3600000;
         const needed = goal.available / hours;
-        const result = {field:goal.field, floor:goal.floor, soft:goal.soft, recent:goal.recent,
+        const result = {field:goal.field, floor:goal.floor, soft:goal.soft, recent:goal.recent, reserveEnd,
             rate:goal.rate, needed, until, uncertain:goal.uncertain, protected:goal.protected};
         if (!needed) return {...result, kind:"met", factor:0, eta:now, remaining:0};
         const first = short[0];
@@ -50,7 +52,7 @@
         const remaining = Math.max(0, goal.available - goal.rate * hours);
         const kind = goal.latest <= until ? "enough" : goal.earliest > until ? "behind" : "uncertain";
         // 현 회차가 끝나면 같은 잔량을 이어 쓸 수 없다.
-        return {...result, kind, factor, remaining, eta:eta <= goal.reset ? eta : null};
+        return {...result, kind, factor, remaining, eta:eta <= Math.min(goal.reset,reserveEnd) ? eta : null};
     };
 
     // 같은 배정 비중에서 모든 목표를 만족하려면 가장 큰 필요 배율을 충족해야 한다.
@@ -233,13 +235,14 @@
             if (!a.quota_policy?.boost_expiry) return Math.min(common, future(a.quota_policy?.boost_until * 1000));
             return Math.min(common, future(QB.creditDeadline(a, now)));
         };
-        const project = (w, a, deadline) => {
+        const project = (w, a, deadline, reserveEnd) => {
             const sample = w.pace, reset = Date.parse(w.reset_at), at = Date.parse(w.observed_at);
-            const until = Math.min(reset, deadline), duration = until - now;
+            const reserve = QB.codexPace?.reserveFloor(a, w, state, now) ?? w.reserve_pct;
+            const until = Math.min(reset, deadline, reserveEnd), duration = until - now;
             const left = w.remaining_pct, guard = a.credits?.guard ? 1 : 0;
             if (!sample || w.stale || !fresh(at, now) || !(duration > 0) || w.limited === "quota" ||
                 !Number.isFinite(left) || left <= guard || left > 100 || !w.reserve_field ||
-                !Number.isFinite(w.reserve_pct) || w.reserve_pct < 0 || w.reserve_pct >= 100) return null;
+                !Number.isFinite(reserve) || reserve < 0 || reserve >= 100) return null;
             const asOf = Date.parse(sample.as_of);
             if (!(at <= asOf && asOf <= now)) return null;
             const measured = sample.recent_rate > 0 && recentRate(w, at, now);
@@ -250,7 +253,7 @@
             if (!Number.isFinite(rate) || rate <= 0) return null;
             const uncertain = !measured || !!(sample.recent_changing || sample.truncated || a.outside_used);
             const spread = uncertain ? 2 : 1;
-            const floor = Math.max(guard, w.reserve_pct);
+            const floor = Math.max(guard, reserve);
             const soft = floor > guard && !!a.quota_policy?.["soft_" + w.reserve_field];
             if (left <= floor && !soft) return null;
             // 1%p 반올림 오차와 관측 지연을 반영한다. 변동 시 절반과 두 배 속도에서도 비교한다.
@@ -260,16 +263,17 @@
             const stop = late(left - (soft ? guard : floor));
             const kind = stop < until ? "fast" : soft && (left <= floor || late(left - floor) < until) ? "conditional"
                 : low > 1 ? "room" : uncertain ? "unknown" : "near";
-            return {kind, low, until, reset, stop, field:w.reserve_field, floor, soft, recent, uncertain,
+            return {kind, low, until, reset, stop, field:w.reserve_field, floor, soft, recent, uncertain, reserveEnd,
                 earliest, latest:late(left - floor), available:Math.max(0, left - floor),
-                protected:guard > w.reserve_pct, rate, assigned:deadline < reset};
+                protected:guard > reserve, rate, assigned:deadline < reset};
         };
         const assess = a => {
             const windows = a.windows.filter(w => w.scope === "account");
-            const unknown = {id:a.id, kind:"unknown"};
+            const reserveEnd = future(QB.codexPace?.reserveUntil(a, state, now) * 1000);
+            const unknown = {id:a.id, kind:"unknown", reserveEnd};
             if (!a.pool_eligible || !windows.length || new Set(windows.map(w => w.name)).size !== windows.length) return unknown;
             const deadline = target(a);
-            const rows = windows.map(w => project(w, a, deadline));
+            const rows = windows.map(w => project(w, a, deadline, reserveEnd));
             if (rows.some(r => !r)) return unknown;
             const tight = rows.reduce((x,y) => x.low <= y.low ? x : y);
             const first = rows.reduce((x,y) => x.stop <= y.stop ? x : y);
@@ -374,7 +378,7 @@
             }}, icon("calendar"), h("span", null, date), icon("right"));
         if (!Number.isFinite(at)) return Number.isSafeInteger(QB.state.settings[provider+"_reset_at"]) ? link : null;
         const c = a.completion;
-        const rows = a.results.map(r => ({id:r.id, ...r.plan}));
+        const rows = a.results.map(r => ({id:r.id, reserveEnd:r.reserveEnd, ...r.plan}));
         const count = kind => rows.filter(r => r.kind === kind).length;
         const behind = count("behind"), limited = rows.filter(r => r.kind === "limited" && !r.acceleratingOnly).length;
         const nearRisk = rows.filter(r => r.kind === "limited" && r.acceleratingOnly).length;
@@ -410,17 +414,27 @@
         const leftover = n => t(`남겨 둘 양을 뺀 예상 잔량 ${number(n)}%p`, `${number(n)} pp above reserve at the deadline`);
         const peak = c.factor > 1 && rows.find(r => r.id === c.id);
         const tied = peak ? rows.filter(r => r.id !== peak.id && r.factor > 1 && Math.abs(r.factor - peak.factor) < 1e-8).length : 0;
-        const peakNote = peak && peak.until < at && t(`이 계정은 ${when(peak.until)} 회차 종료`, `This window ends ${when(peak.until)}`);
+        const reserveEnds = time => t(`${when(time)} 예약분 사용 종료`, `Reserve use ends ${when(time)}`);
+        const earlierEnd = r => r.until === r.reserveEnd ? reserveEnds(r.until)
+            : t(`${when(r.until)} 회차 종료`, `Window ends ${when(r.until)}`);
+        // 속도 측정값이 부족하거나 목표에 이미 도달해도 예약분 허용 시각은 확정돼 있다.
+        const firstEnd = Math.min(...rows.map(r => r.reserveEnd));
+        const peakNote = peak && peak.until < at ? earlierEnd(peak)
+            : firstEnd < at && (rows.every(r => r.reserveEnd === firstEnd) ? reserveEnds(firstEnd)
+                : t(`예약분 사용이 가장 먼저 끝나는 시각 ${when(firstEnd)}`, `Earliest end of reserve use ${when(firstEnd)}`));
         const scope = [c.incomplete && t("일부 미측정","Partial data"), c.approximate && t("추정","Estimate")].filter(Boolean).join(" · ");
         const action = rows.length ? t("계정별 속도","Pace by account") : t("계산 기준","How it works");
         const [flip, detail] = disclosure(provider, "reset-detail", action);
         flip.replaceChildren(action, icon("down"));
-        if (rows.length) detail.append(h("p.muted", null, t("현재 배정 기준 · 남겨 둘 양 제외","Current workload split · Reserves excluded")));
+        if (rows.length) detail.append(h("p.muted", null, rows.some(r => Number.isFinite(r.reserveEnd))
+            ? t("현재 배정 기준 · 조절 중인 계정은 허용된 예약분 포함","Current workload split · Includes reserves where allowed by speed control")
+            : t("현재 배정 기준 · 남겨 둘 양 제외","Current workload split · Reserves excluded")));
         if (Number.isFinite(c.eta)) detail.append(h("p.reset-eta", null, icon("clock"), eta(c.eta, true)));
         for (const r of rows) {
             const account = accountLink(r.id, "reset-plan");
             if (!r.field) {
-                detail.append(h("span.pace-item", null, h("span.pace-head", null, account, t("측정값 부족","Insufficient data"))));
+                detail.append(h("span.pace-item", null, h("span.pace-head", null, account, t("측정값 부족","Insufficient data")),
+                    r.reserveEnd < at && h("small.muted", null, reserveEnds(r.reserveEnd))));
                 continue;
             }
             const basis = r.recent ? t("최근","Recent") : t("회차 평균","Window average");
@@ -432,7 +446,8 @@
                 ? t("5시간 제약","5h constraint") : r.factor > 1 ? multiplier(r.factor)
                 : r.kind === "enough" ? t("현재 속도면 충분","On track") : t("소진 미확정","Uncertain");
             const floor = r.protected ? t("크레딧 보호","Credit guard") : r.soft ? t("유연","Flexible") : t("고정","Fixed");
-            const meta = [W.window(r.field), floor+" "+r.floor+"%", r.until < at && t(`${when(r.until)} 회차 종료`, `Window ends ${when(r.until)}`),
+            const meta = [W.window(r.field), Number.isFinite(r.reserveEnd) && t("예약분 포함","Reserves included"),
+                (r.floor > 0 || !Number.isFinite(r.reserveEnd)) && floor+" "+r.floor+"%", r.until < at && earlierEnd(r),
                 r.uncertain && t("추정","estimate")].filter(Boolean).join(" · ");
             const outcome = [r.kind === "uncertain" && r.factor > 1 && t("마감 전 소진 불확실","May miss the deadline"),
                 r.kind === "behind" && r.limitedUntil && t("잔량 예상","Behind"),
@@ -470,6 +485,7 @@
 
     QB.paceIndicator = (p, history) => {
         const a = QB.poolPace(QB.state, p.provider, QB.now(), history);
+        for (const r of a.results) if (Number.isFinite(r.reserveEnd)) QB.codexPace?.watch(r.reserveEnd / 1000);
         const plan = resetIndicator(p.provider, a);
         if (!a.n || !Number.isFinite(a.common)) return {guide:plan};
         const labels = {
@@ -484,14 +500,15 @@
         const when = time => fmt.whenLong(new Date(time).toISOString());
         const note = [
             t("현재 배정 비율을 유지할 때 5시간과 주간 중 더 빠듯한 한도를 기준으로 봅니다.", "At the current workload split, each limit is checked up to its reset or an earlier target."),
-            t("배정 목표가 더 이르면 그때까지만 계산합니다. 유연 한도 아래의 잔량과 유료 크레딧은 여유에서 뺍니다.", "A target does not guarantee a reset. Headroom excludes flexible reserves and paid credits."),
+            t("배정 목표가 더 이르면 그때까지만 계산합니다. 현재 적용 중인 유연 한도 아래의 잔량과 유료 크레딧은 여유에서 뺍니다.", "A target does not guarantee a reset. Headroom excludes active flexible reserves and paid credits."),
             a.results.some(r => r.uncertain) && t("평균을 쓰거나 속도가 불안정하면 절반과 두 배 속도에서도 같은 판단일 때만 방향을 표시합니다.", "When using averages or unstable readings, the direction must hold at both half and double the estimated pace."),
             a.excluded && t(`판단에서 제외한 계정 ${a.excluded}개.`, `Excluded accounts: ${a.excluded}.`)
         ].filter(Boolean).join(" ");
         const [flip, detail] = disclosure(p.provider, "continuity", heading);
         for (const r of a.results) {
             const floor = r.protected ? t("크레딧 보호 1%", "Credit guard 1%") : r.floor && t(`${r.soft ? "유연" : "고정"} ${r.floor}%`, `${r.soft ? "Flexible" : "Fixed"} ${r.floor}%`);
-            const limit = r.field && [r.field, floor, r.assigned ? t("배정 목표","Target") : t("초기화","Reset"), when(r.until)].filter(Boolean).join(" · ");
+            const limit = r.field && [r.field, floor, r.until === r.reserveEnd ? t("예약분 사용 종료","Reserve use ends")
+                : r.assigned ? t("배정 목표","Target") : t("초기화","Reset"), when(r.until)].filter(Boolean).join(" · ");
             const speed = r.rate && t(`${r.recent ? "최근" : "평균"} 시간당 ${some(r.rate)}%p`, `${r.recent ? "Recent" : "Average"} ${some(r.rate)} pp/h`);
             detail.append(h("div.pace-item", null,
                 h("div.pace-head", null, accountLink(r.id, "pace:to"), h("span.pace-kind", {class:r.kind}, labels[r.kind])),

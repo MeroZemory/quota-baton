@@ -1310,6 +1310,7 @@ fn pending_pace_leg() -> (Arc<PhysicalLeg>, std::sync::mpsc::Receiver<&'static s
     let (tx, rx) = std::sync::mpsc::channel();
     let leg = Arc::new(PhysicalLeg {
         witness,
+        relay: None,
         speed: None,
         pace_interrupted: Default::default(),
         sent: std::sync::Mutex::new(Some(PhysicalSent {
@@ -1511,8 +1512,8 @@ async fn speed_ws_rechecks_after_copy_and_backpressure_before_first_frame() {
                 witness: Leg::new("fake-account"),
                 sent: std::sync::Mutex::new(None),
                 pace_interrupted: Default::default(),
+                relay: None,
                 speed: Some(SpeedSource {
-                    relay: None,
                     store: store.clone(),
                     budget: budget.clone(),
                 }),
@@ -2087,6 +2088,7 @@ async fn n5b_initial_write_keeps_caller_through_backpressure_then_drop() {
             witness: Leg::new("sample-source"),
             sent: std::sync::Mutex::new(None),
             pace_interrupted: Default::default(),
+            relay: None,
             speed: None,
         }),
         DispatchSnapshot {
@@ -2372,10 +2374,8 @@ async fn n5b_outer_timer_does_not_cancel_admitted_initial_flush() {
     assert!(matches!(next(&mut pair.peer).await, Message::Close(_)));
 }
 
-#[tokio::test]
-async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_after_release() {
+async fn pace_ws_fixture(reserve_7d: u8) -> (Pair, String) {
     use crate::accounts::{Identity, Provider, Tokens};
-    use crate::config::{CodexPace, CodexPaceMode};
     let pair = pair_with_tracking(
         Duration::from_secs(60),
         false,
@@ -2396,7 +2396,7 @@ async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_aft
     a.allow_credits = false;
     a.drain = false;
     a.reserve_5h = 0;
-    a.reserve_7d = 0;
+    a.reserve_7d = reserve_7d;
     a.token_meta.expires_at = Some(chrono::Utc::now() + chrono::Duration::days(1));
     let id = relay
         .store
@@ -2436,6 +2436,160 @@ async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_aft
         .observability
         .observe_headers_snapshot(&id, Provider::Codex, &headers)
         .unwrap();
+    (pair, id)
+}
+
+#[tokio::test]
+async fn pace_ws_rechecks_reserve_after_sink_wait_even_for_reviewer() {
+    use crate::config::{CodexPace, CodexPaceMode};
+    use crate::{account_runtime::HealthSignal, accounts::HealthReason};
+    let model = "gpt-6.3-astra";
+    let original = Message::text(r#"{"type":"response.create","model":"gpt-6.3-astra"}"#);
+    // 주간 잔량 58%다. 고정 60%에서는 계획으로만 전송할 수 있고, 10%에서는
+    // 주간 예약 자체가 통과하므로 5시간 한도를 따로 확인하지 않으면 시험이 실패한다.
+    for (reviewer, change, floor) in [
+        (true, "keep", 60),
+        (true, "stop", 60),
+        (false, "restore_policy", 60),
+        (false, "model_403", 60),
+        (true, "catalog_denial", 60),
+        (false, "short_limit", 10),
+        (true, "credit_guard", 10),
+        (true, "below_guard", 10),
+    ] {
+        let (pair, id) = pace_ws_fixture(floor).await;
+        let relay = pair.relay.as_ref().unwrap();
+        let apply = |plan: CodexPace| {
+            let revision = relay.live_settings(None).unwrap().revision;
+            let patch = serde_json::from_value(serde_json::json!({
+                "revision":revision, "codex_pace":plan
+            }))
+            .unwrap();
+            relay.live_settings(Some(&patch)).unwrap();
+        };
+        assert_eq!(
+            relay.dispatch_data_allowed(None, &id, Some(model)).await,
+            floor < 58,
+            "{change}"
+        );
+        let plan = CodexPace {
+            mode: CodexPaceMode::Boost,
+            until: chrono::Utc::now().timestamp() + 600,
+            use_reserve: true,
+            accounts: vec![id.clone()],
+            ..Default::default()
+        };
+        apply(plan.clone());
+        assert!(relay.dispatch_data_allowed(None, &id, Some(model)).await);
+        let mut context = n5b_inspection_context(&pair);
+        context.account.clone_from(&id);
+        if reviewer {
+            context
+                .headers
+                .insert("x-codex-guardian", "reviewer".parse().unwrap());
+        }
+        let leg = PhysicalLeg::new(&context);
+        assert_eq!(leg.speed.is_none(), reviewer);
+        let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let mut sink = Box::pin(futures_util::sink::unfold(
+            (Some(blocked), tx),
+            |(blocked, tx), frame: Message| async move {
+                if let Some(blocked) = blocked {
+                    blocked.await.unwrap();
+                } else {
+                    tx.send(frame).unwrap();
+                }
+                Ok::<_, std::io::Error>((None, tx))
+            },
+        ));
+        sink.feed(Message::text("hold")).await.unwrap();
+        let mut writer = write_physical(
+            sink,
+            original.clone(),
+            context.budget.reserve_message(original.len()),
+            Delivered {
+                bytes: original.len(),
+                request: Some(1),
+                terminal: None,
+                completed: false,
+            },
+            leg.clone(),
+            Some(DispatchSnapshot::new(&context, None, Some(model.into()))),
+        );
+        assert!(futures_util::poll!(writer.as_mut()).is_pending());
+        match change {
+            "stop" => apply(CodexPace::default()),
+            "restore_policy" => apply(CodexPace {
+                use_reserve: false,
+                ..plan
+            }),
+            "model_403" => {
+                relay
+                    .accounts
+                    .transition(
+                        &id,
+                        HealthSignal::Cooling {
+                            reason: HealthReason::Permission,
+                            until: chrono::Utc::now() + chrono::Duration::hours(1),
+                            scope: format!("model:{model}"),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(relay.reserve_dispatch_allowed(&id, Some("gpt-6.2-astra")));
+            }
+            "catalog_denial" => {
+                relay.catalogs.deny_model(&id, model).unwrap();
+                assert!(relay.reserve_dispatch_allowed(&id, Some("gpt-6.2-astra")));
+            }
+            "short_limit" | "credit_guard" | "below_guard" => {
+                let used = match change {
+                    "short_limit" => "100",
+                    "credit_guard" => "99",
+                    _ => "98",
+                };
+                let mut headers = HeaderMap::new();
+                for (key, value) in [
+                    ("x-codex-primary-used-percent", used),
+                    ("x-codex-primary-window-minutes", "300"),
+                    ("x-codex-primary-reset-after-seconds", "1800"),
+                ] {
+                    headers.insert(key, value.parse().unwrap());
+                }
+                if change != "short_limit" {
+                    headers.insert("x-codex-credits-has-credits", "true".parse().unwrap());
+                    headers.insert("x-codex-credits-balance", "55".parse().unwrap());
+                }
+                relay
+                    .observability
+                    .observe_headers_snapshot(&id, Codex, &headers)
+                    .unwrap();
+            }
+            "keep" => {}
+            _ => unreachable!(),
+        }
+        release.send(()).unwrap();
+        let (_, sent, result) = writer.await;
+        let allowed = matches!(change, "keep" | "below_guard");
+        assert_eq!(sent, allowed, "{change}");
+        if !allowed {
+            assert_eq!(result.terminal, Some(DISPATCH_REVOKED));
+            assert_eq!(result.bytes, 0);
+            assert!(frames.try_recv().is_err());
+            assert!(leg.sent.lock().unwrap().is_none());
+        } else {
+            assert_eq!(frames.try_recv().unwrap(), original);
+        }
+        assert_eq!(context.budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_after_release() {
+    use crate::config::{CodexPace, CodexPaceMode};
+    let (pair, id) = pace_ws_fixture(0).await;
+    let relay = pair.relay.as_ref().unwrap();
     let original = Message::text(r#"{"type":"response.create","model":"gpt-6.3-astra"}"#);
     let budget = InflightBudget::new(4096);
     for scenario in [
@@ -2467,6 +2621,7 @@ async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_aft
                 until: chrono::Utc::now().timestamp() + 600,
                 slow_fast: false,
                 account_first: !matches!(scenario, "global" | "resume_manual"),
+                use_reserve: false,
                 accounts: vec![id.clone()],
             }
         } else {
@@ -2520,8 +2675,8 @@ async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_aft
                 witness: Leg::new(destination),
                 sent: Default::default(),
                 pace_interrupted: Default::default(),
+                relay: Some(relay.clone()),
                 speed: Some(SpeedSource {
-                    relay: Some(relay.clone()),
                     store: relay.store.clone(),
                     budget: budget.clone(),
                 }),

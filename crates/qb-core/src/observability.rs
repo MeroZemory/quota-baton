@@ -496,6 +496,7 @@ enum Command {
 }
 
 pub struct Observability {
+    pub(crate) pace: crate::relay::pace::Controller,
     placement_shadow_sessions: std::sync::Mutex<crate::bindings::placement_shadow::SessionBurn>,
     placement_shadow_loss_at: std::sync::atomic::AtomicI64,
     placement_capacity: std::sync::Mutex<crate::placement_capacity::Measurements>,
@@ -1139,6 +1140,7 @@ impl Observability {
             events: std::sync::Mutex::new(None),
             shadow: std::sync::Mutex::new(crate::routing::forecast::Shadow::default()),
             snapshots: std::sync::Mutex::new(snapshots),
+            pace: Default::default(),
             reconciliation_pending: std::sync::atomic::AtomicBool::new(false),
             tx,
             worker: Some(worker),
@@ -1684,6 +1686,7 @@ impl Observability {
         let reported = serde_json::to_value(&next).ok()?;
         let merged =
             self.merge_snapshot(&mut snapshots, id, &next, preserve_missing_windows, mode)?;
+        self.pace.observe_reserve_cycle(id, &merged, Utc::now());
         if let Some(balance) = next.credits.as_ref().and_then(|c| c.balance) {
             self.dashboard
                 .observe_credit_forecast(id, balance, next.observed_at);
@@ -4369,6 +4372,7 @@ mod tests {
             recent_burst: std::sync::Mutex::new(None),
             events: std::sync::Mutex::new(None),
             shadow: std::sync::Mutex::new(crate::routing::forecast::Shadow::default()),
+            pace: Default::default(),
             snapshots: std::sync::Mutex::new(BTreeMap::new()),
             reconciliation_pending: std::sync::atomic::AtomicBool::new(false),
             tx,
@@ -4425,6 +4429,7 @@ mod tests {
             recent_burst: std::sync::Mutex::new(None),
             events: std::sync::Mutex::new(None),
             shadow: std::sync::Mutex::new(crate::routing::forecast::Shadow::default()),
+            pace: Default::default(),
             snapshots: std::sync::Mutex::new(BTreeMap::new()),
             reconciliation_pending: std::sync::atomic::AtomicBool::new(false),
             tx,
@@ -4572,6 +4577,7 @@ mod tests {
             recent_burst: std::sync::Mutex::new(None),
             events: std::sync::Mutex::new(None),
             shadow: std::sync::Mutex::new(crate::routing::forecast::Shadow::default()),
+            pace: Default::default(),
             snapshots: std::sync::Mutex::new(BTreeMap::new()),
             reconciliation_pending: std::sync::atomic::AtomicBool::new(false),
             tx,

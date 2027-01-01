@@ -482,7 +482,19 @@ pub(super) async fn settings(client: &AdminClient, op: &Op, revision: Option<&st
                     return Err(Failure::new("account_not_found"));
                 }
             }
-            vec![("codex_pace", json!(pace))]
+            let mut value = json!(pace);
+            if pace.use_reserve {
+                if !live(client)
+                    .await?
+                    .runtime
+                    .is_some_and(|r| r.pace_reserve_supported)
+                {
+                    return Err(Failure::new("invalid"));
+                }
+            } else {
+                value.as_object_mut().unwrap().remove("use_reserve");
+            }
+            vec![("codex_pace", value)]
         }
         Op::AccountSpread(a) => {
             account_exists(client, &a.id).await?;

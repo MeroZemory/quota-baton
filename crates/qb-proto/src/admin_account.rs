@@ -90,6 +90,10 @@ pub struct AdminAccount {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminReserveStatus {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pace_uses_reserve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_reserve_until: Option<i64>,
     pub short: Option<AdminReserveWindow>,
     pub weekly: Option<AdminReserveWindow>,
     /// 실제로 처리 중인 요청 수. 배정된 대화 수와 구분한다.

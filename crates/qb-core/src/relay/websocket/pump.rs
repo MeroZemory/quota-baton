@@ -1651,17 +1651,19 @@ struct PhysicalLeg {
     sent: Mutex<Option<PhysicalSent>>,
     // 쓰기 도중에 이미 종료 이벤트가 왔다면 다음 응답과 연결할 수 없다.
     pace_interrupted: std::sync::atomic::AtomicBool,
+    // 리뷰어도 전송 직전 예약분 검사를 받는다. 속도 변경만 제외한다.
+    relay: Option<Arc<crate::relay::RelayState>>,
     speed: Option<SpeedSource>,
 }
 
 // 연결에서는 설정을 읽을 곳만 보관한다. 재시도도 CLI 원문과 전송 시점의 설정을 쓴다.
 struct SpeedSource {
-    relay: Option<Arc<crate::relay::RelayState>>,
     store: Arc<crate::accounts::AccountStore>,
     budget: Arc<InflightBudget>,
 }
 
 const SPEED_FAILED: &str = "codex_speed_override_failed";
+const DISPATCH_REVOKED: &str = "dispatch_revoked_before_write";
 
 fn speed_blocked(account: &str, tier: &str, delivered: Delivered) -> Delivered {
     tracing::warn!(account, tier, "codex speed override ws blocked");
@@ -1688,14 +1690,6 @@ fn speed_error() -> Message {
 }
 
 impl SpeedSource {
-    fn tier(&self, account: &str) -> Option<&'static str> {
-        let now = chrono::Utc::now().timestamp();
-        match &self.relay {
-            Some(relay) => relay.manual_speed(account, now),
-            None => self.store.codex_tier(account, now),
-        }
-    }
-
     fn rewrite_create(
         &self,
         tier: &'static str,
@@ -1770,17 +1764,26 @@ impl PhysicalLeg {
             witness: Leg::new(&context.account),
             sent: Mutex::new(None),
             pace_interrupted: Default::default(),
+            relay: context.relay.clone(),
             speed: context
                 .relay
                 .as_ref()
                 .filter(|_| !crate::relay::speed::is_reviewer(&context.headers))
                 .map(|relay| SpeedSource {
-                    relay: Some(relay.clone()),
                     store: relay.store.clone(),
                     budget: context.budget.clone(),
                 }),
         })
     }
+    fn tier(&self, account: &str) -> Option<&'static str> {
+        let speed = self.speed.as_ref()?;
+        let now = chrono::Utc::now().timestamp();
+        match &self.relay {
+            Some(relay) => relay.manual_speed(account, now),
+            None => speed.store.codex_tier(account, now),
+        }
+    }
+
     // 속도 확인만 끝낸다. 한도 오류의 전송 증거와 원장 귀속은 그대로 둔다.
     fn unconfirmed_pace(&self) {
         self.pace_interrupted.store(true, Ordering::Relaxed);
@@ -2000,11 +2003,8 @@ where
     Box::pin(async move {
         if let Some(snapshot) = dispatch {
             let request = delivered.request;
-            let manual = physical
-                .speed
-                .as_ref()
-                .and_then(|s| s.tier(&snapshot.account));
-            let relay = physical.speed.as_ref().and_then(|s| s.relay.as_ref());
+            let manual = physical.tier(&snapshot.account);
+            let relay = physical.speed.as_ref().and(physical.relay.as_ref());
             let overlap = relay.is_some_and(|r| {
                 r.speed_can_switch(&snapshot.account, chrono::Utc::now().timestamp())
             });
@@ -2037,10 +2037,7 @@ where
                 return (sink, false, delivered);
             }
             // 복사와 쓰기 대기 중 설정이 바뀔 수 있다. 최초 프레임 전송 직전에 다시 판정한다.
-            let manual_now = physical
-                .speed
-                .as_ref()
-                .and_then(|speed| speed.tier(&snapshot.account));
+            let manual_now = physical.tier(&snapshot.account);
             if overlap {
                 if manual.is_some() && manual_now.is_none() {
                     proposal = relay.and_then(|r| {
@@ -2078,6 +2075,21 @@ where
                     );
                 }
             };
+            // 대기 중 계획이 끝나거나 한도·모델 권한이 바뀌면 원문도 보내지 않는다.
+            // 첫 프레임만 검사한다. 전송을 시작한 요청의 후속 조각은 끝까지 쓴다.
+            if physical.relay.as_ref().is_some_and(|r| {
+                !r.reserve_dispatch_allowed(&snapshot.account, snapshot.model.as_deref())
+            }) {
+                return (
+                    sink,
+                    false,
+                    Delivered {
+                        bytes: 0,
+                        terminal: Some(DISPATCH_REVOKED),
+                        ..delivered
+                    },
+                );
+            }
             let count = if message.len() > PARSE_LIMIT
                 && matches!(&message, Message::Text(_) | Message::Binary(_))
             {
@@ -3255,12 +3267,21 @@ async fn run_with_read_timeout(
                 } else if ending.is_none() && let Some(reason) = delivered.terminal {
                     if reason == SPEED_FAILED {
                         pending_launch_error = Some(speed_error());
-                        if let Some(active) = delivered.request.and_then(|id| current.get_mut(&id)) {
-                            // 이 시도는 첫 프레임도 보내지 않았다. 앞서 실제 전송한 시도만 남긴다.
-                            let mut rate = active.rate.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if rate.retries == 0 { rate.initial_sent = false; } else { rate.retries -= 1; }
-                        }
                     }
+                    if matches!(reason, SPEED_FAILED | DISPATCH_REVOKED)
+                        && let Some(active) = delivered.request.and_then(|id| current.get_mut(&id)) {
+                        // 이 시도는 첫 프레임도 보내지 않았다. 앞서 실제 전송한 시도만 남긴다.
+                        let mut rate = active.rate.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if rate.retries == 0 { rate.initial_sent = false; } else { rate.retries -= 1; }
+                    }
+                    let reason = if reason == DISPATCH_REVOKED {
+                        let model = delivered.request.and_then(|id| current.get(&id)).and_then(|active| active.model.as_deref());
+                        if context.socket_model_entitled(model) {
+                            "account_ineligible"
+                        } else {
+                            DataLaunchError::UnsupportedModel.code()
+                        }
+                    } else { reason };
                     if managed_socket && let Some(error) = launch_failure(reason) { pending_launch_error = Some(launch_error(error)); }
                     if let Some(active) = delivered.request.and_then(|id| current.get_mut(&id)) { active.completion.record.outcome = reason.into(); }
                     ending = Some((Some(CloseFrame {code: (if reason == "rate_wait_timeout" {1012} else {1000}).into(), reason:"".into()}), reason));

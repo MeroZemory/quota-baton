@@ -3,19 +3,34 @@
 (() => {
     const {t, h, icon, button, fmt} = QB;
     const key = "set:codex_pace";
-    const off = () => ({mode:"off", until:0, slow_fast:false, accounts:[]});
+    const reserveOption = p => typeof p?.use_reserve === "boolean";
+    const off = p => ({mode:"off", until:0, slow_fast:false, ...(reserveOption(p) ? {use_reserve:false} : {}), accounts:[]});
     const active = (p, now = QB.now()) => p && p.mode !== "off" && p.until * 1000 > now ? p : null;
     const suspended = state => !!active(state.settings.codex_pace) && state.runtime?.codex_pace?.mode === "off";
-    const target = a => {
-        const p = active(QB.state.runtime?.codex_pace);
+    const target = (a, state = QB.state, now = QB.now()) => {
+        const p = active(state.runtime?.codex_pace, now);
         return p?.accounts.includes(a.id) ? p : null;
     };
     // 코어가 정한 계정·공통 마감 중 이른 값이다. 0은 리셋권 마감 미확인, null은 별도 마감 없음.
     const deadline = (a,p) => p.mode === "balance" && a.pace_deadline != null
         ? Math.min(a.pace_deadline, p.until) : p.until;
-    const policy = a => {
-        const p = target(a);
-        return p && !["stopped","target_unknown"].includes(a.pace_status) && deadline(a,p)*1000 > QB.now() ? p : null;
+    const policy = (a, state = QB.state, now = QB.now()) => {
+        const p = target(a, state, now);
+        return p && !["stopped","target_unknown"].includes(a.pace_status) && deadline(a,p)*1000 > now ? p : null;
+    };
+    // 계획의 선택만으로 계정에 적용됐다고 추정하지 않는다.
+    const reserveUntil = (a, state, now = QB.now()) => {
+        const p = a.pace_uses_reserve === true && policy(a, state, now);
+        const end = a.pace_reserve_until;
+        // 코어에서 해당 계정에 허용한 시각보다 긴 속도 설정이 남아 있을 수 있다.
+        return p?.use_reserve === true && Number.isSafeInteger(end) && end * 1000 > now
+            ? Math.min(end, deadline(a,p)) : 0;
+    };
+    // 종료 시각에 다시 그릴 때 다음 상태가 아직 오지 않았으면 저장한 기준으로 돌아간다.
+    const reserveFloor = (a, w, state, now) => {
+        const saved = a["reserve_" + w.reserve_field];
+        return w.reserve_pct === 0 && saved > 0 && (saved === 100 || !reserveUntil(a, state, now))
+            ? saved : w.reserve_pct;
     };
     const stopped = state => {
         const p = active(state.runtime?.codex_pace);
@@ -32,7 +47,8 @@
             " Check quota windows and deadlines, then reapply.");
     };
     const same = (a, b) => !!a && !!b && a.mode === b.mode && a.until === b.until &&
-        !!a.account_first === !!b.account_first && a.slow_fast === b.slow_fast && a.accounts.length === b.accounts.length &&
+        !!a.account_first === !!b.account_first && a.use_reserve === b.use_reserve &&
+        a.slow_fast === b.slow_fast && a.accounts.length === b.accounts.length &&
         a.accounts.every(id => b.accounts.includes(id));
     const modeName = m => ({off:t("꺼짐","Off"), balance:t("밸런스","Balance"), boost:t("부스트","Boost")})[m];
     const when = seconds => fmt.whenLong(new Date(seconds * 1000));
@@ -42,13 +58,35 @@
         if (a.pace_deadline === 0) return t("리셋권 마감 미확인 · 밸런스 적용 불가", "Reset credit deadline unknown · Balance unavailable");
         return a.pace_deadline * 1000 <= QB.now() ? t("마감 지남 · 다시 확인 필요", "Deadline passed · check again") : "";
     };
-    const goal = (a,p) => {
+    const reserveLabel = use => use ? t("예약분 포함","Reserves included") : t("계정 정책 유지","Account rules");
+    const accountReserve = (a,p) => {
+        if (!reserveOption(p)) return "";
+        if (a.reserve_5h === 100 || a.reserve_7d === 100) return t("100% 차단 유지","100% block in effect");
+        if (!a.reserve_5h && !a.reserve_7d) return "";
+        const end = reserveUntil(a);
+        return end && end < deadline(a,p) ? t(`예약분은 ${when(end)}까지 포함`, `Reserves included until ${when(end)}`)
+            : reserveLabel(!!end);
+    };
+    const reserveHelp = use => use
+        ? t("선택한 계정은 조절이 끝나거나 한도 회차가 바뀔 때까지 5시간·주간 예약분(유연·고정 1–99%)도 쓸 수 있습니다. 100% 차단과 유료 크레딧·결제 보호는 유지됩니다.",
+            "Selected accounts may use 5-hour and weekly reserves (1–99%, flexible or fixed) until control ends or the quota window changes. 100% blocks and protections for paid credits and charges stay in place.")
+        : t("선택한 계정의 5시간·주간 설정을 따릅니다. 고정은 정한 비율을 남기고, 유연은 사용 속도에 따라 예약분을 일부 쓸 수 있습니다.",
+            "Keep each account’s 5-hour and weekly rules. Fixed keeps the full reserve. Flexible may use part of it depending on the usage rate.");
+    const goal = (a,p,preview = true) => {
         const issue = deadlineIssue(a,p);
         const earlier = deadline(a,p) < p.until;
         const targetTime = issue || (earlier ? t(`마감 ${when(a.pace_deadline)}`, `Deadline ${when(a.pace_deadline)}`) : "");
-        const amounts = ["5h","7d"].filter(k => Number.isFinite(a["reserve_" + k]) && a["reserve_" + k] > 0)
-            .map(k => `${QB.words.window(k)} ${a["reserve_" + k]}%`).join(" · ");
-        const reserve = amounts ? t(`남길 양 ${amounts}`, `Keep ${amounts}`)
+        const fields = ["5h","7d"].filter(k => Number.isFinite(a["reserve_" + k]) && a["reserve_" + k] > 0);
+        const blocked = fields.filter(k => a["reserve_" + k] === 100).map(QB.words.window).join(" · ");
+        const amounts = fields.map(k => {
+            const soft = a.quota_policy?.["soft_" + k];
+            const mode = reserveOption(p) && typeof soft === "boolean" ? (soft ? t("유연","Flexible") : t("고정","Fixed")) : "";
+            return [QB.words.window(k), mode, a["reserve_" + k] + "%"].filter(Boolean).join(" ");
+        }).join(" · ");
+        const include = p.use_reserve && !issue && p.accounts.includes(a.id) && (preview || reserveUntil(a));
+        const reserve = blocked && reserveOption(p) ? t(`${blocked} 100% 차단 유지`, `${blocked} 100% block stays in place`)
+            : amounts && include ? [preview ? reserveLabel(true) : accountReserve(a,p), amounts].join(" · ")
+            : amounts ? t(`남길 양 ${amounts}`, `Keep ${amounts}`)
             : a.reserve_5h === 0 && a.reserve_7d === 0 ? t("남길 양 없음","No reserve") : "";
         return [targetTime,reserve].filter(Boolean).join(" · ");
     };
@@ -84,22 +122,25 @@
             `When the override ends, ${modeName(p.mode)} applies if still active. Otherwise the CLI settings apply.`);
     };
     const summary = p => p ? [modeName(p.mode), t(`계정 ${p.accounts.length}개`, QB.count(p.accounts.length, "account")),
-        untilText(p.until)].join(" · ") : modeName("off");
+        reserveOption(p) && reserveLabel(p.use_reserve), untilText(p.until)].filter(Boolean).join(" · ") : modeName("off");
     const localDate = seconds => {
         const date = new Date(seconds * 1000);
         return seconds > 0 && Number.isFinite(date.getTime())
             ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0,16) : "";
     };
     // 만료된 기간의 대상과 감속 허용을 다음 기간으로 물려주지 않는다.
-    const form = p => {
-        const value = active(p) || off();
-        return {...value, date:localDate(value.until), slow_fast:value.mode === "balance" ? value.slow_fast : true};
+    const form = (p, runtime = p) => {
+        const {use_reserve, ...value} = active(p) || off();
+        // 구 코어에는 새 필드를 보내지 않는다. 새 기간만 예약분 사용을 기본으로 제안한다.
+        const reserve = reserveOption(p) && reserveOption(runtime) ? {use_reserve:value.mode === "off" || use_reserve} : {};
+        return {...value, ...reserve, date:localDate(value.until), slow_fast:value.mode === "balance" ? value.slow_fast : true};
     };
     const request = d => {
-        if (d.mode === "off") return off();
+        if (d.mode === "off") return off(d);
         // 시각을 수정하지 않았다면 앱 밖에서 설정한 초 단위까지 유지한다.
         const until = d.date === localDate(d.until) ? d.until : Date.parse(d.date) / 1000;
-        return {mode:d.mode, until, ...(d.account_first ? {account_first:true} : {}), slow_fast:d.mode === "balance" && d.slow_fast, accounts:d.accounts};
+        return {mode:d.mode, until, ...(d.account_first ? {account_first:true} : {}),
+            ...(reserveOption(d) ? {use_reserve:d.use_reserve} : {}), slow_fast:d.mode === "balance" && d.slow_fast, accounts:d.accounts};
     };
     const reason = code => ({
         manual:t("계정 고정 우선","Account override"),
@@ -154,11 +195,15 @@
         const name = t("속도 조절","Speed control");
         const count = stopped(QB.state);
         const included = a && target(a);
-        if (included) watch(deadline(a,p));
+        if (included) {
+            watch(deadline(a,p));
+            watch(reserveUntil(a));
+        }
         const text = !value ? t("적용 확인 필요","Check current settings")
             : included && a.pace_status === "target_unknown" ? reason(a.pace_status)
             : suspended(QB.state) || (included && a.pace_status === "stopped") ? t("중지됨 · 다시 적용 필요","Stopped · reapply to resume")
-            : a && p ? (included ? deadlineIssue(a,p) || [modeName(p.mode), untilText(deadline(a,p))].join(" · ")
+            : a && p ? (included ? deadlineIssue(a,p) || [modeName(p.mode),
+                untilText(deadline(a,p)), accountReserve(a,p)].filter(Boolean).join(" · ")
                 : t("이 계정 제외","Account excluded")) : summary(p) + (count ? t(` · ${count}개 중지`, ` · ${count} stopped`) : "");
         return h("button.link.reset-edit.pace-link", {type:"button", "data-key":"pace:open", onclick:open},
             icon("activity"), h("span", null, name, " · ", text), icon("right"));
@@ -194,7 +239,7 @@
             return t("목록에서 사라진 계정을 선택에서 제외하세요.","Remove missing accounts from the selection.");
         return "";
     };
-    const accountList = (accounts, chosen, set) => {
+    const accountList = (accounts, chosen, set, reapply) => {
         const goals = new Map();
         const included = new Set(chosen);
         const available = accounts.filter(a => a.user_state === "active").map(a => a.id);
@@ -216,6 +261,7 @@
                     const disabled = a.user_state !== "active" && !checked;
                     if (checked) {
                         watch(a.pace_deadline);
+                        watch(reserveUntil(a));
                         goals.set(a, h("small.pace-goal"));
                     }
                     // 앱이 받은 가림 이름만 사용한다. 계정 선택에는 이메일 툴팁이 필요 없다.
@@ -232,10 +278,10 @@
         // 날짜를 입력하는 동안 초점과 캐럿을 유지하고 목표만 다시 계산한다.
         return {node, preview(p) {
             for (const [a,line] of goals) {
-                const editing = QB.drafts.has(key);
-                const winner = editing ? priority(a,p) : priority(a);
-                const label = editing && winner ? t("적용 시 ","On apply · ") + winner : winner;
-                line.textContent = [label,goal(a,p)].filter(Boolean).join(" · ");
+                const preview = QB.drafts.has(key) || (reapply && reserveOption(p) && !reserveUntil(a));
+                const winner = preview ? priority(a,p) : priority(a);
+                const text = [winner,goal(a,p,preview)].filter(Boolean).join(" · ");
+                line.textContent = preview && text && (winner || reserveOption(p)) ? t("적용 시 ","On apply · ") + text : text;
                 line.className = "pace-goal " + (deadlineIssue(a,p) ? "pace-limit" : "muted");
             }
         }};
@@ -256,12 +302,16 @@
         const paused = suspended(state);
         const reapply = mismatch || stopped(state) > 0;
         const accounts = QB.accountsForDisplay(state, "codex");
-        const base = form(saved);
+        const base = form(saved, runtime);
         const draft = () => QB.drafts.get(key) ?? base;
         const editing = QB.drafts.has(key);
         const d = draft();
         const enabled = d.mode !== "off";
         const balance = d.mode === "balance";
+        const showReserve = enabled && reserveOption(base) && reserveOption(d);
+        const problemFor = value => reserveOption(value) !== reserveOption(base)
+            ? t("코어가 바뀌었습니다. 취소한 뒤 다시 설정하세요.", "The core changed. Cancel your edits and start again.")
+            : issues(value, accounts);
         const common = QB.sharedReset(state, "codex") / 1000;
         watch(current?.until);
         watch(previous?.until);
@@ -277,7 +327,7 @@
             if (redraw) QB.redraw();
         };
         const save = async () => {
-            if (pending || (!reapply && !QB.drafts.has(key)) || issues(draft(), accounts)) return sync();
+            if (pending || (!reapply && !QB.drafts.has(key)) || problemFor(draft())) return sync();
             const sent = draft(), value = request(sent);
             pending = true;
             sync();
@@ -304,7 +354,9 @@
         const choose = QB.choices(t("조절 방식","Mode"), [
             ["off",modeName("off")], ["balance",modeName("balance"),"target"], ["boost",modeName("boost"),"zap"]
         ], d.mode, mode => set({mode}), {key:"pace", wrap:true});
-        const help = balance ? t("마감 때 남겨 둘 양에 맞춰 표준과 Fast를 오갑니다. 계정별 마감이나 공통 일정이 더 이르면 그 시각을 기준으로 합니다.",
+        const help = balance && showReserve && d.use_reserve ? t("마감까지 구독량을 쓰도록 표준과 Fast를 오갑니다. 계정별 마감이나 공통 일정이 더 이르면 그 시각을 기준으로 합니다.",
+            "Switches between Standard and Fast to use the subscription quota by the deadline. Earlier account or planned reset times take priority.")
+            : balance ? t("마감 때 남겨 둘 양에 맞춰 표준과 Fast를 오갑니다. 계정별 마감이나 공통 일정이 더 이르면 그 시각을 기준으로 합니다.",
             "Switches between Standard and Fast to reach the reserve by the deadline. Earlier account or planned reset times take priority.")
             : enabled ? t("지원하는 모든 구독 요청을 Fast로 보냅니다. 종료 전에 한도를 다 쓸 수 있습니다.",
                 "Requests Fast for every eligible subscription request. You may run out before the end time.")
@@ -312,13 +364,21 @@
                 "Balance adjusts usage toward a deadline. Boost requests Fast whenever eligible.");
         const warn = h("small.effect.bad", {role:"status", id:"pace-error"});
         const preview = h("small.pace-end-preview", null);
-        const scope = enabled ? accountList(accounts, d.accounts, set) : null;
+        const scope = enabled ? accountList(accounts, d.accounts, set, reapply) : null;
         const apply = button("", save, {kind:"primary", key:"pace:save"});
+        const reserveTitle = t("구독량 사용 범위","Subscription quota");
+        const reserve = showReserve && QB.choices(reserveTitle,
+            [["use",t("예약분까지 사용","Use reserves")],["keep",t("계정 정책 유지","Follow account rules")]],
+            d.use_reserve ? "use" : "keep", v => set({use_reserve:v === "use"}), {key:"pace-reserve", wrap:true});
+        if (showReserve) {
+            reserve.setAttribute("aria-describedby", "pace-reserve-note");
+            apply.setAttribute("aria-describedby", "pace-reserve-note");
+        }
         const cancel = button(t("취소","Cancel"), reset, {key:"pace:cancel"});
         const action = h("div.inline.pace-actions", null, cancel, apply, warn);
         const currentText = h("small.muted", null, t("현재 설정 · ","Currently · "), summary(current));
         const sync = () => {
-            const problem = issues(draft(), accounts);
+            const problem = problemFor(draft());
             const changed = QB.drafts.has(key);
             preview.textContent = draft().date.replace("T", " ");
             scope?.preview(request(draft()));
@@ -362,11 +422,15 @@
                 scope.node,
                 t("요청을 맡은 계정 기준입니다. 새로 추가한 계정은 직접 선택해야 합니다.",
                     "Based on the account handling each request. New accounts must be selected separately."), {show:true}),
+            showReserve && QB.row([icon("layers"), reserveTitle], [reserve,
+                h("p.note", {id:"pace-reserve-note", class:d.use_reserve ? "pace-limit" : "", role:"status"}, reserveHelp(d.use_reserve))]),
             (enabled || editing || expired || mismatch) && QB.row([icon("info"), t("적용 안내","Before applying")],
                 [enabled && h("p.note", null, t("한도 보호나 유료 크레딧 위험이 있으면 자동 가속하지 않습니다. 실제 가속은 보장되지 않으며 초과 차감이 생길 수 있습니다.",
                     "Quota protection or paid credit risk can block automatic boosts. Faster responses are not guaranteed. Overage charges are still possible.")),
+                !enabled && current?.use_reserve && h("p.note", null, t("조절을 끄면 계정에 저장한 유연·고정 설정을 다시 적용합니다.",
+                    "Turning off control restores each account’s flexible and fixed reserve rules.")),
                 action]));
     };
     QB.codexPace = {active, form, request, same, issues, policy, target, suspended, modeName, last,
-        goal, afterOverride, priority, overrideNote, held, stoppedNotice, watch, open, link, settings};
+        goal, reserveUntil, reserveFloor, reserveHelp, afterOverride, priority, overrideNote, held, stoppedNotice, watch, open, link, settings};
 })();

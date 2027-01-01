@@ -80,6 +80,9 @@ struct CodexSpeedSettings {
     pace: CodexPace,
     // 직전 전송 허가 검사에서 읽은 대상 계정의 메타데이터만 보관한다. 인증 토큰은 포함되지 않는다.
     admitted: BTreeMap<String, (u64, Account)>,
+    // 이미 승인되어 쓰기 대기 중인 요청은 계획이 해제된 뒤에도 기존 예약 기준으로 재검사한다.
+    // 이 코어에서 예약분 포함 대상이었던 계정만 보관한다. 인증 정보는 담지 않는다.
+    reserve_recheck: BTreeMap<String, Account>,
 }
 
 impl CodexSpeedSettings {
@@ -433,6 +436,15 @@ impl AccountStore {
                 }
                 if let Some(pace) = &patch.codex_pace {
                     speeds.pace.clone_from(pace);
+                    if pace.use_reserve {
+                        for account in &accounts {
+                            if pace.accounts.contains(&account.id) {
+                                speeds
+                                    .reserve_recheck
+                                    .insert(account.id.clone(), account.clone());
+                            }
+                        }
+                    }
                 }
                 // 속도 변경 직전에 같은 트랜잭션에서 읽은 계정 정보만 사용한다.
                 // 대기 중인 WebSocket의 전송 허가 뒤에는 디스크를 읽지 않는다.
@@ -633,6 +645,22 @@ impl AccountStore {
             );
         }
         Ok(account)
+    }
+
+    pub(crate) fn reserve_recheck_account(&self, id: &str) -> Option<Account> {
+        self.codex_speed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve_recheck
+            .get(id)
+            .cloned()
+    }
+
+    fn remember_reserve_account(&self, account: &Account) {
+        let mut speeds = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = speeds.reserve_recheck.get_mut(&account.id) {
+            current.clone_from(account);
+        }
     }
 
     pub(crate) fn pace_account(&self, id: &str, revision: u64) -> Option<Account> {
@@ -891,6 +919,7 @@ impl AccountStore {
         record.account.generation = generation.checked_add(1).ok_or(StoreError::InvalidData)?;
         let bytes = serde_json::to_vec_pretty(&record).map_err(|_| StoreError::InvalidData)?;
         self.atomic_write(&self.path(&record.account.id)?, &bytes)?;
+        self.remember_reserve_account(&record.account);
         self.notify(&record.account, &previous.health);
         Ok(record.account)
     }
@@ -1283,6 +1312,7 @@ impl AccountStore {
         };
         let bytes = serde_json::to_vec_pretty(&record).map_err(|_| StoreError::InvalidData)?;
         self.atomic_write(&self.path(&account.id)?, &bytes)?;
+        self.remember_reserve_account(&updated);
         if let Some(policy) = restored_policy {
             self.set_quota_policy(&account.id, policy);
         }
@@ -1525,6 +1555,15 @@ impl AccountStore {
         }
         match fs::remove_file(path) {
             Ok(()) => {
+                // 대기 중인 전송이 삭제된 계정의 옛 허가를 재사용하지 못하게 한다.
+                {
+                    let mut speeds = self.codex_speed.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(previous) = speeds.reserve_recheck.get_mut(id) {
+                        previous.user_state = crate::accounts::UserState::Disabled;
+                    }
+                    speeds.admitted.remove(id);
+                    self.invalidate_pace();
+                }
                 self.policies
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2753,6 +2792,7 @@ mod tests {
             until: now + 600,
             slow_fast: true,
             account_first: true,
+            use_reserve: false,
             accounts: vec![first.id.clone()],
         };
         let manual_until = now + 300;
@@ -2805,6 +2845,7 @@ mod tests {
             until: now + 900,
             slow_fast: false,
             account_first: false,
+            use_reserve: false,
             accounts: vec![second.id.clone(), first.id.clone()],
         };
         let edit = serde_json::from_value(json!({
