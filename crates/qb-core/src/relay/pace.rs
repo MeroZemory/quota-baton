@@ -100,7 +100,7 @@ impl Controller {
     pub(super) fn apply(&self, targets: BTreeMap<String, Option<Target>>, plan: &CodexPace) {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         g.epoch = g.epoch.wrapping_add(1);
-        g.reserve_plan = plan.use_reserve.then(|| plan.clone());
+        g.reserve_plan = (plan.use_reserve || plan.after_goal).then(|| plan.clone());
         let now = Utc::now();
         for (id, track) in std::mem::take(&mut g.accounts) {
             if let Some(at) = track.last_raise {
@@ -213,7 +213,8 @@ impl Controller {
         {
             return None;
         }
-        let s = sample(q, now, plan.until, [0, 0]).ok()?;
+        let mut s = sample(q, now, plan.until, [0, 0]).ok()?;
+        s.check_goal(plan, now, q).ok()?;
         // 재고 잠금과 관측 잠금을 동시에 보유하지 않는다. 단일 조회에서 확인한
         // 리셋권과 마감만 인정한다. 일시적인 조회 실패는 기존 예약으로 복귀한다.
         let grant = if plan.mode == Mode::Balance && policy.boost_expiry {
@@ -309,6 +310,31 @@ struct Sample {
     end: i64,
     room: f64,
     cycle: BTreeMap<String, (i64, f64)>,
+}
+
+impl Sample {
+    // 목표를 지난 뒤에는 그 이후에 같은 회차를 관측한 경우만 인정한다.
+    // 목표 전의 전송 허가와 예약분 허용도 그 경계를 넘지 않는다.
+    fn check_goal(
+        &mut self,
+        plan: &CodexPace,
+        now: DateTime<Utc>,
+        q: &Value,
+    ) -> Result<(), &'static str> {
+        if plan.after_goal {
+            let goal = plan.goal_at();
+            if now.timestamp() < goal {
+                self.valid_until = self.valid_until.min(goal);
+            } else if self.observed.timestamp() < goal
+                || q["pending_resets"]
+                    .as_object()
+                    .is_some_and(|m| !m.is_empty())
+            {
+                return Err("waiting");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn sample(
@@ -513,7 +539,7 @@ impl RelayState {
             {
                 if let Some(s) = seed {
                     track.observe(&s, deadline, now.timestamp());
-                } else if plan.use_reserve && track.cycle.is_empty() {
+                } else if (plan.use_reserve || plan.after_goal) && track.cycle.is_empty() {
                     track.stopped = true;
                 }
             }
@@ -581,7 +607,8 @@ impl RelayState {
         };
         if plan.mode == Mode::Balance {
             let common = self.bindings.spread_threshold_snapshot().codex_reset_at;
-            if common > now.timestamp() {
+            // 목표와 같은 공통 예정일은 종료 조건이 아니다. 더 이른 별도 마감은 유지한다.
+            if common > now.timestamp() && common < plan.goal_at() {
                 target.end = target.end.min(common);
             }
             let policy = self.store.quota_policy(id);
@@ -655,7 +682,7 @@ impl RelayState {
             return None;
         }
         t.fixed_excess = false;
-        let (sample, target, bounds, can_raise) = match inputs {
+        let (mut sample, target, bounds, can_raise) = match inputs {
             Ok(x) => x,
             Err(reason) => {
                 t.status = reason;
@@ -677,6 +704,8 @@ impl RelayState {
             }
             None => bounds,
         };
+        // 만료·회차 검사는 실제 종료 시각으로 유지하고 속도 계산에만 소진 목표를 쓴다.
+        sample.end = sample.end.min(plan.goal_at());
         match t.advise(
             plan.mode,
             plan.slow_fast,
@@ -750,7 +779,8 @@ impl RelayState {
                 .map_err(|_| "waiting")?;
             bounds = self.quota.boost_runout(a, Some(&q), now, changed);
         }
-        let sample = sample(&q, now, target.end, [a.reserve_5h, a.reserve_7d])?;
+        let mut sample = sample(&q, now, target.end, [a.reserve_5h, a.reserve_7d])?;
+        sample.check_goal(plan, now, &q)?;
         // 유료 폴백은 별도 권한이다. 새 대화를 끈 사용자의 기존 대화는 자동 가속하지 않는다.
         // 동시에 처리 중인 요청에도 여유를 남긴다. 이 값은 공급자의 확정 청구 상한이 아니다.
         // 재시작 전에 저장된 표본으로는 직전 가속 여부를 확인할 수 없다.
@@ -789,6 +819,13 @@ impl RelayState {
             return None;
         }
         let latest = self.observability.quota_snapshot(id)?;
+        if proposal.plan.after_goal
+            && latest["pending_resets"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+        {
+            return None;
+        }
         let rows = latest["windows"].as_array()?;
         if proposal.tier == FAST
             && (!safe_credits(&latest["credits"])

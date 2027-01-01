@@ -58,6 +58,9 @@ pub struct CodexPace {
     pub mode: CodexPaceMode,
     /// 공통 초기화 예정 시각과 별개로 이 Unix 시각(초)부터 조절을 끝낸다.
     pub until: i64,
+    /// 새 계획만 소진 목표 뒤 3시간을 포함한 최종 종료 시각을 저장한다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_goal: bool,
     /// 밸런스에서 CLI가 요청한 Fast도 표준으로 낮출 수 있는지 여부.
     pub slow_fast: bool,
     /// 명시적으로 선택한 경우에만 계정별 고정을 전역 조절보다 먼저 적용한다.
@@ -79,6 +82,15 @@ fn valid_codex_id(id: &str) -> bool {
 }
 
 impl CodexPace {
+    pub(crate) const GRACE: i64 = 3 * 3600;
+    pub(crate) fn goal_at(&self) -> i64 {
+        if self.after_goal {
+            self.until.saturating_sub(Self::GRACE)
+        } else {
+            self.until
+        }
+    }
+
     // 구판이 최상위 키를 보존하고 계획만 교체해도 새 계획에 승인이 넘어가지 않는다.
     pub(crate) fn reserve_key(&self) -> String {
         let mut accounts = self.accounts.clone();
@@ -104,12 +116,13 @@ impl CodexPace {
         let valid = match self.mode {
             CodexPaceMode::Off => {
                 self.until == 0
+                    && !self.after_goal
                     && self.accounts.is_empty()
                     && !self.account_first
                     && !self.use_reserve
             }
             CodexPaceMode::Balance | CodexPaceMode::Boost => {
-                self.until > 0
+                self.goal_at() > 0
                     && chrono::DateTime::from_timestamp(self.until, 0).is_some()
                     && !self.accounts.is_empty()
                     && self
@@ -825,6 +838,19 @@ impl Config {
             toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid config.toml"))?;
         // 구판은 codex_pace 내부의 추가 필드를 거절한다. 파일에는 독립 키로 보관하고
         // API에서는 같은 계획에 묶어 한 번에 읽고 쓴다. 서로 다른 두 출처는 허용하지 않는다.
+        let grace = value
+            .as_table_mut()
+            .and_then(|v| v.remove("codex_pace_after_goal"));
+        if let Some(key) = &grace {
+            anyhow::ensure!(
+                key.is_str()
+                    && value
+                        .get("codex_pace")
+                        .and_then(|p| p.get("after_goal"))
+                        .is_none(),
+                "invalid codex_pace_after_goal"
+            );
+        }
         let reserve = value
             .as_table_mut()
             .and_then(|v| v.remove("codex_pace_use_reserve"));
@@ -861,6 +887,12 @@ impl Config {
             .clone()
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid config.toml types"))?;
+        if let Some(key) = grace {
+            config.codex_pace.after_goal = config.codex_pace.mode != CodexPaceMode::Off
+                && key
+                    .as_str()
+                    .is_some_and(|saved| saved == config.codex_pace.reserve_key());
+        }
         if let Some(key) = reserve {
             config.codex_pace.use_reserve = config.codex_pace.mode != CodexPaceMode::Off
                 && key

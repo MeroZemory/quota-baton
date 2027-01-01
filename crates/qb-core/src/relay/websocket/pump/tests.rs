@@ -2621,6 +2621,7 @@ async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_aft
                 until: chrono::Utc::now().timestamp() + 600,
                 slow_fast: false,
                 account_first: !matches!(scenario, "global" | "resume_manual"),
+                after_goal: false,
                 use_reserve: false,
                 accounts: vec![id.clone()],
             }

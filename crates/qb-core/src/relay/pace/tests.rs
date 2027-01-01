@@ -161,6 +161,7 @@ async fn pace_dispatch_uses_live_scope_original_and_newest_quota() {
             until: Utc::now().timestamp() + 1800,
             slow_fast: false,
             account_first: true,
+            after_goal: false,
             use_reserve: false,
             accounts: vec![id.clone()],
         },
@@ -430,6 +431,7 @@ fn pace_feedback_cannot_cross_a_policy_change() {
         until: 100,
         slow_fast: true,
         account_first: false,
+        after_goal: false,
         use_reserve: false,
     };
     let targets = BTreeMap::from([(
@@ -495,6 +497,7 @@ async fn pace_reserve_plan_dispatch_and_restore() {
             until: Utc::now().timestamp() + 1800,
             slow_fast: false,
             account_first: true,
+            after_goal: false,
             use_reserve: true,
             accounts: vec![id.clone()],
         },
@@ -768,4 +771,37 @@ fn pace_target_lookup_failure_keeps_the_global_plan_until_a_change_is_confirmed(
     assert_eq!(c.status(&plan)[&id], "waiting");
     c.check_targets(BTreeMap::from([(id.clone(), target("replacement"))]), 100);
     assert_eq!(c.status(&plan)[&id], "stopped");
+}
+
+#[test]
+fn pace_grace_requires_an_observation_after_the_goal_in_the_same_cycle() {
+    let goal = Utc::now();
+    let before = goal - chrono::Duration::seconds(1);
+    let after = goal + chrono::Duration::seconds(1);
+    for mode in [Mode::Balance, Mode::Boost] {
+        let plan = CodexPace {
+            mode,
+            until: goal.timestamp() + CodexPace::GRACE,
+            after_goal: true,
+            ..Default::default()
+        };
+        let mut track = Track::default();
+        let first = observation(before, 20.);
+        let mut s = sample(&first, before, plan.until, [0, 0]).unwrap();
+        assert!(track.observe(&s, plan.until, before.timestamp()));
+        s.check_goal(&plan, before, &first).unwrap();
+        assert_eq!(s.valid_until, goal.timestamp());
+        assert!(s.check_goal(&plan, after, &first).is_err());
+        let mut latest = observation(after, 21.);
+        let mut s = sample(&latest, after, plan.until, [0, 0]).unwrap();
+        s.check_goal(&plan, after, &latest).unwrap();
+        assert_eq!(s.valid_until, plan.until);
+        assert!(track.observe(&s, plan.until, after.timestamp()));
+        latest["pending_resets"] = json!({"7d":true});
+        assert!(s.check_goal(&plan, after, &latest).is_err());
+        let reset = sample(&observation(after, 0.), after, plan.until, [0, 0]).unwrap();
+        assert!(!track.observe(&reset, plan.until, after.timestamp()));
+        assert!(!track.observe(&s, plan.until, after.timestamp()));
+        assert!(!Track::default().observe(&s, plan.until, plan.until));
+    }
 }

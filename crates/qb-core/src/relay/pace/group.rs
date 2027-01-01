@@ -165,7 +165,8 @@ impl RelayState {
                     Some(&q),
                     now,
                 );
-                let s = sample(&q, now, target.end, [a.reserve_5h, a.reserve_7d]).ok()?;
+                let mut s = sample(&q, now, target.end, [a.reserve_5h, a.reserve_7d]).ok()?;
+                s.check_goal(plan, now, &q).ok()?;
                 if s.end != end {
                     continue;
                 }
@@ -219,7 +220,8 @@ impl RelayState {
                     room,
                     rate,
                 });
-                let target_rate = room * 3600. / (end - now.timestamp()) as f64;
+                let target_rate =
+                    room * 3600. / (end.min(plan.goal_at()) - now.timestamp()).max(1) as f64;
                 if let Some(r) = rate {
                     fixed_goal += target_rate;
                     spent += r;

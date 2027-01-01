@@ -2792,6 +2792,7 @@ mod tests {
             until: now + 600,
             slow_fast: true,
             account_first: true,
+            after_goal: false,
             use_reserve: false,
             accounts: vec![first.id.clone()],
         };
@@ -2845,6 +2846,7 @@ mod tests {
             until: now + 900,
             slow_fast: false,
             account_first: false,
+            after_goal: false,
             use_reserve: false,
             accounts: vec![second.id.clone(), first.id.clone()],
         };

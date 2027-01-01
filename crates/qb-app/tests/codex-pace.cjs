@@ -482,3 +482,22 @@ test("전역 우선과 계정 고정 우선은 CLI Fast 감속과 별도로 저�
     }
     QB.lang="ko";
 });
+
+test("새 계획의 목표와 최종 종료를 분리하고 기존 계획은 연장하지 않는다", () => {
+    for (const p of [balance, boost]) {
+        const fresh = pace.form(off, off, 10800);
+        assert.equal(fresh.after_goal, true);
+        const d = {...pace.form(p), after_goal:true};
+        const x = pace.request(d);
+        assert.equal(x.until, p.until+10800);
+        assert.equal(pace.issues(d,accounts),"");
+        assert.deepEqual(pace.request(pace.form(x,x,10800)),x);
+        assert.equal(pace.same(x,{...x,after_goal:false}),false);
+        assert.deepEqual(pace.request({...d,after_goal:false}),p);
+        assert.deepEqual(pace.request(pace.form(p,p,10800)),p);
+        assert.equal(pace.active(x,p.until*1000),x);
+        assert.equal(pace.active(x,x.until*1000),null);
+        assert.equal(pace.form(off).after_goal,undefined);
+        assert.deepEqual(pace.request({...d,mode:"off"}),off);
+    }
+});

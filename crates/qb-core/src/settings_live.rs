@@ -144,6 +144,8 @@ pub struct SettingsSnapshot {
 pub struct RuntimeSettings {
     #[serde(default)]
     pub pace_reserve_supported: bool,
+    #[serde(default)]
+    pub pace_grace_secs: i64,
     pub burst_new_sessions: u32,
     pub spread_threshold: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,6 +372,15 @@ pub(crate) fn prepare_edit(
             doc.as_table_mut().remove("codex_pace_use_reserve");
         }
         if *pace != snapshot.codex_pace {
+            if pace.after_goal {
+                put(
+                    doc.as_table_mut(),
+                    "codex_pace_after_goal",
+                    pace.reserve_key().into(),
+                );
+            } else {
+                doc.as_table_mut().remove("codex_pace_after_goal");
+            }
             if pace.account_first {
                 put(doc.as_table_mut(), "codex_pace_account_first", true.into());
             } else {
@@ -385,6 +396,7 @@ pub(crate) fn prepare_edit(
             let entry = table(doc.as_table_mut(), "codex_pace")?;
             entry.remove("use_reserve");
             entry.remove("account_first");
+            entry.remove("after_goal");
             let mode = match pace.mode {
                 CodexPaceMode::Off => "off",
                 CodexPaceMode::Balance => "balance",
@@ -762,6 +774,39 @@ mod tests {
     }
 
     #[test]
+    fn codex_pace_grace_roundtrips_without_changing_legacy_expiry() {
+        let mut state = snapshot("");
+        state
+            .accounts
+            .insert("cx-123abc".into(), state.accounts["synthetic"].clone());
+        let goal = chrono::Utc::now().timestamp() + 600;
+        let mut plan = CodexPace {
+            mode: CodexPaceMode::Balance,
+            after_goal: true,
+            until: goal + CodexPace::GRACE,
+            accounts: vec!["cx-123abc".into()],
+            use_reserve: true,
+            ..Default::default()
+        };
+        for enabled in [true, false] {
+            plan.after_goal = enabled;
+            let patch = serde_json::from_value(
+                serde_json::json!({"revision":state.revision,"codex_pace":plan}),
+            )
+            .unwrap();
+            let (saved, _) =
+                prepare_edit(Some(""), state.clone(), &patch, &BTreeMap::new()).unwrap();
+            let parsed = Config::parse_text(&saved).unwrap().codex_pace;
+            assert_eq!(parsed, plan);
+            assert_eq!(parsed.goal_at(), if enabled { goal } else { plan.until });
+            let mut old: DocumentMut = saved.parse().unwrap();
+            assert!(old["codex_pace"].get("after_goal").is_none());
+            old["codex_pace"]["until"] = toml_edit::value(goal);
+            let changed = Config::parse_text(&old.to_string()).unwrap().codex_pace;
+            assert!(!changed.after_goal && !changed.use_reserve);
+        }
+    }
+    #[test]
     fn codex_pace_priority_keeps_the_legacy_plan_readable() {
         use serde_json::json;
         // 6680af93의 계획은 알 수 없는 필드를 거절하고, 최상위 설정은 보존한다.
@@ -784,6 +829,7 @@ mod tests {
                 until,
                 slow_fast: false,
                 account_first: true,
+                after_goal: false,
                 use_reserve: true,
                 accounts: vec!["cx-123abc".into()],
             };

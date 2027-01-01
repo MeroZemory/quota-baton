@@ -131,6 +131,7 @@ pub fn state(input: &Inputs<'_>) -> Value {
             "burst_new_sessions": r.burst_new_sessions,
             "spread_threshold": r.spread_threshold,
             "codex_reset_at": r.codex_reset_at,
+            "pace_grace_secs": r.pace_grace_secs,
             "codex_pace": settings.codex_pace.as_ref().map(|_| plan(&r.codex_pace)),
             "claude_reset_at": r.claude_reset_at,
             "gate_weekly_pct": r.gate_weekly_pct,

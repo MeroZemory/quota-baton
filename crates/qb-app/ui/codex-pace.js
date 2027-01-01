@@ -2,6 +2,8 @@
 // 전역 조절은 한 번에 저장한다. 예상·현재 설정·마지막 요청 판정은 서로 대신하지 않는다.
 (() => {
     const {t, h, icon, button, fmt} = QB;
+    const grace = 3 * 3600;
+    const goalTime = p => p.until - (p.after_goal ? grace : 0);
     const key = "set:codex_pace";
     const reserveOption = p => typeof p?.use_reserve === "boolean";
     const off = p => ({mode:"off", until:0, slow_fast:false, ...(reserveOption(p) ? {use_reserve:false} : {}), accounts:[]});
@@ -46,7 +48,7 @@
         return message + t(" 해당 계정의 한도 회차와 마감을 확인한 뒤 다시 적용하세요.",
             " Check quota windows and deadlines, then reapply.");
     };
-    const same = (a, b) => !!a && !!b && a.mode === b.mode && a.until === b.until &&
+    const same = (a, b) => !!a && !!b && a.mode === b.mode && a.until === b.until && !!a.after_goal === !!b.after_goal &&
         !!a.account_first === !!b.account_first && a.use_reserve === b.use_reserve &&
         a.slow_fast === b.slow_fast && a.accounts.length === b.accounts.length &&
         a.accounts.every(id => b.accounts.includes(id));
@@ -129,17 +131,20 @@
             ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0,16) : "";
     };
     // 만료된 기간의 대상과 감속 허용을 다음 기간으로 물려주지 않는다.
-    const form = (p, runtime = p) => {
+    const form = (p, runtime = p, graceSecs = 0) => {
         const {use_reserve, ...value} = active(p) || off();
         // 구 코어에는 새 필드를 보내지 않는다. 새 기간만 예약분 사용을 기본으로 제안한다.
         const reserve = reserveOption(p) && reserveOption(runtime) ? {use_reserve:value.mode === "off" || use_reserve} : {};
-        return {...value, ...reserve, date:localDate(value.until), slow_fast:value.mode === "balance" ? value.slow_fast : true};
+        const until = goalTime(value);
+        const extra = graceSecs === grace && value.mode === "off" ? {after_goal:true} : {};
+        return {...value, ...reserve, ...extra, until, date:localDate(until), slow_fast:value.mode === "balance" ? value.slow_fast : true};
     };
     const request = d => {
         if (d.mode === "off") return off(d);
         // 시각을 수정하지 않았다면 앱 밖에서 설정한 초 단위까지 유지한다.
         const until = d.date === localDate(d.until) ? d.until : Date.parse(d.date) / 1000;
-        return {mode:d.mode, until, ...(d.account_first ? {account_first:true} : {}),
+        return {mode:d.mode, until:until + (d.after_goal ? grace : 0), ...(d.after_goal ? {after_goal:true} : {}),
+            ...(d.account_first ? {account_first:true} : {}),
             ...(reserveOption(d) ? {use_reserve:d.use_reserve} : {}), slow_fast:d.mode === "balance" && d.slow_fast, accounts:d.accounts};
     };
     const reason = code => ({
@@ -232,8 +237,8 @@
     const issues = (d, accounts) => {
         if (d.mode === "off") return "";
         const p = request(d);
-        if (!Number.isSafeInteger(p.until) || p.until * 1000 <= QB.now() || localDate(p.until) !== d.date)
-            return t("현재보다 늦은 종료 시각을 지정하세요.","Choose an end time in the future.");
+        if (!Number.isSafeInteger(p.until) || goalTime(p) * 1000 <= QB.now() || localDate(goalTime(p)) !== d.date)
+            return t("현재보다 늦은 목표 시각을 지정하세요.","Choose a target time in the future.");
         if (!p.accounts.length) return t("계정을 하나 이상 선택하세요.","Select at least one account.");
         if (p.accounts.some(id => !accounts.some(a => a.id === id)))
             return t("목록에서 사라진 계정을 선택에서 제외하세요.","Remove missing accounts from the selection.");
@@ -302,14 +307,15 @@
         const paused = suspended(state);
         const reapply = mismatch || stopped(state) > 0;
         const accounts = QB.accountsForDisplay(state, "codex");
-        const base = form(saved, runtime);
+        const canExtend = state.runtime.pace_grace_secs === grace;
+        const base = form(saved, runtime, state.runtime.pace_grace_secs);
         const draft = () => QB.drafts.get(key) ?? base;
         const editing = QB.drafts.has(key);
         const d = draft();
         const enabled = d.mode !== "off";
         const balance = d.mode === "balance";
         const showReserve = enabled && reserveOption(base) && reserveOption(d);
-        const problemFor = value => reserveOption(value) !== reserveOption(base)
+        const problemFor = value => reserveOption(value) !== reserveOption(base) || (value.after_goal && !canExtend)
             ? t("코어가 바뀌었습니다. 취소한 뒤 다시 설정하세요.", "The core changed. Cancel your edits and start again.")
             : issues(value, accounts);
         const common = QB.sharedReset(state, "codex") / 1000;
@@ -380,7 +386,9 @@
         const sync = () => {
             const problem = problemFor(draft());
             const changed = QB.drafts.has(key);
-            preview.textContent = draft().date.replace("T", " ");
+            const plan = request(draft());
+            preview.textContent = draft().after_goal && enabled && Number.isSafeInteger(plan.until)
+                ? t(`최종 종료 ${when(plan.until)}`, `Stops by ${when(plan.until)}`) : "";
             scope?.preview(request(draft()));
             currentText.hidden = paused || (!changed && !mismatch);
             action.hidden = !changed && !reapply;
@@ -411,13 +419,19 @@
                     "Keep account overrides. Balance factors in measured usage for the same deadline.")
                     : t("선택한 계정만 조절합니다. 종료 후 유효한 고정은 다시 적용됩니다.",
                         "Control selected accounts only. Unexpired overrides resume when control ends."), {show:true}),
-            enabled && QB.row([icon("clock"), t("조절 종료 · 이 PC 기준","End time · local time")],
+            enabled && QB.row([icon("clock"), t("소진 목표 · 이 PC 기준","Usage target · local time")],
                 h("div.inline", null, h("input", {type:"datetime-local", "data-key":"pace:date",
-                    "aria-label":t("조절 종료 · 이 PC 기준","End time · local time"), "aria-describedby":"pace-error", value:d.date,
+                    "aria-label":t("소진 목표 · 이 PC 기준","Usage target · local time"), "aria-describedby":"pace-error", value:d.date,
                     oninput:e => { set({date:e.target.value}, false); sync(); }}), preview,
                 common * 1000 > QB.now() && button(t(`공통 시각 ${when(common)} 복사`, `Use planned reset · ${when(common)}`),
                     () => set({date:localDate(common), until:common}), {key:"pace:copy", kind:"small"})),
-                t("공통 일정을 바꿔도 종료 시각은 바뀌지 않습니다.", "Changing the planned reset does not change this end time.")),
+                t("공통 일정을 바꿔도 지정한 시각은 바뀌지 않습니다.", "Changing the planned reset does not change this time.")),
+            enabled && canExtend && QB.row([icon("clock"), t("리셋이 늦어지면 3시간 더 유지","Allow 3 extra hours if the reset is late")],
+                QB.toggle(t("리셋이 늦어지면 3시간 더 유지","Allow 3 extra hours if the reset is late"), !!d.after_goal,
+                    after_goal => set({after_goal}), {key:"pace:grace"}),
+                d.after_goal ? t("같은 한도 회차에서만 선택한 모드와 사용 범위를 유지합니다. 먼저 리셋된 계정은 즉시 제외합니다.",
+                    "Keep the selected mode and quota rules for this window only. Each account stops on reset.")
+                    : t("목표 시각에 조절을 끝냅니다.", "Stop at the target time."), {show:true}),
             enabled && QB.row([icon("users"), t("대상 계정","Included accounts")],
                 scope.node,
                 t("요청을 맡은 계정 기준입니다. 새로 추가한 계정은 직접 선택해야 합니다.",
