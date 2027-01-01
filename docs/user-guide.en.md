@@ -243,16 +243,18 @@ If a reserve stops a running Codex conversation and no other account can take it
 
 ## Pace Codex usage
 
-Open **Settings → Codex speed control**. Choose a mode, set an end time in local time, select the accounts and click **Apply speed control**. The default is **Off**. Accounts you add later stay out until you select them.
+Open **Settings → Codex speed control**. Choose a mode, set the local time you want to use your quota by, select the accounts and click **Apply speed control**. The default is **Off**. Accounts you add later stay out until you select them.
 
-New plans default to **Reserves included**. While the plan is active, new chats and the next turn of existing chats can use the selected accounts’ 5-hour and weekly reserves of 1–99%, whether fixed or flexible. For example, if you have 40% left and a fixed reserve of 40%, that quota becomes available. Choose **Account rules** to keep fixed reserves and let the usual pace checks decide when to use flexible reserves.
+New plans have **Allow 3 extra hours if the reset is late** turned on. With a 10 a.m. target, the selected mode and reserve rules can continue until 1 p.m. if a fresh reading confirms the same quota window. Each account stops when it resets. Turn this option off to stop at the target time. Existing plans keep their original end time.
+
+New plans default to **Use reserves**. While the plan is active, new chats and the next turn of existing chats can use the selected accounts’ 5-hour and weekly reserves of 1–99%, whether fixed or flexible. For example, if you have 40% left and a fixed reserve of 40%, that quota becomes available. Choose **Follow account rules** to keep fixed reserves and let the usual pace checks decide when to use flexible reserves.
 
 A 100% block, pauses, service limits and paid credit protection still apply. Access to a reserve does not guarantee Fast. Ending the plan restores the saved rules. Setting a shared deadline or loading an older plan never unlocks reserves on its own.
 
-- **Balance** requests Fast on some turns if you’re likely to have quota left at the deadline. If you’re likely to reach your reserve early, it can request Standard instead. Turn off **Allow slowing CLI Fast to Standard** to keep explicit Fast requests even when you’re ahead of schedule.
+- **Balance** requests Fast more often as you fall behind. If the gap is large, it requests Fast on every eligible turn. If you’re likely to reach your reserve early, it can request Standard instead. Turn off **Allow slowing CLI Fast to Standard** to keep explicit Fast requests even when you’re ahead of schedule.
 - **Boost** requests Fast on every eligible turn. You may run out early. Fast can use more quota, and the provider decides which speed you get.
 
-Balance uses the earliest of the end time, the planned Codex reset and the account deadline. If you chose a reset credit as the account deadline, the target is five minutes before it expires. If the expiry time is unknown, Balance waits for confirmation even if there’s a shared deadline. If changing a planned reset changes the effective deadline, control stops. Reapply the plan to resume. Speed control never spends a reset credit, starts extra requests or moves conversations.
+An earlier planned Codex reset or account deadline ends Balance early. If you chose a reset credit as the account deadline, the target is five minutes before it expires. If the expiry time is unknown, Balance waits for confirmation even if there’s a shared deadline. If changing a planned reset changes the effective deadline, control stops. Reapply the plan to resume. Speed control never spends a reset credit, starts extra requests or moves conversations.
 
 **Global first** temporarily takes priority over a selected account’s speed override. An unexpired override resumes when control ends. Choose **Account first** to keep overrides active. Balance counts measured usage on those accounts toward the total for the same deadline.
 

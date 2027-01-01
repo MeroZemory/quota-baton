@@ -352,8 +352,11 @@ impl RelayState {
             snapshot.runtime = Some(RuntimeSettings {
                 pace_reserve_supported: true,
                 pace_grace_secs: crate::config::CodexPace::GRACE,
-                codex_pace_deadlines: self
-                    .pace_deadlines(snapshot.accounts.keys().cloned(), chrono::Utc::now()),
+                codex_pace_deadlines: self.pace_deadlines(
+                    snapshot.accounts.keys().cloned(),
+                    &codex_pace,
+                    now,
+                ),
                 codex_pace_status,
                 codex_pace,
                 codex_speed: self
@@ -3435,7 +3438,6 @@ async fn relay_inner(state: Arc<RelayState>, mut request: Request) -> Response {
             Some(response::PaceFeedback::new(move |reported| {
                 if let Some(relay) = relay.upgrade() {
                     relay.pace.feedback(&id, epoch, reported);
-                    tracing::info!(account = %id, requested = "priority", reported, "codex speed feedback http");
                 }
             }))
         } else {

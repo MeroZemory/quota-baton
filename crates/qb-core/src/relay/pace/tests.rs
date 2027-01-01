@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::sync::Arc;
 
 fn observation(now: DateTime<Utc>, used: f64) -> Value {
     json!({"observed_at":now,"credits":{"has_credits":false,"unlimited":false,"balance":0.0},
@@ -37,6 +38,11 @@ fn pace_both_directions_and_safety() {
     assert_eq!(choose(true, Some((120, 900)), false), Ok(STANDARD));
     assert_eq!(choose(false, Some((120, 900)), true), Err("no_slow"));
     assert_eq!(choose(true, Some((3000, 4000)), true), Err("balanced"));
+    let two_hours = sample(&observation(now, 50.), now, t + 7200, [0, 5]).unwrap();
+    assert_eq!(
+        a.advise(Mode::Balance, true, &two_hours, t, Some((540, 12600)), true),
+        Err("balanced")
+    );
     assert_eq!(choose(true, Some((4200, 5000)), true), Ok(FAST));
     assert_eq!(choose(true, Some((4200, 5000)), false), Err("protected"));
     assert_eq!(choose(false, None, true), Err("unknown"));
@@ -49,22 +55,44 @@ fn pace_both_directions_and_safety() {
         a.advise(Mode::Boost, false, &s, t + 3600, None, true),
         Err("limited")
     );
-    let unconfirmed = Track {
-        unconfirmed: true,
+    // 한 시간 목표의 5% 이내에서는 예측 오차로 방향이 바뀌지 않는다.
+    for soon in [3600, 3650, 3780] {
+        assert_eq!(choose(true, Some((soon, 4100)), true), Err("balanced"));
+    }
+    let slowed = Track {
+        last_direction: Some((STANDARD, t)),
         ..Default::default()
     };
     assert_eq!(
-        unconfirmed.advise(Mode::Balance, true, &s, t, Some((4100, 4500)), true),
-        Err("unconfirmed")
-    );
-    let spent = Track {
-        last_raise: Some(now),
-        ..Default::default()
-    };
-    assert_eq!(
-        spent.advise(Mode::Balance, true, &s, t, Some((4100, 4500)), true),
+        slowed.advise(Mode::Balance, true, &s, t + 59, Some((4800, 5000)), true),
         Err("waiting")
     );
+    assert_eq!(
+        slowed.advise(Mode::Balance, true, &s, t + 60, Some((4800, 5000)), true),
+        Ok(FAST)
+    );
+}
+
+#[test]
+fn pace_balance_scales_the_number_of_fast_requests_with_the_deficit() {
+    // 마감까지 1시간 남았을 때 표준 속도에서 10분 더 필요하면 절반,
+    // 20분 이상 더 필요하면 전부 올린다. 처음부터 긴 대기 구간을 두지 않는다.
+    for (soon, expected) in [
+        (3900, 5),
+        (4200, 10),
+        (4500, 15),
+        (4800, 20),
+        (i64::MAX, 20),
+    ] {
+        let mut account = Track::default();
+        let share = fast_share(soon, 3600);
+        let raised = (0..20)
+            .map(|_| account.take_fast(share))
+            .collect::<Vec<_>>();
+        assert!(raised[0]);
+        assert_eq!(raised.iter().filter(|&&fast| fast).count(), expected);
+        assert_eq!(raised[1], expected > 10);
+    }
 }
 
 #[test]
@@ -116,14 +144,18 @@ fn pace_cycle_cannot_transfer_to_another_grant_or_reset() {
     assert!(!a.observe(&s, end, end));
 }
 
-#[tokio::test]
-async fn pace_dispatch_uses_live_scope_original_and_newest_quota() {
+fn pace_fixture() -> (
+    tempfile::TempDir,
+    RelayState,
+    String,
+    crate::config::Config,
+    axum::http::HeaderMap,
+) {
     use crate::{
         accounts::{AccountStore, Identity, Tokens},
         config::Config,
         observability::Observability,
     };
-    use std::sync::Arc;
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/pace-tests");
     std::fs::create_dir_all(&base).unwrap();
     let home = qb_testkit::fixture::tempdir_in(base).unwrap();
@@ -190,15 +222,238 @@ async fn pace_dispatch_uses_live_scope_original_and_newest_quota() {
     }
     obs.observe_headers_snapshot(&id, Provider::Codex, &headers)
         .unwrap();
-    let relay = RelayState::new(store.clone(), &cfg, obs.clone(), Arc::default()).unwrap();
+    let relay = RelayState::new(store.clone(), &cfg, obs, Arc::default()).unwrap();
     assert_eq!(store.codex_pace().mode, Mode::Off);
-    let apply = |plan: &CodexPace| {
-        let current = relay.live_settings(None).unwrap();
-        let patch = serde_json::from_value(json!({"revision":current.revision, "codex_pace":plan}))
-            .unwrap();
-        let updated = relay.live_settings(Some(&patch)).unwrap();
-        assert_eq!(&updated.runtime.unwrap().codex_pace, plan);
+    (home, relay, id, cfg, headers)
+}
+
+fn apply_pace(relay: &RelayState, plan: &CodexPace) {
+    let current = relay.live_settings(None).unwrap();
+    let patch =
+        serde_json::from_value(json!({"revision":current.revision, "codex_pace":plan})).unwrap();
+    let updated = relay.live_settings(Some(&patch)).unwrap();
+    assert_eq!(&updated.runtime.unwrap().codex_pace, plan);
+}
+
+#[tokio::test]
+async fn pace_balance_continues_after_default_auto_and_interrupted_http_responses() {
+    use crate::relay::{
+        hold::{CommitDecision, HeldResponse},
+        ledger::Completion,
+        response::{PaceFeedback, body},
     };
+    use axum::http::{HeaderMap, Method, StatusCode};
+    let (_home, relay, id, cfg, headers) = pace_fixture();
+    let plan = CodexPace {
+        mode: Mode::Balance,
+        ..cfg.codex_pace
+    };
+    apply_pace(&relay, &plan);
+    relay
+        .observability
+        .observe_headers(&id, Provider::Codex, &headers);
+    let model = Some("gpt-6.3-astra");
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert("content-type", "application/json".parse().unwrap());
+    for (tier, expected) in [
+        (Some("default"), "default"),
+        (Some("auto"), "auto"),
+        (None, "unknown"),
+        (Some("flex"), "other"),
+        (Some("priority"), "priority"),
+    ] {
+        let offer = relay.pace_proposal(&id, model).await.unwrap();
+        assert_eq!(
+            relay.commit_pace(&id, &offer, Original::Standard),
+            Some(FAST)
+        );
+        let epoch = offer.feedback_epoch().unwrap();
+        let mut completion = Completion::new(
+            relay.observability.clone(),
+            &Method::POST,
+            "/v1/responses",
+            Provider::Codex,
+            &HeaderMap::new(),
+        );
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let controller = relay.pace.clone();
+        let account = id.clone();
+        completion.http_pace = Some(PaceFeedback::new(move |reported| {
+            controller.feedback(&account, epoch, reported);
+            send.send(reported).unwrap();
+        }));
+        // 같은 관측에서 여러 등급의 완료 응답과 본문 수신 중 연결 끊김을 재현한다.
+        let prefix = if let Some(tier) = tier {
+            bytes::Bytes::from(json!({"status":"completed","service_tier":tier}).to_string())
+        } else {
+            bytes::Bytes::from_static(br#"{"status":"in_pro"#)
+        };
+        let held = HeldResponse {
+            prefix,
+            remainder: None,
+            stream: Box::pin(futures_util::stream::empty()),
+            terminal: tier
+                .is_none()
+                .then(|| std::io::Error::other("synthetic interruption")),
+            decision: CommitDecision::NormalData,
+            complete: tier.is_some(),
+        };
+        let output = body(completion, held, StatusCode::OK, &response_headers, "ok");
+        assert_eq!(
+            axum::body::to_bytes(output, 4096).await.is_err(),
+            tier.is_none()
+        );
+        assert_eq!(recv.await.unwrap(), expected);
+        assert_eq!(relay.pace.status(&plan)[&id], "fast");
+    }
+}
+
+#[tokio::test]
+async fn pace_balance_shares_a_partial_raise_across_commits_and_holds_on_target() {
+    let (_home, relay, id, cfg, headers) = pace_fixture();
+    let model = Some("gpt-6.3-astra");
+    let plan = CodexPace {
+        mode: Mode::Balance,
+        until: Utc::now().timestamp() + 3600,
+        ..cfg.codex_pace
+    };
+    // 사용률 42%, 보호분 50%, 최근 시간당 6%p다. 반올림 오차를 뺀
+    // 7%p를 쓰려면 약 70분이 필요하므로 1시간 마감이면 절반을 올린다.
+    relay
+        .store
+        .update_reserve_settings(&id, None, None, None, Some(50), |a| a.reserve_7d = 50)
+        .unwrap();
+    apply_pace(&relay, &plan);
+    relay
+        .observability
+        .observe_headers(&id, Provider::Codex, &headers);
+    let offer = relay.pace_proposal(&id, model).await.unwrap();
+    let share = offer.fast_share_at(Utc::now().timestamp());
+    assert!((0.48..0.52).contains(&share), "{share}");
+    // 이미 Fast이거나 지원하지 않는 요청은 승급 몫을 쓰지 않는다.
+    assert_eq!(relay.commit_pace(&id, &offer, Original::Fast), None);
+    assert_eq!(relay.commit_pace(&id, &offer, Original::Other), None);
+    let decisions = (0..20)
+        .map(|_| relay.commit_pace(&id, &offer, Original::Standard))
+        .collect::<Vec<_>>();
+    assert_eq!(decisions[0], Some(FAST));
+    let count = decisions.iter().filter(|tier| **tier == Some(FAST)).count();
+    assert!((10..=11).contains(&count), "{count}");
+    // 같은 속도에서 보호분이 52%면 마감과 소진 예상 구간이 겹친다.
+    relay
+        .store
+        .update_reserve_settings(&id, None, None, None, Some(52), |a| a.reserve_7d = 52)
+        .unwrap();
+    for _ in 0..4 {
+        assert!(relay.pace_proposal(&id, model).await.is_none());
+        assert_eq!(relay.pace.status(&plan)[&id], "balanced");
+    }
+}
+
+#[tokio::test]
+async fn pace_balance_recomputes_share_after_a_pending_write() {
+    let (_home, relay, id, cfg, headers) = pace_fixture();
+    let plan = CodexPace {
+        mode: Mode::Balance,
+        ..cfg.codex_pace
+    };
+    apply_pace(&relay, &plan);
+    relay
+        .observability
+        .observe_headers(&id, Provider::Codex, &headers);
+    let mut offer = relay
+        .pace_proposal(&id, Some("gpt-6.3-astra"))
+        .await
+        .unwrap();
+    // 쓰기 대기를 실제로 재우지 않고 제안 시각과 두 시한을 재현한다.
+    let prepared = Utc::now().timestamp() - 30;
+    offer.end = prepared + 120;
+    offer.earliest_at = Some(prepared + 150);
+    assert_eq!(offer.fast_share_at(prepared), 0.75);
+    assert_eq!(offer.fast_share_at(prepared + 30), 1.);
+    for _ in 0..8 {
+        assert_eq!(
+            relay.commit_pace(&id, &offer, Original::Standard),
+            Some(FAST)
+        );
+    }
+}
+
+#[tokio::test]
+async fn pace_balance_rechecks_reserves_credits_inflight_and_policy_at_dispatch() {
+    let (_home, relay, id, cfg, headers) = pace_fixture();
+    let plan = CodexPace {
+        mode: Mode::Balance,
+        until: Utc::now().timestamp() + 180,
+        ..cfg.codex_pace
+    };
+    let model = Some("gpt-6.3-astra");
+    let store = &relay.store;
+    apply_pace(&relay, &plan);
+    relay
+        .observability
+        .observe_headers(&id, Provider::Codex, &headers);
+    let policy = relay.pace_proposal(&id, model).await.unwrap();
+    store.set_quota_policy(&id, Default::default());
+    assert_ne!(store.pace_revision(), Some(policy.revision));
+    assert_eq!(relay.commit_pace(&id, &policy, Original::Standard), None);
+    let stale_epoch = relay.pace_proposal(&id, model).await.unwrap();
+    relay.pace.reset(BTreeMap::from([(
+        id.clone(),
+        Some(stale_epoch.target.clone()),
+    )]));
+    assert_eq!(store.pace_revision(), Some(stale_epoch.revision));
+    relay
+        .pace
+        .feedback(&id, stale_epoch.feedback_epoch().unwrap(), "default");
+    assert_eq!(relay.pace.status(&plan)[&id], "waiting");
+    assert_eq!(
+        relay.commit_pace(&id, &stale_epoch, Original::Standard),
+        None
+    );
+    let mut account = store.load(&id).unwrap();
+    account.allow_credits = true;
+    assert!(!relay.pace_input(&account, &plan, Utc::now()).unwrap().3);
+    account.allow_credits = false;
+    account.drain = true;
+    assert!(!relay.pace_input(&account, &plan, Utc::now()).unwrap().3);
+    // 잔량 58%에서 주간 보호분을 빼면 2%p다. 네 건이 진행 중이면
+    // 전송 전 여유가 사라지고, 그중 한 건이 끝나면 다시 가속할 수 있다.
+    store
+        .update_reserve_settings(&id, None, None, None, Some(56), |a| a.reserve_7d = 56)
+        .unwrap();
+    let offer = relay.pace_proposal(&id, model).await.unwrap();
+    assert_eq!(offer.room, 2.);
+    let mut active = (0..4)
+        .map(|_| relay.accounts.track_inflight(&id))
+        .collect::<Vec<_>>();
+    assert_eq!(relay.commit_pace(&id, &offer, Original::Standard), None);
+    assert!(relay.pace_proposal(&id, model).await.is_none());
+    drop(active.pop());
+    assert_eq!(
+        relay.commit_pace(&id, &offer, Original::Standard),
+        Some(FAST)
+    );
+    drop(active);
+    let before_credit = relay.pace_proposal(&id, model).await.unwrap();
+    let mut paid = headers;
+    paid.insert("x-codex-credits-balance", "1".parse().unwrap());
+    relay
+        .observability
+        .observe_headers(&id, Provider::Codex, &paid);
+    assert_eq!(
+        relay.commit_pace(&id, &before_credit, Original::Standard),
+        None
+    );
+    assert!(relay.pace_proposal(&id, model).await.is_none());
+}
+
+#[tokio::test]
+async fn pace_dispatch_uses_live_scope_original_and_newest_quota() {
+    let (_home, relay, id, cfg, mut headers) = pace_fixture();
+    let store = &relay.store;
+    let obs = &relay.observability;
+    let apply = |plan: &CodexPace| apply_pace(&relay, plan);
     apply(&cfg.codex_pace);
     let model = Some("gpt-6.3-astra");
     assert!(relay.pace_proposal(&id, model).await.is_none());
@@ -300,7 +555,8 @@ async fn pace_dispatch_uses_live_scope_original_and_newest_quota() {
         .unwrap();
     assert_eq!(relay.commit_pace(&id, &first, Original::Standard), None);
     assert!(!relay.zero_credit_confirmed(&id, Utc::now() + chrono::Duration::minutes(6)));
-    // HTTP와 WS가 같은 관측으로 동시에 준비해도 실제로 전송할 수 있는 가속은 하나다.
+    // 마감까지 30분, 최근 사용률은 시간당 약 6%p, 잔량은 58%다.
+    // HTTP와 WS가 한 관측으로 동시에 전송을 준비해도 안전한 표준 요청은 모두 올린다.
     let mut waiting = Vec::new();
     for _ in 0..20 {
         let candidate = relay.pace_proposal(&id, model).await;
@@ -327,15 +583,16 @@ async fn pace_dispatch_uses_live_scope_original_and_newest_quota() {
             .filter(|tier| *tier == Some(FAST))
             .count()
     });
-    assert_eq!(fast, 1);
-    assert!(relay.pace_proposal(&id, model).await.is_none());
-    let epoch = waiting[0].feedback_epoch().unwrap();
-    relay.pace.feedback(&id, epoch, "default");
-    assert_eq!(relay.pace.status(&balance)[&id], "unconfirmed");
+    assert_eq!(fast, waiting.len());
+    let obsolete = relay.pace_proposal(&id, model).await.unwrap();
     apply(&CodexPace::default());
     apply(&balance);
-    assert!(relay.pace_proposal(&id, model).await.is_none());
-    assert_eq!(relay.pace.status(&balance)[&id], "waiting");
+    assert_eq!(relay.commit_pace(&id, &obsolete, Original::Standard), None);
+    let fresh = relay.pace_proposal(&id, model).await.unwrap();
+    assert_eq!(
+        relay.commit_pace(&id, &fresh, Original::Standard),
+        Some(FAST)
+    );
     apply(&cfg.codex_pace);
     let blocked = relay.pace_proposal(&id, model).await.unwrap();
     let (raw, ready) = prepare(
@@ -422,36 +679,6 @@ fn pace_five_hour_reset_is_not_the_weekly_spending_target() {
     );
 }
 
-#[test]
-fn pace_feedback_cannot_cross_a_policy_change() {
-    let controller = Controller::default();
-    let plan = CodexPace {
-        mode: Mode::Balance,
-        accounts: vec!["cx-123abc".into()],
-        until: 100,
-        slow_fast: true,
-        account_first: false,
-        after_goal: false,
-        use_reserve: false,
-    };
-    let targets = BTreeMap::from([(
-        "cx-123abc".to_string(),
-        Some(Target {
-            goal: (false, 0),
-            end: i64::MAX,
-            grant: None,
-        }),
-    )]);
-    controller.reset(targets.clone());
-    controller.feedback("cx-123abc", 1, "default");
-    assert_eq!(controller.status(&plan)["cx-123abc"], "unconfirmed");
-    controller.reset(targets);
-    controller.feedback("cx-123abc", 1, "unknown");
-    assert_eq!(controller.status(&plan)["cx-123abc"], "waiting");
-    controller.feedback("cx-123abc", 2, "priority");
-    assert_eq!(controller.status(&plan)["cx-123abc"], "waiting");
-}
-
 #[tokio::test]
 async fn pace_reserve_plan_dispatch_and_restore() {
     use crate::{
@@ -459,7 +686,6 @@ async fn pace_reserve_plan_dispatch_and_restore() {
         config::Config,
         observability::Observability,
     };
-    use std::sync::Arc;
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/pace-tests");
     std::fs::create_dir_all(&base).unwrap();
     let home = qb_testkit::fixture::tempdir_in(base).unwrap();
@@ -775,6 +1001,9 @@ fn pace_target_lookup_failure_keeps_the_global_plan_until_a_change_is_confirmed(
 
 #[test]
 fn pace_grace_requires_an_observation_after_the_goal_in_the_same_cycle() {
+    assert_eq!(fast_share(40, 0), 1.);
+    assert_eq!(fast_share(40, -30), 1.);
+    assert_eq!(fast_share(0, -30), 0.);
     let goal = Utc::now();
     let before = goal - chrono::Duration::seconds(1);
     let after = goal + chrono::Duration::seconds(1);

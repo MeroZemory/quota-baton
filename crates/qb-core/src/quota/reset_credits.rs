@@ -155,12 +155,33 @@ impl UsagePoller {
         forecast: &crate::usage_forecast::AccountUsageForecast,
         now: DateTime<Utc>,
     ) -> Option<((i64, i64), bool)> {
+        Self::window_bounds(a, quota, forecast, now, true)
+    }
+
+    /// 배정은 초기화까지만 내다본다. 밸런스는 같은 회차의 남은 양을 쓰는 데
+    /// 필요한 시간도 비교한다. 초기화 시각에 잘라 버리면 마감에 맞는 것처럼 보인다.
+    pub(crate) fn balance_bounds(
+        a: &Account,
+        quota: &Value,
+        forecast: &crate::usage_forecast::AccountUsageForecast,
+        now: DateTime<Utc>,
+    ) -> Option<(i64, i64)> {
+        Self::window_bounds(a, quota, forecast, now, false).map(|(bounds, _)| bounds)
+    }
+
+    fn window_bounds(
+        a: &Account,
+        quota: &Value,
+        forecast: &crate::usage_forecast::AccountUsageForecast,
+        now: DateTime<Utc>,
+        cap_at_reset: bool,
+    ) -> Option<((i64, i64), bool)> {
         if forecast.truncated && !forecast.windows.iter().any(|w| w.truncated) {
             return None;
         }
         let mut lower = i64::MAX;
         let mut upper = i64::MAX;
-        let mut five_hour_reset = i64::MAX;
+        let mut short_only = i64::MAX;
         let mut seen = BTreeSet::new();
         for row in quota["windows"].as_array()? {
             let Some(weekly) = crate::bindings::account_window(a.provider, row) else {
@@ -199,7 +220,7 @@ impl UsagePoller {
             if left <= 0.0 {
                 return None;
             }
-            // 백분율 반올림과 관측 지연을 감안한다. 초기화 뒤의 속도는 외삽하지 않는다.
+            // 백분율 반올림과 관측 지연을 감안한다. 배정은 초기화 시각까지만 비교한다.
             let horizon = (reset - now).num_seconds();
             // 최근 속도의 분모에는 마지막 관측 뒤의 공백도 있다. 빨리 소진되는 쪽은
             // 실측 구간의 속도로 복원한 뒤, 공백 중에도 사용이 계속됐다고 본다.
@@ -219,18 +240,24 @@ impl UsagePoller {
             let earliest = soon.saturating_sub(elapsed).max(0);
             // 5시간 한도가 소진보다 먼저 초기화된다면 주간 소진까지 남은 시간을
             // 5시간 초기화 시각으로 자르지 않는다. 다음 관측 때 두 창을 다시 계산한다.
+            let bound = if cap_at_reset {
+                earliest.min(horizon)
+            } else {
+                earliest
+            };
             if !weekly && earliest > horizon {
-                five_hour_reset = five_hour_reset.min(horizon);
+                short_only = short_only.min(bound);
                 continue;
             }
-            lower = lower.min(earliest.min(horizon));
+            lower = lower.min(bound);
+            // 초기화 전에 확실히 소진되는 창만 감속 근거로 쓴다.
             if late < horizon {
                 upper = upper.min(late);
             }
         }
-        let skip_short = lower != i64::MAX && five_hour_reset != i64::MAX;
+        let skip_short = lower != i64::MAX && short_only != i64::MAX;
         if lower == i64::MAX {
-            lower = five_hour_reset;
+            lower = short_only;
         }
         (!seen.is_empty()).then_some(((lower, upper), skip_short))
     }

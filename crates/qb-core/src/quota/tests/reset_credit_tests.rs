@@ -187,6 +187,43 @@ mod r26_reset_credit_tests {
             UsagePoller::pace_windows(&a, &split_quota, &split, now),
             Some(((first, last), true))
         );
+        // 5시간 창의 소진 범위(540–660초) 안에 초기화가 있다.
+        // 2시간 목표에 비해 일찍 소진된다고 단정해 감속하면 안 된다.
+        let mut uncertain = split.clone();
+        let mut two = split_quota.clone();
+        let early_reset = now + chrono::Duration::seconds(570);
+        two["windows"][0]["reset_at"] = json!(early_reset);
+        for w in &mut uncertain.windows {
+            if w.name == "5h" {
+                w.recent_pct_per_hour = Some(60.);
+                w.reset_at = Some(early_reset);
+            }
+        }
+        a.reserve_5h = 10;
+        assert_eq!(
+            UsagePoller::balance_bounds(&a, &two, &uncertain, now),
+            Some((540, 12600))
+        );
+        a.reserve_5h = 0;
+        // 초기화 때까지 다 쓰지 못해도 배정은 그 이후를 추정하지 않는다.
+        // 밸런스는 단기 전용 계정과 주간 계정 모두에서 부족한 속도를 감지한다.
+        for index in [0, 1] {
+            let mut short = split.clone();
+            let mut row = split_quota["windows"][index].clone();
+            row["reset_at"] = json!(refill);
+            let one = json!({"windows":[row]});
+            for w in &mut short.windows {
+                w.reset_at = Some(refill);
+            }
+            assert_eq!(
+                UsagePoller::runout_bounds(&a, &one, &short, now),
+                Some((600, i64::MAX))
+            );
+            assert_eq!(
+                UsagePoller::balance_bounds(&a, &one, &short, now),
+                Some((11400, i64::MAX))
+            );
+        }
         split
             .windows
             .iter_mut()

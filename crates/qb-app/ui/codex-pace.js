@@ -234,10 +234,11 @@
         }
         return notes.join(" · ");
     };
-    const issues = (d, accounts) => {
+    const issues = (d, accounts, saved) => {
         if (d.mode === "off") return "";
         const p = request(d);
-        if (!Number.isSafeInteger(p.until) || goalTime(p) * 1000 <= QB.now() || localDate(goalTime(p)) !== d.date)
+        const resume = saved?.after_goal && p.after_goal && saved.until === p.until && active(saved);
+        if (!Number.isSafeInteger(p.until) || (!resume && goalTime(p) * 1000 <= QB.now()) || localDate(goalTime(p)) !== d.date)
             return t("현재보다 늦은 목표 시각을 지정하세요.","Choose a target time in the future.");
         if (!p.accounts.length) return t("계정을 하나 이상 선택하세요.","Select at least one account.");
         if (p.accounts.some(id => !accounts.some(a => a.id === id)))
@@ -317,7 +318,7 @@
         const showReserve = enabled && reserveOption(base) && reserveOption(d);
         const problemFor = value => reserveOption(value) !== reserveOption(base) || (value.after_goal && !canExtend)
             ? t("코어가 바뀌었습니다. 취소한 뒤 다시 설정하세요.", "The core changed. Cancel your edits and start again.")
-            : issues(value, accounts);
+            : issues(value, accounts, saved);
         const common = QB.sharedReset(state, "codex") / 1000;
         watch(current?.until);
         watch(previous?.until);
@@ -387,8 +388,9 @@
             const problem = problemFor(draft());
             const changed = QB.drafts.has(key);
             const plan = request(draft());
+            preview.className = draft().after_goal ? "pace-end-preview grace" : "pace-end-preview";
             preview.textContent = draft().after_goal && enabled && Number.isSafeInteger(plan.until)
-                ? t(`최종 종료 ${when(plan.until)}`, `Stops by ${when(plan.until)}`) : "";
+                ? t(`최종 종료 ${when(plan.until)}`, `Stops by ${when(plan.until)}`) : draft().date.replace("T"," ");
             scope?.preview(request(draft()));
             currentText.hidden = paused || (!changed && !mismatch);
             action.hidden = !changed && !reapply;

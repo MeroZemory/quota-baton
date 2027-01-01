@@ -36,7 +36,7 @@ use crate::{
     observability::{Observability, safe_error_code, safe_identifier},
     relay::launch::DataLaunchError,
     relay::ledger::Completion,
-    relay::response::{PaceFeedback, completed_tier},
+    relay::response::completed_tier,
     session::Session,
 };
 
@@ -198,6 +198,14 @@ pub(in crate::relay) struct CurrentCompletion {
     rate: Arc<RateBudget>,
 }
 
+fn interruption_outcome(kind: Option<&str>) -> Option<&'static str> {
+    match kind {
+        Some("response.cancelled" | "response.canceled") => Some("client_drop"),
+        Some("response.incomplete") => Some("upstream_error"),
+        _ => None,
+    }
+}
+
 impl CurrentCompletion {
     async fn new(context: &Context) -> Option<Self> {
         Self::new_for_session(context, &context.session).await
@@ -280,12 +288,16 @@ impl CurrentCompletion {
             self.committed = true;
             self.last_create = None;
         }
-        if matches!(
-            kind,
-            Some("response.completed" | "response.done" | "response.failed")
-        ) {
+        let interruption = interruption_outcome(kind);
+        if interruption.is_some()
+            || matches!(
+                kind,
+                Some("response.completed" | "response.done" | "response.failed")
+            )
+        {
             self.completion.reply_ended(
-                !error
+                interruption.is_none()
+                    && !error
                     && event.is_some_and(|event| {
                         event["response"]["error"].is_null()
                             && event["response"]["status"]
@@ -297,7 +309,7 @@ impl CurrentCompletion {
         match kind {
             _ if error => Some("upstream_error"),
             Some("response.completed" | "response.done") => Some("ok"),
-            _ => None,
+            _ => interruption,
         }
     }
 }
@@ -556,11 +568,7 @@ fn response_completion(
     event: Option<&Value>,
 ) -> Option<u64> {
     let kind = event.and_then(|event| event["type"].as_str());
-    let response_id = event.and_then(|event| {
-        event["response_id"]
-            .as_str()
-            .or_else(|| event["response"]["id"].as_str())
-    });
+    let response_id = event.map(physical_response_id).transpose().ok()?.flatten();
     if let Some(response_id) = response_id {
         if let Some((&id, _)) = current.iter().find(|(_, active)| {
             active.rate.initial_sent() && active.response_id.as_deref() == Some(response_id)
@@ -575,6 +583,10 @@ fn response_completion(
             return Some(id);
         }
         // An explicit unknown ID must not complete some other turn.
+        return None;
+    }
+    // 취소·미완료는 해당 생성 응답과 연결된 ID가 있어야 한다. 겹친 다른 요청으로 넘기지 않는다.
+    if interruption_outcome(kind).is_some() {
         return None;
     }
     if matches!(kind, Some("response.created" | "error" | "response.failed"))
@@ -1649,8 +1661,6 @@ fn admit_create(
 struct PhysicalLeg {
     witness: Leg,
     sent: Mutex<Option<PhysicalSent>>,
-    // 쓰기 도중에 이미 종료 이벤트가 왔다면 다음 응답과 연결할 수 없다.
-    pace_interrupted: std::sync::atomic::AtomicBool,
     // 리뷰어도 전송 직전 예약분 검사를 받는다. 속도 변경만 제외한다.
     relay: Option<Arc<crate::relay::RelayState>>,
     speed: Option<SpeedSource>,
@@ -1708,7 +1718,6 @@ impl SpeedSource {
     }
 }
 struct PhysicalSent {
-    pace_feedback: Option<PaceFeedback>,
     requested_tier: Option<&'static str>,
     request: Option<u64>,
     sent: Sent,
@@ -1763,7 +1772,6 @@ impl PhysicalLeg {
         Arc::new(Self {
             witness: Leg::new(&context.account),
             sent: Mutex::new(None),
-            pace_interrupted: Default::default(),
             relay: context.relay.clone(),
             speed: context
                 .relay
@@ -1784,17 +1792,6 @@ impl PhysicalLeg {
         }
     }
 
-    // 속도 확인만 끝낸다. 한도 오류의 전송 증거와 원장 귀속은 그대로 둔다.
-    fn unconfirmed_pace(&self) {
-        self.pace_interrupted.store(true, Ordering::Relaxed);
-        let feedback = self
-            .sent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|s| s.pace_feedback.take());
-        drop(feedback);
-    }
     // created may BIND an ID to an already physically sent write, never retire
     // it. A frame seen before whole-write finish is conservatively unwitnessed:
     // no later ledger lookup repairs the missing physical ID binding. This
@@ -1805,7 +1802,6 @@ impl PhysicalLeg {
             return;
         }
         let Ok(Some(id)) = physical_response_id(event) else {
-            self.unconfirmed_pace();
             return;
         };
         let mut slot = self.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -1820,8 +1816,6 @@ impl PhysicalLeg {
                 None => physical.response_id = Some(id.to_owned()),
                 Some(previous) if previous != id => {
                     self.witness.ambiguous();
-                    drop(slot);
-                    self.unconfirmed_pace();
                 }
                 _ => {}
             }
@@ -1830,26 +1824,16 @@ impl PhysicalLeg {
     // This uses ONLY an explicit response ID already bound to this physical
     // completion AND its actual physical Sent. No first-sent terminal fallback.
     fn terminal(&self, event: &Value, current: &BTreeMap<u64, CurrentCompletion>) {
-        if matches!(
-            event["type"].as_str(),
-            Some(
-                "response.error"
-                    | "response.incomplete"
-                    | "response.cancelled"
-                    | "response.canceled"
+        let kind = event["type"].as_str();
+        if interruption_outcome(kind).is_none()
+            && !matches!(
+                kind,
+                Some("error" | "response.failed" | "response.done" | "response.completed")
             )
-        ) {
-            self.unconfirmed_pace();
-            return;
-        }
-        if !matches!(
-            event["type"].as_str(),
-            Some("error" | "response.failed" | "response.done" | "response.completed")
-        ) {
+        {
             return;
         }
         let Ok(Some(id)) = physical_response_id(event) else {
-            self.unconfirmed_pace();
             return;
         };
         let mut slot = self.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -1861,7 +1845,7 @@ impl PhysicalLeg {
                         .is_some_and(|active| active.response_id.as_deref() == Some(id))
                 })
         }) {
-            let mut physical = slot.take().expect("matched physical send");
+            let physical = slot.take().expect("matched physical send");
             self.witness.retire(&physical.sent);
             drop(slot);
             if let Some(requested) = physical.requested_tier
@@ -1870,20 +1854,14 @@ impl PhysicalLeg {
                     Some("response.completed" | "response.done")
                 )
             {
-                // 요청과 일치하는 완료 응답에서 확인한 등급만 기록한다.
+                // 응답 등급은 진단에만 쓴다. 다음 요청의 속도는 남은 한도와 기한으로 정한다.
                 let reported = if event["error"].is_null() {
                     completed_tier(&event["response"], event["type"] == "response.completed")
                 } else {
                     "unknown"
                 };
-                if let Some(mut feedback) = physical.pace_feedback.take() {
-                    feedback.report(reported);
-                }
                 tracing::info!(account = %physical.snapshot.account, requested, reported, "codex speed completed ws");
             }
-        } else {
-            drop(slot);
-            self.unconfirmed_pace();
         }
     }
     fn quota_candidate(
@@ -1970,7 +1948,6 @@ impl<S: Sink<Message> + Unpin> Sink<Message> for OpaqueSink<S> {
     }
     fn start_send(mut self: std::pin::Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
         self.physical.witness.ambiguous();
-        self.physical.unconfirmed_pace();
         std::pin::Pin::new(&mut self.inner).start_send(message)
     }
     fn poll_flush(
@@ -2105,22 +2082,6 @@ where
                 std::num::NonZeroUsize::new(count).expect("at least one fragment"),
             )
             .with_first_ready();
-            let pace_feedback = if manual_now.is_none()
-                && requested_tier.is_some()
-                && let Some(epoch) = proposal.as_ref().and_then(|p| p.feedback_epoch())
-                && let Some(relay) = relay
-            {
-                let relay = Arc::downgrade(relay);
-                let account = snapshot.account.clone();
-                physical.pace_interrupted.store(false, Ordering::Relaxed);
-                Some(PaceFeedback::new(move |reported| {
-                    if let Some(relay) = relay.upgrade() {
-                        relay.pace.feedback(&account, epoch, reported);
-                    }
-                }))
-            } else {
-                None
-            };
             let (sink, success, delivered) = write(sink, message, reservation, delivered).await;
             let (sink, sent) = sink.finish(success);
             if let Some(sent) = sent {
@@ -2128,17 +2089,12 @@ where
                     tracing::info!(account = %snapshot.account, tier, "codex speed override ws");
                 }
                 *physical.sent.lock().unwrap_or_else(|e| e.into_inner()) = Some(PhysicalSent {
-                    pace_feedback: pace_feedback
-                        .filter(|_| success && !physical.pace_interrupted.load(Ordering::Relaxed)),
                     requested_tier,
                     request,
                     sent,
                     response_id: None,
                     snapshot,
                 });
-            } else {
-                // 전송 중첩 등으로 어느 응답이 어느 요청에 속하는지 알 수 없다.
-                physical.unconfirmed_pace();
             }
             (sink, success, delivered)
         } else if matches!(
@@ -2770,7 +2726,6 @@ async fn run_with_read_timeout(
             pending_quota = None;
             quota_replay = None;
             physical.witness.close();
-            physical.unconfirmed_pace();
             launch_preparation = None;
             pending_launch_create = None;
             pending_inspection = None;
@@ -3563,9 +3518,6 @@ async fn run_with_read_timeout(
                         }
                         if let Some(event) = event.as_ref() {
                             physical.terminal(event, &current);
-                        } else if matches!(message, Message::Text(_) | Message::Binary(_)) {
-                            // 관측 한도를 넘거나 해석할 수 없는 응답은 전송한 그대로 전달한다.
-                            physical.unconfirmed_pace();
                         }
                         let (reservation, request) = if let Some((reservation, request)) = replayed {
                             (reservation, Some(request))

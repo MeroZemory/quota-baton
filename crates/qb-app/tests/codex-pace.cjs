@@ -501,3 +501,12 @@ test("새 계획의 목표와 최종 종료를 분리하고 기존 계획은 연
         assert.deepEqual(pace.request({...d,mode:"off"}),off);
     }
 });
+
+test("유예 중에는 종료 시각을 늘리지 않고 재적용하거나 예약분 사용을 취소할 수 있다", () => {
+    const p = {...balance, until:now/1000 + 9000, after_goal:true, use_reserve:true};
+    const d = pace.form(p,p,10800);
+    assert.equal(pace.issues(d,accounts,p),"");
+    assert.equal(pace.issues({...d,use_reserve:false},accounts,p),"");
+    assert.ok(pace.issues(d,accounts));
+    assert.equal(pace.request(d).until,p.until);
+});

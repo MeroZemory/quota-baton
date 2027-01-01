@@ -119,6 +119,11 @@ fn share(free: f64, fixed: f64, spent: f64) -> Option<f64> {
     scale.is_finite().then_some(scale)
 }
 
+// 확인된 종료만 그룹에서 제외한다. 마감 미확인은 비교 자체를 보류한다.
+fn finished(track: &Track, now: i64) -> bool {
+    track.end.is_some_and(|end| track.stopped || end <= now)
+}
+
 impl RelayState {
     pub(super) fn group_balance(
         &self,
@@ -132,7 +137,21 @@ impl RelayState {
             return None;
         }
         let fixed = self.store.active_codex_speed(now.timestamp());
-        if !plan.accounts.iter().any(|key| fixed.contains_key(key)) {
+        let members: Vec<_> = {
+            let Ok(state) = self.pace.0.try_lock() else {
+                return Some(Err("pool_unknown"));
+            };
+            plan.accounts
+                .iter()
+                .filter(|key| {
+                    !state
+                        .accounts
+                        .get(*key)
+                        .is_some_and(|t| finished(t, now.timestamp()))
+                })
+                .collect()
+        };
+        if !members.iter().any(|key| fixed.contains_key(*key)) {
             return None;
         }
         let result = (|| {
@@ -144,10 +163,10 @@ impl RelayState {
                 members: Vec::new(),
             };
             let (mut free, mut fixed_goal, mut spent) = (0., 0., 0.);
-            for key in &plan.accounts {
+            for key in members {
                 let target = self.pace_target(key, plan, now)?;
                 // 더 이른 개인 마감을 다른 계정이 대신 채웠다고 보지 않는다.
-                if target.end < end {
+                if target.end < end.min(plan.goal_at()) {
                     continue;
                 }
                 let mut a = self.store.pace_account(key, revision)?;
@@ -167,7 +186,7 @@ impl RelayState {
                 );
                 let mut s = sample(&q, now, target.end, [a.reserve_5h, a.reserve_7d]).ok()?;
                 s.check_goal(plan, now, &q).ok()?;
-                if s.end != end {
+                if s.end.min(plan.goal_at()) != end.min(plan.goal_at()) {
                     continue;
                 }
                 if s.room <= 1.
@@ -242,6 +261,20 @@ impl RelayState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pace_group_drops_completed_members_but_keeps_unknown_deadlines() {
+        let mut b = Track {
+            end: Some(200),
+            ..Default::default()
+        };
+        assert!(!finished(&b, 100));
+        assert!(finished(&b, 200));
+        b.stopped = true;
+        assert!(finished(&b, 100));
+        b.end = None;
+        assert!(!finished(&b, 100));
+    }
+
     #[test]
     fn pace_share_is_measured_and_never_negative() {
         for (spent, expected) in [(70., 30.), (90., 10.), (110., 0.), (0., 100.)] {

@@ -122,6 +122,7 @@ async fn pair_with_rate_options(
 struct PumpOptions {
     timer: Option<Arc<PumpTimerProbe>>,
     short_wait_ua: Option<&'static str>,
+    track_account: bool,
 }
 
 async fn pair_with_pump_timer_probe(
@@ -146,6 +147,8 @@ async fn pair_with_pump_timer_probe(
     let memory_guard = Arc::new(crate::guard::MemoryGuard::new(100));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = listener.local_addr().unwrap();
+    let mut account = "fake-account".to_owned();
+    let track_account = options.track_account;
     let relay = if tracking {
         qb_testkit::fixture::configure_home(home.path()).unwrap();
         let store = tokio::time::timeout(Duration::from_secs(15), async {
@@ -171,10 +174,13 @@ async fn pair_with_pump_timer_probe(
         let relay = Arc::new(
             crate::relay::RelayState::new(store, &config, obs.clone(), Arc::default()).unwrap(),
         );
+        if track_account {
+            account = save_pace_ws_account(&relay, 0);
+        }
         relay
             .bindings
             .import(serde_json::json!({"schema":1,"bindings":[{
-                "key":"codex:overlap", "account":"fake-account", "last_used":chrono::Utc::now()
+                "key":"codex:overlap", "account":account, "last_used":chrono::Utc::now()
             }]}))
             .unwrap();
         Some(relay)
@@ -221,6 +227,7 @@ async fn pair_with_pump_timer_probe(
             let budget = handler_budget.clone();
             let drained = drained.clone();
             let relay = handler_relay.clone();
+            let account = account.clone();
             let timer_probe = handler_timer_probe.clone();
             async move {
                 let upstream = upstream.lock().await.take().unwrap();
@@ -241,7 +248,10 @@ async fn pair_with_pump_timer_probe(
                         upstream,
                         Context {
                             launch_pin: None,
-                            runtime: None,
+                            runtime: relay
+                                .as_ref()
+                                .filter(|_| track_account)
+                                .map(|r| r.accounts.clone()),
                             session: Session {
                                 key: relay.as_ref().map(|_| "codex:overlap".into()),
                                 ..Session::default()
@@ -257,7 +267,7 @@ async fn pair_with_pump_timer_probe(
                             budget,
                             memory_guard: handler_memory_guard.clone(),
                             observability: obs,
-                            account: "fake-account".into(),
+                            account,
                             headers: {
                                 let mut headers = HeaderMap::new();
                                 if let Some(ua) = ua {
@@ -530,6 +540,92 @@ async fn overlapping_creates_keep_reservations_and_match_out_of_order_terminals(
     .await
     .unwrap();
     assert!(relay.bindings.export().unwrap()["bindings"][0]["last_used"] != before);
+}
+
+#[tokio::test]
+async fn pace_ws_interrupted_turn_releases_its_own_headroom_once_on_the_same_socket() {
+    use serde_json::json;
+    let mut pair = pair_with_pump_timer_probe(
+        Duration::from_secs(60),
+        false,
+        4 * PARSE_LIMIT,
+        UPSTREAM_READ_TIMEOUT,
+        true,
+        None,
+        PumpOptions {
+            track_account: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let relay = pair.relay.as_ref().unwrap().clone();
+    let account = relay.bindings.current(Some("codex:overlap")).unwrap();
+    let active = async |count: usize| {
+        // 원장 기록과 계정별 가드는 같은 완료 객체의 서로 다른 Drop에서 정리된다.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while relay.accounts.inflight_count(&account) != count
+                || relay.inflight_requests.load(Ordering::Relaxed) != count as u64
+                || relay.bindings.pending_count(&account) != count
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let created = |id: &str| json!({"type":"response.created","response":{"id":id}}).to_string();
+    relay_turn(&mut pair, &[created("keep")]).await;
+    active(1).await;
+    for (i, kind) in [
+        "response.cancelled",
+        "response.incomplete",
+        "response.canceled",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("interrupted-{i}");
+        relay_turn(&mut pair, &[created(&id)]).await;
+        active(2).await;
+        for event in [
+            json!({"type":kind}),
+            json!({"type":kind,"response_id":"other"}),
+            json!({"type":kind,"response_id":"keep","response":{"id":id}}),
+        ] {
+            let frame = Message::text(event.to_string());
+            pair.peer.send(frame.clone()).await.unwrap();
+            assert_eq!(next(&mut pair.client).await, frame);
+            active(2).await;
+        }
+        let terminal = if i == 0 {
+            json!({"type":kind,"response_id":id,"usage":{"output_tokens":33}})
+        } else {
+            json!({"type":kind,"response":{"id":id,"usage":{"output_tokens":33}}})
+        };
+        let frame = Message::text(terminal.to_string());
+        pair.peer.send(frame.clone()).await.unwrap();
+        assert_eq!(next(&mut pair.client).await, frame);
+        let rows = requests(&pair, i + 1).await;
+        assert_eq!(rows.len(), i + 1);
+        assert_ne!(rows[i]["outcome"], "ok");
+        assert_eq!(rows[i]["cache_usage"]["output_tokens"], 33);
+        assert!(rows[i].get("tool_calls").is_none());
+        active(1).await;
+        // 이미 끝난 응답의 후속 done은 다른 진행 중인 요청의 여유를 풀 수 없다.
+        let duplicate =
+            Message::text(json!({"type":"response.done","response":{"id":id}}).to_string());
+        pair.peer.send(duplicate.clone()).await.unwrap();
+        assert_eq!(next(&mut pair.client).await, duplicate);
+        active(1).await;
+    }
+    let done =
+        Message::text(r#"{"type":"response.done","response":{"id":"keep","status":"completed"}}"#);
+    pair.peer.send(done.clone()).await.unwrap();
+    assert_eq!(next(&mut pair.client).await, done);
+    let rows = requests(&pair, 4).await;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3]["outcome"], "ok");
+    active(0).await;
 }
 
 #[tokio::test]
@@ -1303,20 +1399,15 @@ async fn takeover_drain_delivers_current_response_before_1001() {
     }
 }
 
-fn pending_pace_leg() -> (Arc<PhysicalLeg>, std::sync::mpsc::Receiver<&'static str>) {
+fn pending_pace_leg() -> Arc<PhysicalLeg> {
     let witness = Leg::new("test");
     let (sent, ticket) = witness.start(None, None).unwrap();
     ticket.flush();
-    let (tx, rx) = std::sync::mpsc::channel();
     let leg = Arc::new(PhysicalLeg {
         witness,
         relay: None,
         speed: None,
-        pace_interrupted: Default::default(),
         sent: std::sync::Mutex::new(Some(PhysicalSent {
-            pace_feedback: Some(PaceFeedback::new(move |tier| {
-                let _ = tx.send(tier);
-            })),
             requested_tier: Some("priority"),
             request: None,
             sent,
@@ -1335,70 +1426,50 @@ fn pending_pace_leg() -> (Arc<PhysicalLeg>, std::sync::mpsc::Receiver<&'static s
         &serde_json::json!({"type":"response.created","response":{"id":"sent"}}),
         &BTreeMap::new(),
     );
-    (leg, rx)
+    leg
 }
 
 #[test]
-fn pace_ws_feedback_requires_a_matching_success_and_reports_once() {
+fn pace_ws_terminal_requires_a_matching_id_and_retires_the_send_once() {
     use serde_json::json;
-    let valid =
-        json!({"type":"response.completed","response":{"id":"sent","service_tier":"priority"}});
-    for (terminal, expected) in [
-        (valid.clone(), "priority"),
-        (
-            json!({"type":"response.done","response":{"id":"sent","status":"completed","service_tier":"default"}}),
-            "default",
-        ),
-        (
-            json!({"type":"response.completed","response":{"id":"sent","status":"incomplete","service_tier":"priority"}}),
-            "unknown",
-        ),
-        (
-            json!({"type":"response.completed","response":{"id":"sent","error":{},"service_tier":"priority"}}),
-            "unknown",
-        ),
-        (
-            json!({"type":"response.completed","response":{"id":"sent"}}),
-            "unknown",
-        ),
-        (
-            json!({"type":"response.failed","response_id":"sent"}),
-            "unknown",
-        ),
-        (
-            json!({"type":"response.cancelled","response_id":"sent"}),
-            "unknown",
-        ),
-        (json!({"type":"error"}), "unknown"),
-        (
-            json!({"type":"response.completed","response":{"service_tier":"priority"}}),
-            "unknown",
-        ),
-        (
-            json!({"type":"response.completed","response":{"id":"other","service_tier":"priority"}}),
-            "unknown",
-        ),
-        (
-            json!({"type":"response.completed","response_id":"other","response":{"id":"sent","service_tier":"priority"}}),
-            "unknown",
-        ),
+    for terminal in [
+        json!({"type":"error"}),
+        json!({"type":"response.completed","response":{"service_tier":"priority"}}),
+        json!({"type":"response.completed","response":{"id":"other","service_tier":"priority"}}),
+        json!({"type":"response.completed","response_id":"other","response":{"id":"sent"}}),
     ] {
-        let (leg, rx) = pending_pace_leg();
+        let leg = pending_pace_leg();
         leg.terminal(&terminal, &BTreeMap::new());
-        assert_eq!(rx.try_recv().unwrap(), expected, "{terminal}");
-        leg.terminal(&valid, &BTreeMap::new());
-        drop(leg);
-        assert!(rx.try_recv().is_err());
+        assert!(leg.sent.lock().unwrap().is_some(), "{terminal}");
+        assert!(leg.witness.quota_candidate().is_some());
     }
-    let (leg, rx) = pending_pace_leg();
-    drop(leg);
-    assert_eq!(rx.try_recv().unwrap(), "unknown");
+    for terminal in [
+        json!({"type":"response.completed","response":{"id":"sent","service_tier":"priority"}}),
+        json!({"type":"response.done","response":{"id":"sent","status":"completed","service_tier":"default"}}),
+        json!({"type":"response.completed","response":{"id":"sent","status":"incomplete","service_tier":"priority"}}),
+        json!({"type":"response.completed","response":{"id":"sent","error":{},"service_tier":"priority"}}),
+        json!({"type":"response.completed","response":{"id":"sent"}}),
+        json!({"type":"response.failed","response_id":"sent"}),
+        json!({"type":"response.cancelled","response_id":"sent"}),
+        json!({"type":"response.canceled","response":{"id":"sent"}}),
+        json!({"type":"response.incomplete","response":{"id":"sent"}}),
+    ] {
+        let leg = pending_pace_leg();
+        leg.terminal(&terminal, &BTreeMap::new());
+        assert!(leg.sent.lock().unwrap().is_none(), "{terminal}");
+        assert!(leg.witness.quota_candidate().is_none());
+        let (sent, ticket) = leg.witness.start(None, None).unwrap();
+        ticket.flush();
+        leg.terminal(&terminal, &BTreeMap::new());
+        assert!(leg.witness.quota_candidate().is_some());
+        leg.witness.retire(&sent);
+    }
 }
 
 #[tokio::test]
-async fn pace_ws_overlap_or_cancel_loses_tier_proof_without_losing_the_frame() {
+async fn pace_ws_overlap_or_cancel_invalidates_quota_proof_without_losing_the_frame() {
     for cancel in [false, true] {
-        let (leg, rx) = pending_pace_leg();
+        let leg = pending_pace_leg();
         let dispatch =
             (!cancel).then(|| leg.sent.lock().unwrap().as_ref().unwrap().snapshot.copy());
         let message = Message::text(if cancel {
@@ -1431,7 +1502,6 @@ async fn pace_ws_overlap_or_cancel_loses_tier_proof_without_losing_the_frame() {
         .await;
         assert!(success);
         assert_eq!(frames.try_recv().unwrap(), message);
-        assert_eq!(rx.try_recv().unwrap(), "unknown");
         assert!(leg.witness.quota_candidate().is_none());
         assert_eq!(budget.used(), 0);
     }
@@ -1511,7 +1581,6 @@ async fn speed_ws_rechecks_after_copy_and_backpressure_before_first_frame() {
             Arc::new(PhysicalLeg {
                 witness: Leg::new("fake-account"),
                 sent: std::sync::Mutex::new(None),
-                pace_interrupted: Default::default(),
                 relay: None,
                 speed: Some(SpeedSource {
                     store: store.clone(),
@@ -2087,7 +2156,6 @@ async fn n5b_initial_write_keeps_caller_through_backpressure_then_drop() {
         Arc::new(PhysicalLeg {
             witness: Leg::new("sample-source"),
             sent: std::sync::Mutex::new(None),
-            pace_interrupted: Default::default(),
             relay: None,
             speed: None,
         }),
@@ -2374,17 +2442,8 @@ async fn n5b_outer_timer_does_not_cancel_admitted_initial_flush() {
     assert!(matches!(next(&mut pair.peer).await, Message::Close(_)));
 }
 
-async fn pace_ws_fixture(reserve_7d: u8) -> (Pair, String) {
+fn save_pace_ws_account(relay: &crate::relay::RelayState, reserve_7d: u8) -> String {
     use crate::accounts::{Identity, Provider, Tokens};
-    let pair = pair_with_tracking(
-        Duration::from_secs(60),
-        false,
-        PARSE_LIMIT,
-        UPSTREAM_READ_TIMEOUT,
-        true,
-    )
-    .await;
-    let relay = pair.relay.as_ref().unwrap();
     let mut a = crate::accounts::health::tests::fixture();
     a.provider = Provider::Codex;
     a.identity = Identity::Codex {
@@ -2398,7 +2457,7 @@ async fn pace_ws_fixture(reserve_7d: u8) -> (Pair, String) {
     a.reserve_5h = 0;
     a.reserve_7d = reserve_7d;
     a.token_meta.expires_at = Some(chrono::Utc::now() + chrono::Duration::days(1));
-    let id = relay
+    relay
         .store
         .save(
             &a,
@@ -2410,7 +2469,21 @@ async fn pace_ws_fixture(reserve_7d: u8) -> (Pair, String) {
             None,
         )
         .unwrap()
-        .id;
+        .id
+}
+
+async fn pace_ws_fixture(reserve_7d: u8) -> (Pair, String) {
+    use crate::accounts::Provider;
+    let pair = pair_with_tracking(
+        Duration::from_secs(60),
+        false,
+        PARSE_LIMIT,
+        UPSTREAM_READ_TIMEOUT,
+        true,
+    )
+    .await;
+    let relay = pair.relay.as_ref().unwrap();
+    let id = save_pace_ws_account(relay, reserve_7d);
     let mut headers = axum::http::HeaderMap::new();
     for (k, v) in [
         ("x-codex-secondary-used-percent", "42"),
@@ -2437,6 +2510,77 @@ async fn pace_ws_fixture(reserve_7d: u8) -> (Pair, String) {
         .observe_headers_snapshot(&id, Provider::Codex, &headers)
         .unwrap();
     (pair, id)
+}
+
+#[tokio::test]
+async fn pace_ws_balance_keeps_raising_after_generic_tiers_and_interruptions() {
+    use crate::config::{CodexPace, CodexPaceMode};
+    use serde_json::json;
+
+    let (pair, id) = pace_ws_fixture(0).await;
+    let relay = pair.relay.as_ref().unwrap();
+    let plan = CodexPace {
+        mode: CodexPaceMode::Balance,
+        until: chrono::Utc::now().timestamp() + 600,
+        accounts: vec![id.clone()],
+        ..Default::default()
+    };
+    let revision = relay.live_settings(None).unwrap().revision;
+    let patch = serde_json::from_value(json!({"revision":revision, "codex_pace":plan})).unwrap();
+    relay.live_settings(Some(&patch)).unwrap();
+    relay.store.load(&id).unwrap();
+    let mut context = n5b_inspection_context(&pair);
+    context.account.clone_from(&id);
+    let model = "gpt-6.3-astra";
+    let original = Message::text(r#"{"type":"response.create","model":"gpt-6.3-astra"}"#);
+    let fast = Message::text(
+        r#"{"type":"response.create","model":"gpt-6.3-astra","service_tier":"priority"}"#,
+    );
+    let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+    let mut sink = Box::pin(futures_util::sink::unfold(
+        tx,
+        |tx, frame: Message| async move {
+            tx.send(frame).unwrap();
+            Ok::<_, std::io::Error>(tx)
+        },
+    ));
+    // 같은 관측으로 연속 전송한다. 응답 취소나 연결 종료 뒤에도 계획을 다시 적용할 필요가 없다.
+    for terminal in [
+        json!({"type":"response.completed","response":{"id":"sent","service_tier":"default"}}),
+        json!({"type":"response.done","response":{"id":"sent","status":"completed","service_tier":"auto"}}),
+        json!({"type":"response.cancelled","response_id":"sent"}),
+        json!({"type":"response.incomplete","response_id":"sent"}),
+        Value::Null,
+        json!({"type":"response.completed","response":{"id":"sent","service_tier":"priority"}}),
+    ] {
+        let leg = PhysicalLeg::new(&context);
+        let (writer, success, _) = write_physical(
+            sink,
+            original.clone(),
+            context.budget.reserve_message(original.len()),
+            Delivered {
+                bytes: original.len(),
+                request: None,
+                terminal: None,
+                completed: false,
+            },
+            leg.clone(),
+            Some(DispatchSnapshot::new(&context, None, Some(model.into()))),
+        )
+        .await;
+        sink = writer;
+        assert!(success);
+        assert_eq!(frames.try_recv().unwrap(), fast);
+        assert_eq!(context.budget.used(), 0);
+        leg.observe_created(
+            &json!({"type":"response.created","response":{"id":"sent"}}),
+            &BTreeMap::new(),
+        );
+        if !terminal.is_null() {
+            leg.terminal(&terminal, &BTreeMap::new());
+        }
+        drop(leg);
+    }
 }
 
 #[tokio::test]
@@ -2675,7 +2819,6 @@ async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_aft
             Arc::new(PhysicalLeg {
                 witness: Leg::new(destination),
                 sent: Default::default(),
-                pace_interrupted: Default::default(),
                 relay: Some(relay.clone()),
                 speed: Some(SpeedSource {
                     store: relay.store.clone(),
@@ -2693,7 +2836,7 @@ async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_aft
         );
         assert!(futures_util::poll!(writer.as_mut()).is_pending());
         if scenario == "mixed" {
-            // 같은 계정의 WS 쓰기가 보류된 사이 HTTP가 먼저 전송된다.
+            // HTTP 전송 뒤에도 목표에 크게 못 미치므로 대기하던 WS도 가속한다.
             use crate::relay::tier_http::{Encoding, dispatch, prepare};
             assert!(budget.used() > original.len());
             let proposal = relay
@@ -2739,7 +2882,7 @@ async fn pace_ws_live_boost_rewrites_only_approved_account_and_uses_original_aft
                 wire,
                 Message::text(r#"{"type":"response.create","model":"gpt-6.3-astra"}"#)
             );
-        } else if matches!(scenario, "boost" | "global" | "resume_global") {
+        } else if matches!(scenario, "boost" | "mixed" | "global" | "resume_global") {
             assert_eq!(
                 wire,
                 Message::text(
@@ -2762,8 +2905,8 @@ async fn waiting_pair(ua: &'static str, read_ms: u64) -> Pair {
         false,
         None,
         PumpOptions {
-            timer: None,
             short_wait_ua: Some(ua),
+            ..Default::default()
         },
     )
     .await;

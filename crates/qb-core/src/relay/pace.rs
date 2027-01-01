@@ -53,26 +53,30 @@ struct Inner {
     reserve_plan: Option<CodexPace>,
     epoch: u64,
     accounts: BTreeMap<String, Track>,
-    // 정책을 껐다 켜도 같은 관측을 두 번 쓰지 않는다. 만료된 표본은 다음 변경 때 버린다.
-    raised: BTreeMap<String, DateTime<Utc>>,
 }
 #[derive(Default)]
 struct Track {
     status: &'static str,
+    // 같은 계정의 속도 판정끼리 설정·잔액의 try_lock을 선점하지 않게 한다.
+    // 준비와 최종 검사는 각각 메모리 조회 동안만 잠그고 전송 대기 전에 놓는다.
+    decision: std::sync::Arc<Mutex<()>>,
     // 회차 변경, 조기 마감, 리셋권 사용을 감지하면 같은 허용을 연장하지 않는다.
     end: Option<i64>,
     grant: Option<String>,
     goal: (bool, i64),
     cycle: BTreeMap<String, (i64, f64)>,
     stopped: bool,
-    last_raise: Option<DateTime<Utc>>,
+    // 직전까지 목표 비율보다 먼저 가속한 요청의 몫. 실제 전송 판정 때만 갱신한다.
+    fast_ahead: f64,
     last_direction: Option<(&'static str, i64)>,
-    unconfirmed: bool,
     fixed_excess: bool,
 }
 
 pub(super) struct Proposal {
     pub(super) tier: &'static str,
+    decision: std::sync::Arc<Mutex<()>>,
+    earliest_at: Option<i64>,
+    end: i64,
     epoch: u64,
     until: i64,
     observed: DateTime<Utc>,
@@ -101,17 +105,9 @@ impl Controller {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         g.epoch = g.epoch.wrapping_add(1);
         g.reserve_plan = (plan.use_reserve || plan.after_goal).then(|| plan.clone());
-        let now = Utc::now();
-        for (id, track) in std::mem::take(&mut g.accounts) {
-            if let Some(at) = track.last_raise {
-                g.raised.insert(id, at);
-            }
-        }
-        g.raised
-            .retain(|_, at| (now - *at).num_seconds() < STALE_SECS);
+        g.accounts.clear();
         for (id, target) in targets {
             let mut t = Track {
-                last_raise: g.raised.get(&id).copied(),
                 status: "waiting",
                 ..Track::default()
             };
@@ -263,14 +259,9 @@ impl Controller {
     }
 
     pub(super) fn feedback(&self, id: &str, epoch: u64, reported: &str) {
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if epoch == g.epoch
-            && let Some(t) = g.accounts.get_mut(id)
-            && reported != FAST
-        {
-            t.unconfirmed = true;
-            t.status = "unconfirmed";
-        }
+        // 완료 응답의 등급이나 전송 중단만으로는 가속 거절을 확인할 수 없다.
+        // 실제 거절과 유료 사용은 별도의 계정 상태·한도 경로에서 처리한다.
+        tracing::info!(account = %id, epoch, requested = FAST, reported, "codex speed feedback http");
     }
 }
 
@@ -408,7 +399,39 @@ fn read_sample(
     Ok(sample)
 }
 
+fn tolerance(left: i64) -> i64 {
+    (left / 20).clamp(30, 300).min(left / 5)
+}
+
+// 같은 잔량에서 목표 속도와 현재 속도의 비는 소진 예상 시간 / 남은 시간이다.
+// 부족분이 1/3 이상이면 모두 올린다. Fast의 요금이나 차감 배수를 가정하지 않는다.
+fn fast_share(soon: i64, left: i64) -> f64 {
+    // 유예 중에는 실제로 소진할 양이 남고 예측이 유효한 요청만 가속한다.
+    if left <= 0 {
+        return if soon > 0 { 1. } else { 0. };
+    }
+    if soon <= left.saturating_add(tolerance(left)) {
+        return 0.;
+    }
+    (3. * (soon - left) as f64 / left as f64).min(1.)
+}
+
 impl Track {
+    fn take_fast(&mut self, share: f64) -> bool {
+        if share >= 1. {
+            return true;
+        }
+        // 첫 건을 올리고 다음 요청들에서 그 몫을 차감한다. 같은 표본을 읽은
+        // HTTP와 WS도 이 잠금 안에서 한 계정의 비율을 함께 맞춘다.
+        self.fast_ahead -= share;
+        if self.fast_ahead < -1e-9 {
+            self.fast_ahead += 1.;
+            true
+        } else {
+            false
+        }
+    }
+
     fn observe(&mut self, s: &Sample, deadline: i64, now: i64) -> bool {
         let end = *self.end.get_or_insert(deadline);
         if end <= now
@@ -448,25 +471,15 @@ impl Track {
             let (soon, late) = bounds.ok_or("unknown")?;
             let left = s.end - now;
             // 한도 오차는 기존 배정의 소진시간 범위에 포함된다. 경계에서는 원래 속도를 쓴다.
-            let tolerance = (left / 20).clamp(30, 300);
-            if late.saturating_add(tolerance) < left {
+            if late.saturating_add(tolerance(left)) < left {
                 return if slow_fast {
                     Ok(STANDARD)
                 } else {
                     Err("no_slow")
                 };
             }
-            if soon < left {
+            if fast_share(soon, left) == 0. {
                 return Err("balanced");
-            }
-            if self.unconfirmed {
-                return Err("unconfirmed");
-            }
-            if self
-                .last_raise
-                .is_some_and(|previous| s.observed <= previous)
-            {
-                return Err("waiting");
             }
             if self
                 .last_direction
@@ -528,10 +541,16 @@ impl RelayState {
     pub(super) fn check_pace_cycles(&self, plan: &CodexPace, now: DateTime<Utc>) {
         for id in &plan.accounts {
             // 오래된 수치로 허용하지는 않지만, 그 수치가 속한 회차는 적용 시점에 고정한다.
-            let seed = self
-                .observability
-                .quota_snapshot(id)
-                .and_then(|q| read_sample(&q, now, plan.until, [0, 0], !plan.use_reserve).ok());
+            let seed = self.observability.quota_snapshot(id).and_then(|q| {
+                read_sample(
+                    &q,
+                    now,
+                    plan.until,
+                    [0, 0],
+                    !(plan.use_reserve || plan.after_goal),
+                )
+                .ok()
+            });
             let mut state = self.pace.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(track) = state.accounts.get_mut(id)
                 && !track.stopped
@@ -578,6 +597,7 @@ impl RelayState {
     pub(super) fn pace_deadlines(
         &self,
         ids: impl Iterator<Item = String>,
+        active: &CodexPace,
         now: DateTime<Utc>,
     ) -> BTreeMap<String, i64> {
         let preview = CodexPace {
@@ -587,10 +607,18 @@ impl RelayState {
         };
         ids.filter(|id| id.starts_with("cx-"))
             .filter_map(|id| {
+                let plan = if active.mode == Mode::Balance
+                    && active.after_goal
+                    && active.accounts.contains(&id)
+                {
+                    active
+                } else {
+                    &preview
+                };
                 let end = self
-                    .pace_target(&id, &preview, now)
+                    .pace_target(&id, plan, now)
                     .map_or(0, |target| target.end);
-                (end != i64::MAX).then_some((id, end))
+                (end != plan.until).then_some((id, end))
             })
             .collect()
     }
@@ -659,8 +687,19 @@ impl RelayState {
         if manual.is_some() || plan.mode == Mode::Off || !plan.accounts.iter().any(|a| a == id) {
             return None;
         }
+        let (epoch, decision) = {
+            let mut g = self.pace.0.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.epoch,
+                g.accounts
+                    .entry(id.to_owned())
+                    .or_default()
+                    .decision
+                    .clone(),
+            )
+        };
+        let _decision = decision.lock().unwrap_or_else(|e| e.into_inner());
         let revision = self.store.pace_revision()?;
-        let epoch = self.pace.0.lock().unwrap_or_else(|e| e.into_inner()).epoch;
         let result = if supported(model) {
             self.store.pace_account(id, revision).ok_or("waiting")
         } else {
@@ -716,6 +755,9 @@ impl RelayState {
         ) {
             Ok(tier) => Some(Proposal {
                 tier,
+                decision: decision.clone(),
+                earliest_at: bounds.map(|(soon, _)| now.timestamp().saturating_add(soon)),
+                end: sample.end,
                 group: group.and_then(Result::ok),
                 epoch,
                 until: sample.valid_until,
@@ -777,7 +819,11 @@ impl RelayState {
                 .try_count_change(&a.id)
                 .and_then(|c| c.for_observation(stamp, false))
                 .map_err(|_| "waiting")?;
-            bounds = self.quota.boost_runout(a, Some(&q), now, changed);
+            bounds = self
+                .observability
+                .dashboard()
+                .try_placement_usage_forecast(&a.id, now, changed)
+                .and_then(|f| crate::quota::UsagePoller::balance_bounds(a, &q, &f, now));
         }
         let mut sample = sample(&q, now, target.end, [a.reserve_5h, a.reserve_7d])?;
         sample.check_goal(plan, now, &q)?;
@@ -803,6 +849,7 @@ impl RelayState {
         proposal: &Proposal,
         original: Original,
     ) -> Option<&'static str> {
+        let _decision = proposal.decision.lock().unwrap_or_else(|e| e.into_inner());
         let now = Utc::now();
         if self.store.codex_tier_and_pace(id, now.timestamp()).1 != proposal.plan
             || self.store.pace_revision() != Some(proposal.revision)
@@ -888,14 +935,16 @@ impl RelayState {
             _ => {}
         }
         if proposal.tier == FAST && proposal.plan.mode == Mode::Balance {
-            if t.unconfirmed {
-                t.status = "unconfirmed";
+            if t.last_direction
+                .is_some_and(|(dir, at)| dir == STANDARD && now.timestamp() - at < 60)
+            {
+                t.status = "waiting";
                 return None;
             }
-            if t.last_raise.is_some_and(|last| last >= proposal.observed) {
+            if !t.take_fast(proposal.fast_share_at(now.timestamp())) {
+                t.status = "balanced";
                 return None;
             }
-            t.last_raise = Some(now);
         }
         t.last_direction = Some((proposal.tier, now.timestamp()));
         t.status = if proposal.tier == FAST {
@@ -910,6 +959,12 @@ impl RelayState {
 type PaceInput = (Sample, Target, Option<(i64, i64)>, bool);
 
 impl Proposal {
+    // 쓰기 대기 중에도 마감과 예상 소진 시각은 다가온다. 둘 다 전송 시각 기준으로 비교한다.
+    fn fast_share_at(&self, now: i64) -> f64 {
+        self.earliest_at
+            .map_or(0., |at| fast_share(at.saturating_sub(now), self.end - now))
+    }
+
     pub(super) fn feedback_epoch(&self) -> Option<u64> {
         (self.tier == FAST && self.plan.mode == Mode::Balance).then_some(self.epoch)
     }

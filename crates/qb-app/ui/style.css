@@ -412,7 +412,7 @@ main:has(>.split .provs){container:account-summary / inline-size}
 .pace-actions .effect{margin-top:0}
 .pace-link.link{overflow-wrap:anywhere}
 .pace-end-preview{display:none}
-.pace-end-preview.grace:not(:empty){display:block;color:var(--muted)}
+.pace-end-preview.grace:not(:empty){display:block;color:var(--soft)}
 /* 글자 확대 시 열 너비도 실제 본문에 맞춘다. 고정 폭 열이 날짜 필드를 밀지 않게 한다. */
 .page.settings{container:settings / inline-size}
 @container settings (width < 55rem){
