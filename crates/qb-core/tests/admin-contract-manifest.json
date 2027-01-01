@@ -1926,6 +1926,48 @@
     {
       "key": {
         "file": "crates/qb-core/src/account_runtime.rs",
+        "line": 1214,
+        "rule": "admin-json",
+        "snippet": "json!(at)",
+        "field": "",
+        "field_type": "",
+        "owner": "",
+        "attribute": ""
+      },
+      "count": 1,
+      "reason": "Internal equality check against the local poll start time for the snapshot. This timestamp does not create a new admin response field."
+    },
+    {
+      "key": {
+        "file": "crates/qb-core/src/account_runtime.rs",
+        "line": 1230,
+        "rule": "admin-json",
+        "snippet": "json!(at)",
+        "field": "",
+        "field_type": "",
+        "owner": "",
+        "attribute": ""
+      },
+      "count": 1,
+      "reason": "Internal equality check against the local poll start time for the individual window. This timestamp does not create a new admin response field."
+    },
+    {
+      "key": {
+        "file": "crates/qb-core/src/account_runtime.rs",
+        "line": 3873,
+        "rule": "admin-json",
+        "snippet": "json!({\"event\":\"quota_hold_cleared\",\"data\":{\n                        \"id\":account_id,\"reason\":\"confirmed_new_week\"\n                    }})",
+        "field": "",
+        "field_type": "",
+        "owner": "",
+        "attribute": ""
+      },
+      "count": 1,
+      "reason": "Verified rollover emits the existing quota_hold_cleared event only after the account is ready. Its data contains the bounded account ID and a constant reason, never the provider response."
+    },
+    {
+      "key": {
+        "file": "crates/qb-core/src/account_runtime.rs",
         "line": 3879,
         "rule": "admin-json",
         "snippet": "json!({\"event\":\"quota_hold_cleared\",\"data\":{\n                        \"id\":account_id,\"reason\":\"window_gone_after_plan_change\"\n                    }})",
