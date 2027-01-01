@@ -1,5 +1,8 @@
 //! Active usage observations. Polls share the relay credential gates and client.
 mod parse;
+pub(crate) use parse::WeekEvidence;
+#[cfg(test)]
+pub(crate) use parse::poll_snapshot as poll_snapshot_for_test;
 mod profile;
 mod reserve_watch;
 mod reset_credits;
@@ -623,7 +626,8 @@ impl UsagePoller {
                     return Err(PollError::Unavailable);
                 }
                 self.observe_reset_credit_summary(id, account.provider, &body);
-                let Some(mut snapshot) = parse::snapshot(account.provider, &body, Utc::now())
+                let Some((mut snapshot, week)) =
+                    parse::poll_snapshot(account.provider, &body, Utc::now())
                 else {
                     if account.provider == Provider::Claude {
                         reservation.unsupported = true;
@@ -652,6 +656,7 @@ impl UsagePoller {
                         .apply_polled_usage_report(
                             crate::account_runtime::PollUsageReport {
                                 reset_windows: 0,
+                                week,
                                 account: account.clone(),
                                 access_token: zeroize::Zeroizing::new(tokens.access_token.clone()),
                                 started_at: usage_started_at,
@@ -744,12 +749,13 @@ impl UsagePoller {
         .await;
         // An explicit client update requirement also stops this poll's profile
         // follow-up. Ordinary failures still refresh the profile independently.
+        if provider == Provider::Codex && result.is_err() {
+            self.runtime.break_week_confirmation(id);
+            self.stale_reset_credit_inventory(id);
+        }
         drop(probe);
         drop(reservation);
         drop(_permit);
-        if provider == Provider::Codex && result.is_err() {
-            self.stale_reset_credit_inventory(id);
-        }
         if provider == Provider::Claude && !matches!(result, Err(PollError::ClientUpdateRequired)) {
             let profile = self.refresh_permission_plan(id).await;
             if let (Ok((_, receipt)), Ok(account)) = (&result, profile) {

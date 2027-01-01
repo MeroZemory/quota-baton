@@ -150,6 +150,65 @@ fn claude_limit_row(limits: &Value, kind: &str, models: &[&str]) -> Option<Value
 /// Returns a value deserializable as observability's Snapshot, or None when no
 /// recognized usage data is present. Null/unknown fields never invent usage.
 pub(super) fn snapshot(provider: Provider, body: &[u8], now: DateTime<Utc>) -> Option<Value> {
+    poll_snapshot(provider, body, now).map(|(snapshot, _)| snapshot)
+}
+
+// 주간 한도 하나를 관측한 것과 모든 한도의 목록을 확인한 것은 다르다.
+// 이 분류는 메모리에만 두며, 캐시나 헤더에서 다시 만들지 않는다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeekEvidence {
+    Inventory,
+    Omitted,
+    Placeholder,
+    Unavailable,
+}
+
+fn week_evidence(root: &Value) -> WeekEvidence {
+    let rate = &root["rate_limit"];
+    if plan(&root["plan_type"]).is_none()
+        || rate["limit_reached"] != false
+        || rate.get("allowed").is_some_and(|v| v != true)
+        || !rate["active_limit"].is_null()
+        || [rate, &root["credits"]].iter().any(|v| {
+            v.get("serving_from_credits")
+                .is_some_and(|paid| paid != false)
+        })
+    {
+        return WeekEvidence::Unavailable;
+    }
+    let slots = [rate.get("primary_window"), rate.get("secondary_window")];
+    for slot in slots.into_iter().flatten() {
+        if slot["status"] == "rejected"
+            || slot.get("limit_reached").is_some_and(|v| v != false)
+            || slot.get("allowed").is_some_and(|v| v != true)
+            || slot.get("serving_from_credits").is_some_and(|v| v != false)
+        {
+            return WeekEvidence::Unavailable;
+        }
+    }
+    for [one, other] in [slots, [slots[1], slots[0]]] {
+        if one.is_some_and(|w| w["limit_window_seconds"] == 604800) {
+            let Some(other) = other else {
+                return WeekEvidence::Omitted;
+            };
+            if other["limit_window_seconds"] == 0
+                && number(&other["used_percent"]) == Some(0.)
+                && ["reset_at", "resets_at", "reset_after_seconds"]
+                    .iter()
+                    .all(|k| other[*k].is_null() || number(&other[*k]) == Some(0.))
+            {
+                return WeekEvidence::Placeholder;
+            }
+        }
+    }
+    WeekEvidence::Inventory
+}
+
+pub(crate) fn poll_snapshot(
+    provider: Provider,
+    body: &[u8],
+    now: DateTime<Utc>,
+) -> Option<(Value, WeekEvidence)> {
     let root: Value = serde_json::from_slice(body).ok()?;
     root.as_object()?;
     let mut windows = Vec::new();
@@ -226,10 +285,15 @@ pub(super) fn snapshot(provider: Provider, body: &[u8], now: DateTime<Utc>) -> O
     if windows.is_empty() && signals.is_empty() && credits.is_none() && account_plan.is_none() {
         return None;
     }
-    Some(
+    Some((
         json!({"windows": windows, "plan": account_plan, "credits": credits,
         "source": "poll", "observed_at": now, "signals": signals}),
-    )
+        if provider == Provider::Codex {
+            week_evidence(&root)
+        } else {
+            WeekEvidence::Unavailable
+        },
+    ))
 }
 
 /// Only an explicit provider window-set report can prove absence. Both slots

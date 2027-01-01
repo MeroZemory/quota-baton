@@ -1200,6 +1200,7 @@ impl UsagePoller {
             .runtime
             .apply_polled_usage_report(
                 crate::account_runtime::PollUsageReport {
+                    week: super::WeekEvidence::Unavailable,
                     reset_windows,
                     account: account.clone(),
                     access_token: zeroize::Zeroizing::new(tokens.access_token.clone()),

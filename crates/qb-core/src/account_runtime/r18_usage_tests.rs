@@ -71,13 +71,14 @@ impl Fixture {
         let account = self.account();
         let started_at = Utc::now();
         let raw = serde_json::to_vec(&body).unwrap();
-        let snapshot =
-            crate::quota::parse_snapshot_for_test(Provider::Codex, &raw, started_at).unwrap();
+        let (snapshot, week) =
+            crate::quota::poll_snapshot_for_test(Provider::Codex, &raw, started_at).unwrap();
         let (account, _, snapshot) = self
             .relay
             .accounts
             .apply_polled_usage_report(
                 PollUsageReport {
+                    week,
                     reset_windows: 0,
                     access_token: zeroize::Zeroizing::new(
                         self.relay
@@ -307,6 +308,7 @@ async fn late_old_request_cannot_override_new_plan_or_ack_end_or_remove_windows(
         .accounts
         .apply_polled_usage_report(
             PollUsageReport {
+                week: crate::quota::WeekEvidence::Inventory,
                 reset_windows: 0,
                 access_token: zeroize::Zeroizing::new("synthetic-r18-usage-old".into()),
                 account,
@@ -357,6 +359,7 @@ async fn rotated_token_fences_late_usage_even_without_new_plan_timestamp() {
             .accounts
             .apply_polled_usage_report(
                 PollUsageReport {
+                    week: crate::quota::WeekEvidence::Inventory,
                     reset_windows: 0,
                     access_token: zeroize::Zeroizing::new("synthetic-r18-usage-old".into()),
                     account,
@@ -400,6 +403,7 @@ async fn pre_end_request_completed_after_end_does_not_ack_post_end_check() {
         .accounts
         .apply_polled_usage_report(
             PollUsageReport {
+                week: crate::quota::WeekEvidence::Inventory,
                 reset_windows: 0,
                 access_token: zeroize::Zeroizing::new("synthetic-r18-usage-old".into()),
                 account: f.account(),
@@ -460,6 +464,7 @@ async fn failed_native_save_then_retry_uses_durable_window_cause_and_preserves_p
             .accounts
             .apply_polled_usage_report(
                 PollUsageReport {
+                    week: crate::quota::WeekEvidence::Inventory,
                     reset_windows: 0,
                     account,
                     access_token: zeroize::Zeroizing::new("synthetic-r18-usage-old".into()),
@@ -909,5 +914,205 @@ async fn native_429_plan_change_preserves_stronger_health() {
         assert_eq!(after.health, before.health);
         assert_eq!(after.payment_until, before.payment_until);
         assert_eq!(after.auth_probe_pending, before.auth_probe_pending);
+    }
+}
+
+#[tokio::test]
+async fn new_codex_week_recovers_a_windowless_account_hold_only_from_a_complete_poll() {
+    for case in [
+        "weekly",
+        "both",
+        "missing_slot",
+        "old_reset",
+        "boundary",
+        "close",
+        "credits",
+        "global",
+        "rejected",
+        "model",
+        "short",
+        "payment",
+    ] {
+        let f = Fixture::new().await;
+        let old = Utc::now()
+            + if case == "short" {
+                Duration::hours(2)
+            } else {
+                Duration::days(5)
+            };
+        f.relay
+            .accounts
+            .store
+            .update_metadata(&f.id, |a| {
+                a.apply_health_signal(
+                    crate::accounts::HealthSignal::Cooling {
+                        reason: if case == "payment" {
+                            HealthReason::Payment
+                        } else {
+                            HealthReason::Quota
+                        },
+                        until: old,
+                        scope: if case == "model" {
+                            "model:codex".into()
+                        } else {
+                            "account".into()
+                        },
+                    },
+                    Utc::now(),
+                );
+            })
+            .unwrap();
+        let before = f.account();
+        assert!(before.quota_cooling.is_none());
+        let mut body = usage("pro", false, false);
+        let rate = &mut body["rate_limit"];
+        rate["primary_window"] = json!({"limit_window_seconds":604800,"used_percent":1,"reset_at":(Utc::now()+Duration::days(7)).timestamp()});
+        match case {
+            "both" => {
+                rate["secondary_window"] = json!({"limit_window_seconds":18000,"used_percent":12,"reset_after_seconds":5400})
+            }
+            "missing_slot" => {
+                rate.as_object_mut().unwrap().remove("secondary_window");
+            }
+            "old_reset" => rate["primary_window"]["reset_at"] = json!(old.timestamp()),
+            "boundary" => rate["primary_window"]["reset_at"] = json!(old.timestamp() + 300),
+            "close" => rate["primary_window"]["used_percent"] = json!(96),
+            "credits" => rate["serving_from_credits"] = json!(true),
+            "global" => rate["limit_reached"] = json!(true),
+            "rejected" => rate["primary_window"]["status"] = json!("rejected"),
+            _ => {}
+        }
+        let (account, _) = f.apply(body).await;
+        let recovered = matches!(case, "weekly" | "both");
+        assert_eq!(account.health == Health::Ready, recovered, "{case}");
+        assert_eq!(
+            f.account().health == Health::Ready,
+            recovered,
+            "stored {case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_codex_week_distinguishes_weekly_evidence_from_window_inventory() {
+    for case in [
+        "omitted",
+        "placeholder",
+        "negative",
+        "bad_placeholder",
+        "denied",
+        "stale",
+        "conflict",
+        "intervening",
+        "cached_short",
+        "jitter",
+        "out_of_band",
+        "paid",
+        "wrong_week",
+        "unparsed_denial",
+        "malformed_paid",
+        "malformed_paid_full",
+    ] {
+        let f = Fixture::new().await;
+        let deadline = (Utc::now() + Duration::days(if case == "stale" { 2 } else { 7 })
+            - Duration::hours(1))
+        .timestamp();
+        let mut body = usage("prolite", false, false);
+        body["rate_limit"]["primary_window"] =
+            json!({"limit_window_seconds":604800, "used_percent":1, "reset_at":deadline});
+        if case == "cached_short" {
+            let mut prior = body.clone();
+            prior["rate_limit"]["secondary_window"] =
+                json!({"limit_window_seconds":18000,"used_percent":10,"reset_after_seconds":1800});
+            f.apply(prior).await;
+        } else {
+            f.apply(body.clone()).await;
+        }
+        f.relay
+            .accounts
+            .store
+            .update_metadata(&f.id, |a| {
+                a.apply_health_signal(
+                    crate::accounts::HealthSignal::Cooling {
+                        reason: HealthReason::Quota,
+                        until: Utc::now() + Duration::days(5),
+                        scope: "account".into(),
+                    },
+                    Utc::now(),
+                );
+            })
+            .unwrap();
+        let rate = &mut body["rate_limit"];
+        rate.as_object_mut().unwrap().remove("secondary_window");
+        match case {
+            "placeholder" | "bad_placeholder" => {
+                rate["secondary_window"] = json!({"limit_window_seconds":0,"used_percent":if case=="placeholder"{0}else{10},"reset_at":0})
+            }
+            "denied" => rate["allowed"] = json!(false),
+            "negative" => rate["limit_reached"] = json!(true),
+            "paid" => rate["serving_from_credits"] = json!(true),
+            "malformed_paid" => rate["serving_from_credits"] = json!("true"),
+            "malformed_paid_full" => {
+                rate["secondary_window"] = Value::Null;
+                body["credits"] = json!({"serving_from_credits":"true"});
+            }
+
+            "jitter" => {
+                rate["secondary_window"] = Value::Null;
+                rate["primary_window"]["reset_at"] = json!(deadline + 2);
+            }
+            "out_of_band" => {
+                rate["secondary_window"] = Value::Null;
+                rate["primary_window"]["reset_at"] = json!(deadline + 301);
+            }
+            _ => {}
+        }
+        let (first, _) = f.apply(body.clone()).await;
+        assert_eq!(
+            first.health == Health::Ready,
+            case == "jitter",
+            "first {case}"
+        );
+        if case == "jitter" {
+            continue;
+        }
+        match case {
+            "unparsed_denial" => {
+                f.fake.state.push(ScriptedResponse::json(
+                    StatusCode::OK,
+                    json!({"rate_limit":{"allowed":false}}).to_string(),
+                ));
+                assert!(matches!(
+                    f.relay.quota.poll_manual(&f.id).await,
+                    Err(crate::quota::PollError::Unavailable)
+                ));
+                assert_eq!(f.fake.state.requests().len(), 1);
+            }
+            "intervening" => {
+                f.relay
+                    .accounts
+                    .store
+                    .update_metadata(&f.id, |a| a.drain = !a.drain)
+                    .unwrap();
+            }
+            "conflict" => {
+                let mut changed = body.clone();
+                changed["rate_limit"]["allowed"] = json!(false);
+                f.apply(changed).await;
+            }
+            "wrong_week" => {
+                body["rate_limit"]["primary_window"]["reset_at"] = json!(deadline + 600)
+            }
+            _ => {}
+        }
+        let (second, snapshot) = f.apply(body).await;
+        assert_eq!(
+            second.health == Health::Ready,
+            matches!(case, "omitted" | "placeholder"),
+            "second {case}"
+        );
+        if case == "cached_short" {
+            assert!(has_five_hour(&snapshot));
+        }
     }
 }

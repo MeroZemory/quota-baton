@@ -263,6 +263,7 @@ async fn r29_same_reset_warning_poll_makes_weekly_held_account_chosen_again() {
                 f.runtime
                     .apply_polled_usage_report(
                         PollUsageReport {
+                            week: crate::quota::WeekEvidence::Unavailable,
                             reset_windows: 0,
                             access_token: zeroize::Zeroizing::new(
                                 f.runtime

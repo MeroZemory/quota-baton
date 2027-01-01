@@ -1169,6 +1169,7 @@ pub struct QuotaObservation {
 pub(crate) struct PollUsageReport {
     /// Codex가 방금 사용 성공을 확인한 창 수. 일반 조회·지급·이미 사용은 0이다.
     pub reset_windows: u64,
+    pub week: crate::quota::WeekEvidence,
     pub account: Account,
     pub access_token: zeroize::Zeroizing<String>,
     pub started_at: DateTime<Utc>,
@@ -1176,8 +1177,122 @@ pub(crate) struct PollUsageReport {
     pub complete: bool,
 }
 
+// 요청 거절에 한도 이름이 없더라도 5시간보다 긴 계정 차단과 이후의
+// 주간 회차를 대조할 수 있다. 세대와 요청 순서를 확인한 직접 조회에서만 사용한다.
+fn confirms_new_codex_week(
+    report: &PollUsageReport,
+    merged: &Value,
+    now: DateTime<Utc>,
+    history: &mut UsageWindowHistory,
+) -> bool {
+    use crate::quota::WeekEvidence;
+    let prior = history.week.take();
+    let a = &report.account;
+    let Health::Cooling {
+        reason: HealthReason::Quota,
+        until,
+        scope,
+    } = &a.health
+    else {
+        return false;
+    };
+    let at = report.started_at;
+    if a.provider != Provider::Codex
+        || scope != "account"
+        || a.quota_cooling.is_some()
+        || report.reset_windows != 0
+        || at > now
+        || now - at >= Duration::minutes(5)
+        || *until - at <= Duration::hours(5) + Duration::minutes(5)
+        || *until - at > Duration::days(7) + Duration::minutes(5)
+    {
+        return false;
+    }
+    let measured = |v: &Value| {
+        let signals = &v["signals"];
+        if v["source"] != "poll"
+            || v["observed_at"] != json!(at)
+            || signals["limit_reached"] != false
+            || signals["serving_from_credits"] == true
+            || !signals["active_limit"].is_null()
+            || signals["unified_status"] == "rejected"
+            || v["pending_resets"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+        {
+            return None;
+        }
+        let mut weekly = None;
+        let mut short = false;
+        for w in v["windows"].as_array()? {
+            let reset = w["reset_at"].as_str()?.parse::<DateTime<Utc>>().ok()?;
+            let used = w["used_pct"].as_f64()?;
+            if w["observed_at"] != json!(at)
+                || reset <= now
+                || !(0.0..=95.0).contains(&used)
+                || w["status"] == "rejected"
+            {
+                return None;
+            }
+            match w["name"].as_str()? {
+                "5h" if !short => short = true,
+                "7d" if weekly.is_none()
+                    && reset - *until > Duration::minutes(5)
+                    && reset - at <= Duration::days(7) + Duration::minutes(5) =>
+                {
+                    weekly = Some((reset, used))
+                }
+                _ => return None,
+            }
+        }
+        Some((weekly?, short))
+    };
+    let direct = measured(&report.snapshot);
+    let cached = measured(merged);
+    // 병합기는 같은 회차 안의 시각 오차를 보정한다. 둘 다 이전 차단보다
+    // 5분 넘게 늦은 새 주간 기한이고 사용량과 창 구성이 같아야 한다.
+    let Some(((reset, _), short)) = direct.filter(|((reset, used), short)| {
+        cached.is_some_and(|((other, pct), has_short)| {
+            (other - *reset).abs() <= Duration::minutes(5) && pct == *used && has_short == *short
+        })
+    }) else {
+        tracing::info!(complete=report.complete, week=?report.week, direct=direct.is_some(), merged=cached.is_some(), "Codex weekly quota hold retained");
+        return false;
+    };
+    if report.complete && report.week == WeekEvidence::Inventory {
+        tracing::info!(
+            normalized = direct != cached,
+            "Codex weekly quota confirmed from inventory"
+        );
+        return true;
+    }
+    if short
+        || !matches!(
+            report.week,
+            WeekEvidence::Omitted | WeekEvidence::Placeholder
+        )
+    {
+        tracing::info!(complete=report.complete, week=?report.week, "Codex weekly quota evidence incomplete");
+        return false;
+    }
+    // 조회 사이 다른 메타데이터 쓰기가 있으면 세대 검사에서 이력이 사라진다.
+    // 두 번 모두 같은 실제 주간 한도만 확인해야 한다. 누락 창을 삭제하지 않는다.
+    let confirms = prior.is_some_and(|(seen, deadline, kind)| {
+        seen < at
+            && at - seen <= Duration::minutes(65)
+            && (deadline - reset).abs() <= Duration::minutes(5)
+            && kind == report.week
+    });
+    if !confirms {
+        history.week = Some((at, reset, report.week));
+    }
+    tracing::info!(week=?report.week, confirms, "Codex weekly quota confirmation");
+    confirms
+}
+
 #[derive(Clone, Default)]
 struct UsageWindowHistory {
+    week: Option<(DateTime<Utc>, DateTime<Utc>, crate::quota::WeekEvidence)>,
     generation: u64,
     missing: BTreeMap<String, u8>,
     pending_plan_change: bool,
@@ -3272,6 +3387,15 @@ impl AccountRuntime {
         .map(|(account, _, _, _)| account)
     }
 
+    // 형식 오류나 조회 실패를 건너뛰어 두 정상 응답을 연속 관측으로 세지 않는다.
+    pub(crate) fn break_week_confirmation(&self, id: &str) {
+        if let Ok(mut history) = self.usage_window_history.lock()
+            && let Some(row) = history.get_mut(id)
+        {
+            row.week = None;
+        }
+    }
+
     /// Apply the raw poll, plan and end-date acknowledgement in one token-fenced
     /// native transaction. Callers must not merge this report into the cache first.
     pub(crate) async fn apply_polled_usage_report(
@@ -3549,14 +3673,16 @@ impl AccountRuntime {
                 {
                     release.observe(&reported, &snapshot);
                 }
-                if recover_reset {
+                let week_changed = poll.as_ref().zip(history_update.as_mut()).is_some_and(|(report, history)|
+                    confirms_new_codex_week(report, &snapshot, Utc::now(), history));
+                if recover_reset || week_changed {
                     // Release is not reproducible by the ordinary UsageSnapshot
                     // reducer. Its native hook revokes the old origin; never
                     // own-rotate or mint a quota/readiness proof for this change.
                     drop(application.take());
                 }
                 let attributed = application.is_some();
-                let cause = if recover_reset {
+                let cause = if recover_reset || week_changed {
                     crate::accounts::MetadataCause::Mutation(crate::accounts::MetadataMutation::Release)
                 } else {
                     match application.as_mut() {
@@ -3621,7 +3747,7 @@ impl AccountRuntime {
                             account.quota_credit_releasable = false;
                             removed_quota_hold = true;
                         }
-                        if recover_reset {
+                        if recover_reset || week_changed {
                             account.health = Health::Ready;
                             account.quota_cooling = None;
                             account.quota_credit_releasable = false;
@@ -3741,6 +3867,12 @@ impl AccountRuntime {
                 drop(_guard);
                 if let Some(previous) = plan_change {
                     obs.record_plan_change(&account, previous.as_deref());
+                }
+                if week_changed && account.health == Health::Ready {
+                    tracing::info!(account = %account_id, "Confirmed a new Codex week after a windowless quota hold");
+                    let _ = events.send(json!({"event":"quota_hold_cleared","data":{
+                        "id":account_id,"reason":"confirmed_new_week"
+                    }}));
                 }
                 if removed_quota_hold && account.health == Health::Ready {
                     tracing::info!(account = %account_id, reason = "window_gone_after_plan_change", "Quota window removed by complete usage report");
