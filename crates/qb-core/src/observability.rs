@@ -2769,10 +2769,11 @@ impl Writer {
             thread::sleep(SYNC_INTERVAL.saturating_sub(self.last_sync.elapsed()));
             self.persist(Instant::now());
         }
-        if std::mem::take(&mut self.error)
-            || (self.quota_dirty && !self.quota_frozen)
-            || !self.dirty_files.is_empty()
-        {
+        let prior_error = std::mem::take(&mut self.error);
+        if prior_error {
+            tracing::warn!("Previous ledger or capture write failed before explicit flush");
+        }
+        if prior_error || (self.quota_dirty && !self.quota_frozen) || !self.dirty_files.is_empty() {
             Err("observability persistence failed".into())
         } else {
             Ok(())

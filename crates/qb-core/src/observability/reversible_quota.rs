@@ -58,3 +58,24 @@ fn quota_takeover_failed_prepare_does_not_pause_writer() {
     let quota: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert!(quota["accounts"]["cx-synthetic"].is_object());
 }
+
+#[test]
+fn quota_takeover_reports_past_append_failure_once_without_freezing_the_writer() {
+    let dir = directory();
+    let obs = Observability::new(dir.path(), None).unwrap();
+    // 실패한 기록 뒤에 원인이 해소되어도 첫 명시적 저장은 실패를 알려야 한다.
+    let path = dir
+        .path()
+        .join("ledger")
+        .join(format!("{}.jsonl", Utc::now().format("%Y-%m-%d")));
+    fs::create_dir_all(&path).unwrap();
+    obs.record_request(record());
+    // 같은 작업자 큐에서 이 사건 뒤에 실행한다. 저장 실패 보고를 건너뛰지 않는다.
+    assert!(obs.prepare_quota_takeover().is_err());
+    fs::remove_dir(&path).unwrap();
+    obs.record_request(record());
+    obs.prepare_quota_takeover().unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 1);
+    obs.cancel_quota_takeover().unwrap();
+    assert!(obs.worker_healthy());
+}
